@@ -86,23 +86,37 @@ class CorticalVoxelStage(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         batch, steps, width = x.shape
         if width != self.columns * self.channels:
-            raise ValueError("thought latent width must equal 512 columns × 4 channels")
-        voxels = x.reshape(batch * steps, self.channels, *self.shape)
+            raise ValueError("thought latent width must equal 512 columns × cortical channels")
+        sequence = x.reshape(batch, steps, self.channels, *self.shape)
         kernel = ternary_ste(self.conv_weight) * self.cross_mask.to(self.conv_weight.device)
-        local = F.conv3d(voxels, kernel.to(dtype=voxels.dtype), padding=1)
-        flat = voxels.reshape(batch * steps, self.channels, self.columns)
-        source = flat.index_select(2, self.src_idx)
         edge_weight = ternary_ste(self.white_matter_weights).transpose(0, 1)
-        messages = source * edge_weight.to(dtype=source.dtype).unsqueeze(0)
-        destinations = self.dst_idx.view(1, 1, -1).expand(
-            batch * steps, self.channels, self.dst_idx.numel()
-        )
-        white_matter = torch.zeros_like(flat).scatter_add(2, destinations, messages)
-        white_matter = white_matter.reshape(batch * steps, self.channels, *self.shape)
-        voltage = 0.85 * voxels + local + white_matter
-        spikes = lif_spike(voltage - 1.0)
-        output = voxels + spikes
-        return output.reshape(batch, steps, width)
+        voltage = torch.zeros_like(sequence[:, 0])
+        previous_spikes = torch.zeros_like(voltage)
+        outputs = []
+
+        # The recurrence is over sequence ticks only; spatial communication is
+        # vectorized with Conv3d and gather/scatter over the sparse edge list.
+        for tick in range(steps):
+            local = F.conv3d(previous_spikes, kernel.to(dtype=previous_spikes.dtype),
+                             padding=1)
+            flat = previous_spikes.reshape(batch, self.channels, self.columns)
+            source = flat.index_select(2, self.src_idx)
+            messages = source * edge_weight.to(dtype=source.dtype).unsqueeze(0)
+            destinations = self.dst_idx.view(1, 1, -1).expand(
+                batch, self.channels, self.dst_idx.numel()
+            )
+            white_matter = torch.zeros_like(flat).scatter_add(2, destinations, messages)
+            white_matter = white_matter.reshape(batch, self.channels, *self.shape)
+
+            current = sequence[:, tick] + local + white_matter
+            voltage = 0.85 * voltage + current
+            spikes = lif_spike(voltage - 1.0)
+            voltage = voltage - spikes.detach()
+            previous_spikes = spikes
+            outputs.append(sequence[:, tick] + spikes)
+
+        result = torch.stack(outputs, dim=1)
+        return result.reshape(batch, steps, width)
 
 
 class CorticalThoughtCore(nn.Module):
