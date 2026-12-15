@@ -1,7 +1,9 @@
 """Small functional tests for QIXI-2B components without allocating the 2B model."""
 from __future__ import annotations
 
-import torch
+import pytest
+
+torch = pytest.importorskip("torch")
 
 from src.qixi.world import SpatialLifeWorld
 from src.qixi2b.ops_3d_lowbit import BudgetedMLP, lif_spike, ternary_ste

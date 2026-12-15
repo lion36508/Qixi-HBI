@@ -10,6 +10,7 @@ import torch
 
 from src.qixi.world import SpatialLifeWorld
 from src.qixi2b.brain import QixiNet2B
+from src.qixi2b.perception_io import BytePatchPerception
 from src.qixi2b.train_utils import resolve_device, save_rank_checkpoint
 from train_stage1 import _wrap_distributed
 
@@ -41,8 +42,6 @@ def encode_observation(observation: dict, device: torch.device):
     frame = frame.expand(-1, patches.shape[1], -1).contiguous()
     return patches, frame
 
-
-from src.qixi2b.perception_io import BytePatchPerception
 
 
 def main() -> int:

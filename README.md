@@ -123,14 +123,24 @@ forward pass, benchmark speed, or train the model.
 ### Build and training entrypoints
 
 ~~~bash
+# Install the CPU PyTorch wheel, YAML and NumPy needed by model assembly/packing.
+pip install -r requirements-2b.txt
+
+# Audit only; no parameter storage is allocated.
 python train_stage1.py
-python train_stage1.py --backend tpu --train --steps 100
-python train_stage2.py --checkpoint <consolidated-checkpoint> --backend tpu --steps 100
+
+# On a provisioned 8-chip Cloud TPU v5e-8 with TorchTPU installed:
+pip install torch_tpu
+bash scripts/launch_tpu_stage1.sh --steps 100
+
+# After stage 1 produces per-rank checkpoint shards:
+bash scripts/launch_tpu_stage2.sh artifacts/qixi_2b/stage1 --steps 100
+
+# Pack a consolidated/merged trained state dict for a separate inference runtime.
 python pack_lowbit.py --checkpoint <trained-checkpoint> --output qixi2b-ternary-2bit.pt
 ~~~
 
-The first command is an audit-only dry run. The other commands require a
-provisioned accelerator and a compatible distributed runtime. The repository's
+The `train_stage1.py` command without `--train` is an audit-only dry run. The launch scripts use TorchTPU's documented topology-discovery helper and one process per device. Real training requires a provisioned eight-chip TPU slice, TorchTPU, a compatible distributed runtime, and checkpoint storage. The repository's
 CI verifies meta assembly only; it does not allocate 2B weights or run TPU
 training. Synthetic batches in the stage-1 entrypoint are wiring smoke inputs,
 not a substitute for a curated training corpus.
