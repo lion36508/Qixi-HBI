@@ -163,3 +163,8 @@ not a distributed DCP directory. It uses PyTorch weights_only=True loading,
 checks the recorded profile when available, and requires strict state key and
 shape equality. A real trained full-state export is not currently included in
 the repository; the loader's stub tests do not prove 2B checkpoint deployment.
+
+The inference adapter serializes a whitelist of public observation fields only.
+Unknown nested object/partner/event keys are omitted before byte-patch encoding,
+and non-finite numeric observations are rejected. Current object-feature
+whitelist is shape, brightness and color.

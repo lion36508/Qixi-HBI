@@ -1,6 +1,7 @@
 """Reusable QixiAgentRuntime observation-to-action API tests."""
 from __future__ import annotations
 
+import json
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -338,3 +339,72 @@ def test_real_50m_model_executes_finite_cpu_observation_to_action_smoke():
     assert torch.isfinite(probabilities).all()
     assert probabilities.sum().item() == pytest.approx(1.0, abs=1e-5)
     assert model.training is True
+
+
+def test_observation_encoder_whitelists_nested_public_fields_only():
+    from src.qixi2b.runtime import _public_observation_view, encode_agent_observation
+
+    raw = observation()
+    raw["hidden_rule"] = "hazardous"
+    raw["private_payload"] = {"token": "do-not-encode"}
+    raw["position"]["hidden_coordinate"] = 999
+    raw["partner"]["private_state"] = "secret"
+    raw["objects"][0]["hidden_rule"] = "safe"
+    raw["objects"][0]["private_note"] = "secret"
+    raw["objects"][0]["features"] = {
+        "shape": "faceted",
+        "brightness": "high",
+        "color": "blue",
+        "hidden_rule": "safe",
+        "secret": "do-not-encode",
+    }
+    raw["last_event"]["hidden_rule"] = "safe"
+    raw["last_event"]["private_state"] = "secret"
+
+    visible = _public_observation_view(raw)
+    serialized = json.dumps(visible, sort_keys=True)
+    assert "hidden_rule" not in serialized
+    assert "private_payload" not in serialized
+    assert "private_state" not in serialized
+    assert "private_note" not in serialized
+    assert visible["objects"][0]["features"] == {
+        "shape": "faceted", "brightness": "high", "color": "blue"
+    }
+    patches, frames = encode_agent_observation(raw, device=torch.device("cpu"))
+    assert patches.shape == (1, 8, 4)
+    assert torch.isfinite(frames).all()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("energy", float("nan")),
+        ("step", float("inf")),
+        ("position.x", float("-inf")),
+        ("partner.trust", float("nan")),
+        ("last_event.risk", float("nan")),
+    ],
+)
+def test_observation_encoder_rejects_nonfinite_public_numbers(field, value):
+    raw = observation()
+    if field.startswith("position."):
+        raw["position"][field.split(".", 1)[1]] = value
+    elif field.startswith("partner."):
+        raw["partner"][field.split(".", 1)[1]] = value
+    elif field.startswith("last_event."):
+        raw["last_event"][field.split(".", 1)[1]] = value
+    else:
+        raw[field] = value
+    with pytest.raises(ValueError, match="finite"):
+        encode_agent_observation(raw, device=torch.device("cpu"))
+
+
+def test_observation_encoder_rejects_invalid_dimensions_and_revision():
+    raw = observation()
+    raw["width"] = 0
+    with pytest.raises(ValueError, match="positive"):
+        encode_agent_observation(raw, device=torch.device("cpu"))
+    raw = observation()
+    raw["rule_revision"] = -1
+    with pytest.raises(ValueError, match="non-negative integer"):
+        encode_agent_observation(raw, device=torch.device("cpu"))

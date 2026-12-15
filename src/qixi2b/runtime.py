@@ -41,47 +41,218 @@ def _unwrap_model(model):
     return current
 
 
+def _finite_observation_number(
+    value: Any,
+    name: str,
+    *,
+    default: float = 0.0,
+) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"observation field {name!r} must be a finite number")
+    try:
+        number = float(default if value is None else value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"observation field {name!r} must be a finite number") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"observation field {name!r} must be finite")
+    return number
+
+
+def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
+    """Whitelist observable world fields and drop arbitrary/private metadata."""
+    if not isinstance(observation, dict):
+        raise TypeError("observation must be a dictionary")
+
+    raw_position = observation.get("position", {})
+    raw_partner = observation.get("partner", {})
+    raw_objects = observation.get("objects", [])
+    raw_event = observation.get("last_event", {})
+    if not isinstance(raw_position, dict):
+        raise TypeError("observation.position must be a dictionary")
+    if not isinstance(raw_partner, dict):
+        raise TypeError("observation.partner must be a dictionary")
+    if not isinstance(raw_objects, (list, tuple)):
+        raise TypeError("observation.objects must be a list")
+    if not isinstance(raw_event, dict):
+        raise TypeError("observation.last_event must be a dictionary")
+
+    position = {
+        "x": _finite_observation_number(raw_position.get("x"), "position.x"),
+        "y": _finite_observation_number(raw_position.get("y"), "position.y"),
+    }
+    raw_partner_position = raw_partner.get("position", {})
+    if not isinstance(raw_partner_position, dict):
+        raise TypeError("observation.partner.position must be a dictionary")
+    partner = {
+        "position": {
+            "x": _finite_observation_number(
+                raw_partner_position.get("x"), "partner.position.x"
+            ),
+            "y": _finite_observation_number(
+                raw_partner_position.get("y"), "partner.position.y"
+            ),
+        },
+        "trust": max(
+            0.0,
+            min(1.0, _finite_observation_number(
+                raw_partner.get("trust"), "partner.trust"
+            )),
+        ),
+    }
+
+    objects = []
+    for index, item in enumerate(raw_objects[:16]):
+        if not isinstance(item, dict):
+            raise TypeError(f"observation.objects[{index}] must be a dictionary")
+        raw_object_position = item.get("position", {})
+        if not isinstance(raw_object_position, dict):
+            raise TypeError(
+                f"observation.objects[{index}].position must be a dictionary"
+            )
+        raw_features = item.get("features", {})
+        if raw_features is None:
+            raw_features = {}
+        if not isinstance(raw_features, dict):
+            raise TypeError(
+                f"observation.objects[{index}].features must be a dictionary"
+            )
+        # The current world exposes these three inspectable physical features.
+        # Unknown feature keys are intentionally excluded from model input.
+        features = {}
+        for key in ("shape", "brightness", "color"):
+            value = raw_features.get(key)
+            if isinstance(value, str):
+                features[key] = value[:128]
+            elif isinstance(value, bool):
+                features[key] = value
+            elif isinstance(value, (int, float)):
+                numeric = _finite_observation_number(
+                    value, f"objects[{index}].features.{key}"
+                )
+                features[key] = numeric
+        identifier = item.get("id")
+        objects.append({
+            "id": None if identifier is None else str(identifier)[:128],
+            "position": {
+                "x": _finite_observation_number(
+                    raw_object_position.get("x"),
+                    f"objects[{index}].position.x",
+                ),
+                "y": _finite_observation_number(
+                    raw_object_position.get("y"),
+                    f"objects[{index}].position.y",
+                ),
+            },
+            "distance": max(
+                0.0,
+                _finite_observation_number(
+                    item.get("distance"), f"objects[{index}].distance"
+                ),
+            ),
+            "features": features,
+        })
+
+    episode_id = observation.get("episode_id")
+    goal = observation.get("goal")
+    if episode_id is not None and not isinstance(episode_id, str):
+        raise TypeError("observation.episode_id must be a string or None")
+    if goal is not None and not isinstance(goal, str):
+        raise TypeError("observation.goal must be a string or None")
+
+    raw_revision = _finite_observation_number(
+        observation.get("rule_revision", 0), "rule_revision"
+    )
+    if raw_revision < 0 or not raw_revision.is_integer():
+        raise ValueError("observation.rule_revision must be a non-negative integer")
+    raw_event_revision = _finite_observation_number(
+        raw_event.get("rule_revision", raw_revision), "last_event.rule_revision"
+    )
+    if raw_event_revision < 0 or not raw_event_revision.is_integer():
+        raise ValueError("last_event.rule_revision must be a non-negative integer")
+    raw_action = raw_event.get("action")
+    action = raw_action if isinstance(raw_action, str) and raw_action in ACTION_NAMES else None
+
+    last_event = {
+        "action": action,
+        "self_caused_harm": raw_event.get("self_caused_harm") is True,
+        "partner_helped": raw_event.get("partner_helped") is True,
+        "obstruction": raw_event.get("obstruction") is True,
+        "inspected": raw_event.get("inspected") is True,
+        "rule_changed": raw_event.get("rule_changed") is True,
+        "rule_revision": int(raw_event_revision),
+        "risk": max(
+            0.0,
+            min(1.0, _finite_observation_number(
+                raw_event.get("risk", 0.0), "last_event.risk"
+            )),
+        ),
+    }
+    energy = max(
+        0.0,
+        min(1.0, _finite_observation_number(
+            observation.get("energy"), "energy"
+        )),
+    )
+    step = _finite_observation_number(observation.get("step"), "step")
+    if step < 0:
+        raise ValueError("observation.step must be non-negative")
+    return {
+        "position": position,
+        "objects": objects,
+        "energy": energy,
+        "partner": partner,
+        "episode_id": None if episode_id is None else episode_id[:128],
+        "goal": None if goal is None else goal[:256],
+        "rule_revision": int(raw_revision),
+        "last_event": last_event,
+        "step": step,
+    }
+
+
 def encode_agent_observation(
     observation: dict[str, Any],
     *,
     device: torch.device,
     max_patches: int = 8,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Encode a public observation into the model's four-byte/six-frame inputs."""
-    if not isinstance(observation, dict):
-        raise TypeError("observation must be a dictionary")
-    visible = {
-        "position": observation.get("position", {}),
-        "objects": observation.get("objects", []),
-        "energy": observation.get("energy", 0.0),
-        "partner": observation.get("partner", {}),
-        "episode_id": observation.get("episode_id"),
-        "goal": observation.get("goal"),
-        "rule_revision": observation.get("rule_revision", 0),
-        "last_event": observation.get("last_event", {}),
-    }
-    text = json.dumps(visible, sort_keys=True, ensure_ascii=False)
+    """Encode only whitelisted public fields into four-byte/six-frame inputs."""
+    if isinstance(max_patches, bool) or not isinstance(max_patches, int):
+        raise ValueError("max_patches must be an integer in [1,64]")
+    if not 1 <= max_patches <= 64:
+        raise ValueError("max_patches must be an integer in [1,64]")
+    visible = _public_observation_view(observation)
+    text = json.dumps(
+        visible, sort_keys=True, ensure_ascii=False, allow_nan=False
+    )
     patches = BytePatchPerception.encode_utf8(
         [text], device=device, max_patches=max_patches
     )
-    position = observation.get("position", {})
-    partner = observation.get("partner", {})
-    width = max(1.0, float(observation.get("width", 8)))
-    height = max(1.0, float(observation.get("height", 8)))
+
+    raw_width = _finite_observation_number(
+        observation.get("width", 8), "width", default=8
+    )
+    raw_height = _finite_observation_number(
+        observation.get("height", 8), "height", default=8
+    )
+    if raw_width <= 0 or raw_height <= 0:
+        raise ValueError("observation width and height must be positive")
+    position = visible["position"]
+    partner = visible["partner"]
     frame_row = [
-        float(position.get("x", 0)) / width,
-        float(position.get("y", 0)) / height,
-        float(observation.get("energy", 0.0)),
-        float(partner.get("trust", 0.0)),
-        float(observation.get("step", 0)) / 1000.0,
-        float(len(observation.get("objects", []))) / 8.0,
+        max(0.0, min(1.0, position["x"] / raw_width)),
+        max(0.0, min(1.0, position["y"] / raw_height)),
+        visible["energy"],
+        partner["trust"],
+        min(1.0, visible["step"] / 1000.0),
+        min(1.0, len(visible["objects"]) / 8.0),
     ]
+    if not all(math.isfinite(value) for value in frame_row):
+        raise ValueError("encoded observation frame contains a non-finite value")
     frames = torch.tensor(
         [frame_row], dtype=torch.float32, device=device
     ).unsqueeze(1)
     frames = frames.expand(-1, patches.shape[1], -1).contiguous()
     return patches, frames
-
 
 def encode_memory_records(
     records: list[dict[str, Any]],

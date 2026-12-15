@@ -453,3 +453,14 @@ profile loader forwards the setting into the cortical core, and profile audits
 report it alongside tensor shapes. Checkpointing recomputes the voxel and
 refiner stages only during training; no hardware memory-saving measurement is
 claimed.
+
+
+### Public observation input boundary
+
+The inference and Stage-2 encoder use a strict public-observation projection.
+Only position, nearby object ID/position/distance, the three currently
+observable object features (shape, brightness, color), energy/trust, episode
+goal/ID, rule revision and a small safe last-event summary are serialized.
+Arbitrary nested keys such as hidden rules, private partner state or unknown
+feature fields are dropped. Non-finite numeric input, invalid world dimensions
+and invalid rule revisions are rejected before model inference.

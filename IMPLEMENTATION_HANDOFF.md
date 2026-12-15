@@ -180,3 +180,4 @@ This is an initial world-learning improvement, not completion of the full target
 - Tests use a tiny stub module to cover exporter-wrapped/raw/wrapped states, profile mismatch, malformed payloads, shape mismatch, DCP rejection and runtime creation. CI does not load a real 2B checkpoint.
 - Added an explicit gradient_checkpointing flag to all three model profile declarations, forwarded it through load_profile() and included it in meta audit reports.
 - Updated the source-level blueprint's next-work list to reflect the shipped inference API and bounded harm/prosocial affect coupling.
+- Hardened the shared public observation encoder with an explicit field whitelist, finite-number validation, bounded feature projection and safe last-event projection. Nested private/unknown fields are excluded before JSON byte-patch encoding; invalid non-finite observations fail before model execution.
