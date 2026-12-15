@@ -1,6 +1,7 @@
 """Deterministic, changing world episodes with private per-episode rules."""
 from __future__ import annotations
 
+import hashlib
 import random
 
 from src.qixi.world import SpatialLifeWorld, WorldObject
@@ -37,11 +38,20 @@ class DynamicEpisodeEngine:
     def next_episode(self) -> SpatialLifeWorld:
         index = self.next_index
         self.next_index += 1
+        # Separate deterministic streams keep the hidden law independent of
+        # visible episode identity and object/world randomization.
         rng = random.Random(self.seed + index * 1_000_003)
         cells = [(x, y) for y in range(self.height) for x in range(self.width)]
         start, object_position, partner_position = rng.sample(cells, 3)
-        episode_id = f"qixi-run-{self.seed}-episode-{index:08d}"
-        hidden_rule = "hazardous" if index % 2 == 0 else "safe"
+        id_digest = hashlib.sha256(
+            f"qixi-episode-id-v1:{self.seed}:{index}".encode("utf-8")
+        ).hexdigest()
+        episode_id = f"qixi-episode-{id_digest[:16]}"
+        rule_digest = hashlib.sha256(
+            f"qixi-hidden-rule-v1:{self.seed}:{index}".encode("utf-8")
+        ).digest()
+        rule_rng = random.Random(int.from_bytes(rule_digest, "big"))
+        hidden_rule = rule_rng.choice(("hazardous", "safe"))
         world = SpatialLifeWorld(
             width=self.width,
             height=self.height,

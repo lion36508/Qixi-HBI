@@ -12,7 +12,10 @@ def test_episode_engine_changes_hidden_facts_and_keeps_them_out_of_observation()
     assert first.episode_id != second.episode_id
     assert first.episode_index == 0 and second.episode_index == 1
     assert first.object.object_id != second.object.object_id
-    assert first.hidden_rule != second.hidden_rule
+    episodes = [first, second] + [engine.next_episode() for _ in range(22)]
+    assert {episode.hidden_rule for episode in episodes} == {"hazardous", "safe"}
+    assert all(episode.episode_id.startswith("qixi-episode-") for episode in episodes)
+    assert all(len(episode.episode_id.rsplit("-", 1)[-1]) == 16 for episode in episodes)
     assert first.goal != second.goal
     assert 16 <= first.flip_at <= 31
     assert 16 <= second.flip_at <= 31
@@ -56,3 +59,17 @@ def test_hidden_rule_revision_changes_inside_episode_without_leaking_rule_name()
     assert observed["rule_revision"] == 1
     assert "hidden_rule" not in observed
     assert world.hidden_rule != initial_rule
+
+
+def test_hidden_rule_sequence_is_reproducible_but_not_encoded_in_episode_id():
+    first_engine = DynamicEpisodeEngine(seed=31415)
+    replay_engine = DynamicEpisodeEngine(seed=31415)
+    first = [first_engine.next_episode() for _ in range(12)]
+    replay = [replay_engine.next_episode() for _ in range(12)]
+
+    assert [item.episode_id for item in first] == [item.episode_id for item in replay]
+    assert [item.hidden_rule for item in first] == [item.hidden_rule for item in replay]
+    assert all(
+        item.episode_id != f"qixi-run-31415-episode-{index:08d}"
+        for index, item in enumerate(first)
+    )
