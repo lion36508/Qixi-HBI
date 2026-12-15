@@ -304,8 +304,10 @@ def main() -> int:
                         help="World steps per independently generated hidden-rule episode.")
     parser.add_argument("--episode-seed", type=int, default=1729,
                         help="Seed for reproducible dynamic world episodes.")
-    parser.add_argument("--output", default="artifacts/qixi_2b/stage2")
+    parser.add_argument("--output", default=None,
+                        help="Checkpoint directory; defaults to artifacts/qixi_<profile>/stage2.")
     args = parser.parse_args()
+    args.output = args.output or f"artifacts/qixi_{args.profile}/stage2"
 
     device = resolve_device(args.backend)
     if device.type == "cpu":

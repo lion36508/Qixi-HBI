@@ -1,8 +1,8 @@
 """Stage-1 JEPA/byte/memory training entrypoint.
 
-Default operation is a meta-device audit only. Real 2B allocation/training requires
-an explicitly provisioned accelerator and --train. This script does not claim
-that a TPU job has run merely because the model fits on the meta device.
+Default operation is a meta-device audit only. Real profile allocation/training
+requires an explicitly provisioned multi-device accelerator and --train. This
+script does not equate a meta-device shape audit with a training run.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
 from src.qixi2b.brain import QixiNet2B
+from src.qixi2b.profiles import load_profile
 from src.qixi2b.ops_3d_lowbit import BudgetedMLP
 from src.qixi2b.dataset import JsonlTransitionDataset, collate_transitions
 
@@ -34,6 +35,7 @@ from src.qixi2b.train_utils import (
     move_runtime_buffers, resolve_device, save_dcp_model_checkpoint,
 )
 from verify_2b import verify
+from verify_profiles import verify_profiles
 
 
 def _wrap_distributed(model, device: torch.device):
@@ -69,10 +71,8 @@ def _wrap_distributed(model, device: torch.device):
         reduce_dtype=torch.float32,
         cast_forward_inputs=True,
     )
-    # Each inner BudgetedStage is invoked with module(...), including when
-    # CorticalThoughtCore advances the refiner one thought tick at a time.
-    # Sharding these small stages separately avoids all-gathering the full 1.116B
-    # refiner as one giant parameter group.
+    # Each inner BudgetedStage is invoked as a module, including the cortical
+    # refiner. Sharding each stage avoids all-gathering a complete refiner group.
     for module in model.modules():
         if isinstance(module, BudgetedMLP):
             for stage in module.stages:
@@ -91,11 +91,14 @@ def _wrap_distributed(model, device: torch.device):
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--profile", choices=["15m", "50m", "2b"], default="2b",
+                        help="Model parameter profile; match this when resuming a checkpoint.")
     parser.add_argument("--backend", choices=["auto", "tpu", "cuda", "cpu"], default="auto")
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--sequence-length", type=int, default=2)
-    parser.add_argument("--output", default="artifacts/qixi_2b/stage1")
+    parser.add_argument("--output", default=None,
+                        help="Checkpoint directory; defaults to artifacts/qixi_<profile>/stage1.")
     parser.add_argument("--resume", default=None,
                         help="Optional DCP checkpoint directory to resume model and AdamW state.")
     parser.add_argument("--checkpoint-every", type=int, default=1000)
@@ -104,9 +107,10 @@ def main() -> int:
     parser.add_argument("--allow-synthetic-data", action="store_true",
                         help="Explicitly allow placeholder synthetic batches for wiring smoke tests.")
     parser.add_argument("--train", action="store_true",
-                        help="Actually allocate the 2B model and run the optimizer.")
+                        help="Actually allocate the selected model profile and run the optimizer.")
     parser.add_argument("--learning-rate", type=float, default=1e-5)
     args = parser.parse_args()
+    args.output = args.output or f"artifacts/qixi_{args.profile}/stage1"
 
     if args.train:
         try:
@@ -127,7 +131,10 @@ def main() -> int:
     else:
         dataset = None
 
-    audit = verify()
+    audit = (
+        verify() if args.profile == "2b"
+        else verify_profiles([args.profile])
+    )
     print(json.dumps({"mode": "meta-audit", **audit}, indent=2))
     if not args.train:
         print("Meta audit complete. No model weights or optimizer state were allocated.")
@@ -135,12 +142,14 @@ def main() -> int:
 
     device = resolve_device(args.backend)
     if device.type == "cpu":
-        raise RuntimeError("Full QIXI-2B training is disabled on CPU; use TPU v5e-8 or a suitable multi-GPU host.")
+        raise RuntimeError("Full QIXI model training is disabled on CPU; use a provisioned TPU or multi-GPU host.")
     if device.type == "xla":
         raise RuntimeError("The legacy PyTorch/XLA training path is not wired in this release; use TorchTPU.")
 
-    # The full FP32 master parameters are first created on host memory, then sharded.
-    model = QixiNet2B()
+    # Build the selected profile before sharding; a resume checkpoint must use
+    # the same profile so tensor shapes and optimizer state remain compatible.
+    selected_profile = load_profile(args.profile)
+    model = QixiNet2B(**selected_profile["model_kwargs"])
     move_runtime_buffers(model, device)
     model = _wrap_distributed(model, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
