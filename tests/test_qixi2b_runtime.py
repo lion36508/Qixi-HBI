@@ -317,3 +317,23 @@ def test_runtime_rejects_zero_policy_mass_before_temperature():
     runtime=QixiAgentRuntime(model,temperature=2.0)
     with pytest.raises(ValueError,match="positive mass"):
         runtime.step(observation())
+
+
+def test_real_50m_model_executes_finite_cpu_observation_to_action_smoke():
+    from src.qixi2b.brain import QixiNet2B
+    from src.qixi2b.profiles import load_profile
+
+    torch.manual_seed(2027)
+    kwargs = dict(load_profile("50m")["model_kwargs"])
+    kwargs["max_thought_ticks"] = 1
+    model = QixiNet2B(**kwargs)
+    runtime = QixiAgentRuntime(
+        model, device="cpu", rollout_horizon=0, deterministic=True,
+        max_patches=2,
+    )
+    result = runtime.step(observation())
+    probabilities = torch.tensor(result["action_probabilities"])
+    assert result["action"] in ACTION_NAMES
+    assert torch.isfinite(probabilities).all()
+    assert probabilities.sum().item() == pytest.approx(1.0, abs=1e-5)
+    assert model.training is True
