@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -114,6 +115,10 @@ def main() -> int:
             parser.error(str(exc))
         if args.batch_size < 1 or args.sequence_length < 1:
             parser.error("--batch-size and --sequence-length must be positive")
+        if args.steps < 1 or args.checkpoint_every < 1:
+            parser.error("--steps and --checkpoint-every must be positive")
+        if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
+            parser.error("--learning-rate must be a finite positive number")
         # Index the dataset before allocating the multi-billion-parameter model.
         dataset = (
             JsonlTransitionDataset(args.dataset, max_patches=args.sequence_length)
@@ -133,8 +138,6 @@ def main() -> int:
         raise RuntimeError("Full QIXI-2B training is disabled on CPU; use TPU v5e-8 or a suitable multi-GPU host.")
     if device.type == "xla":
         raise RuntimeError("The legacy PyTorch/XLA training path is not wired in this release; use TorchTPU.")
-    if args.steps < 1 or args.checkpoint_every < 1:
-        raise ValueError("--steps and --checkpoint-every must be positive")
 
     # The full FP32 master parameters are first created on host memory, then sharded.
     model = QixiNet2B()
