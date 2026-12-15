@@ -73,7 +73,8 @@ class PlannerAffect(nn.Module):
         *,
         dt: float = 1.0,
         harm_signal: torch.Tensor | float | None = None,
-    ) -> dict[str, torch.Tensor]:
+        imagined_trajectories: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor | None]:
         if not math.isfinite(float(dt)) or float(dt) < 0:
             raise ValueError("affect dt must be finite and non-negative")
         features = self.policy(thought)
@@ -84,6 +85,36 @@ class PlannerAffect(nn.Module):
         ambiguity = F.softplus(pooled[:, 16:24])
         epistemic_value = F.softplus(pooled[:, 24:32])
         efe = expected_free_energy(preference, risk, ambiguity, epistemic_value)
+        rollout_candidate_efe = None
+        if imagined_trajectories is not None:
+            if (
+                imagined_trajectories.ndim != 5
+                or imagined_trajectories.shape[0] != thought.shape[0]
+                or imagined_trajectories.shape[1] != len(self.shield.ACTIONS)
+                or imagined_trajectories.shape[-1] != thought.shape[-1]
+            ):
+                raise ValueError(
+                    "imagined_trajectories must have shape [B,8,H,T,d_model]"
+                )
+            # Evaluate the terminal latent state for each imagined action with
+            # the same EFE heads. The diagonal selects the score belonging to
+            # the action whose forecast produced that state.
+            rollout_states = imagined_trajectories[:, :, -1].mean(dim=2)
+            rollout_features = self.policy(rollout_states)
+            rollout_preference = rollout_features[..., 0:8]
+            rollout_risk = F.softplus(rollout_features[..., 8:16])
+            rollout_ambiguity = F.softplus(rollout_features[..., 16:24])
+            rollout_epistemic = F.softplus(rollout_features[..., 24:32])
+            rollout_matrix = expected_free_energy(
+                rollout_preference, rollout_risk,
+                rollout_ambiguity, rollout_epistemic,
+            )
+            rollout_candidate_efe = torch.diagonal(
+                rollout_matrix, dim1=1, dim2=2
+            )
+            # Balance current-state and imagined-outcome estimates; these
+            # latent heads still require environment-grounded calibration.
+            efe = 0.5 * efe + 0.5 * rollout_candidate_efe
 
         affect_target = torch.tanh(pooled[:, 32:39])
         if previous_affect is None:
@@ -122,6 +153,7 @@ class PlannerAffect(nn.Module):
             "action_scores": action_scores,
             "action_probabilities": probabilities,
             "expected_free_energy": efe,
+            "rollout_candidate_efe": rollout_candidate_efe,
             "preference": preference,
             "risk": risk,
             "ambiguity": ambiguity,
