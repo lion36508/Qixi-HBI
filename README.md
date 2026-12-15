@@ -129,7 +129,7 @@ pip install -r requirements-2b.txt
 # Audit only; no parameter storage is allocated.
 python train_stage1.py
 
-# On a provisioned 8-chip Cloud TPU v5e-8 with TorchTPU installed:
+# On a provisioned 8-chip Cloud TPU v5e-8 with TorchTPU installed (or a multi-GPU host with NCCL/FSDP2):
 pip install torch_tpu
 bash scripts/launch_tpu_stage1.sh --dataset datasets/qixi2b_transitions.jsonl --steps 1000 --sequence-length 8
 
@@ -147,7 +147,7 @@ python pack_lowbit.py --checkpoint artifacts/qixi_2b/qixi2b-full-state.pt \
   --output qixi2b-ternary-2bit.pt
 ~~~
 
-Stage 1 and stage 2 save sharded weights with PyTorch Distributed Checkpoint (DCP); `export_full_state.py` gathers a CPU-offloaded full state on rank 0 for the current packer. The `train_stage1.py` command without `--train` is an audit-only dry run. For stage-1 learning, pass a curated JSONL transition file with --dataset; omit it only for synthetic wiring smoke batches. The streaming-indexed dataset format and a tiny synthetic example are documented under datasets/. The launch scripts use TorchTPU's documented topology-discovery helper and one process per device. Real training requires a provisioned eight-chip TPU slice, TorchTPU, a compatible distributed runtime, and checkpoint storage. The repository CI verifies meta assembly and CPU component tests only; it does not allocate 2B weights or run TPU training.
+Stage 1 and stage 2 save sharded weights with PyTorch Distributed Checkpoint (DCP); `export_full_state.py` gathers a CPU-offloaded full state on rank 0 for the current packer. The `train_stage1.py` command without `--train` is an audit-only dry run. For stage-1 learning, pass a curated JSONL transition file with --dataset; omit it only for synthetic wiring smoke batches. The streaming-indexed dataset format and a tiny synthetic example are documented under datasets/. The launch scripts use TorchTPU's documented topology-discovery helper and one process per device. Real TPU training requires a provisioned eight-chip TPU slice, TorchTPU, a compatible distributed runtime, and shared checkpoint storage. The CUDA path uses NCCL/FSDP2 and also requires one process per GPU. The repository CI verifies meta assembly and CPU component tests only; it does not allocate 2B weights or run TPU training.
 
 For new Cloud TPU work, the current PyTorch documentation recommends the
 PyTorch-native TorchTPU backend (torch_tpu); PyTorch/XLA remains a legacy

@@ -24,12 +24,14 @@ from verify_2b import verify
 
 
 def _wrap_distributed(model, device: torch.device):
+    """Apply the same FSDP2 module hierarchy for TPU and multi-GPU CUDA."""
+    import os
+
     rank, world_size = distributed_rank()
     if world_size <= 1:
         raise RuntimeError("2B training requires a multi-device process group; launch all devices")
     if not torch.distributed.is_initialized():
         if device.type == "tpu":
-            import os
             missing = [
                 name for name in ("TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES", "WORLD_SIZE")
                 if not os.environ.get(name)
@@ -40,38 +42,31 @@ def _wrap_distributed(model, device: torch.device):
                     "Run scripts/launch_tpu_stage1.sh (or set): " + ", ".join(missing)
                 )
             torch.distributed.init_process_group(backend="tpu_dist")
-        else:
+        elif device.type == "cuda":
             torch.distributed.init_process_group(backend="nccl")
-    if device.type == "tpu":
-        from torch.distributed.device_mesh import init_device_mesh
-        from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
-        mesh = init_device_mesh("tpu", (world_size,))
-        # Keep sharded optimizer/master weights in FP32 while FSDP2 gathers BF16
-        # parameters for forward/backward compute.
-        mixed_precision = MixedPrecisionPolicy(
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
-            cast_forward_inputs=True,
-        )
-        # FSDP2 wraps from leaves towards the root and moves managed tensors
-        # to the mesh device during wrapping.
-        # Do not independently wrap the refiner: CorticalThoughtCore invokes
-        # refiner.forward_stage() for each internal tick, which is a direct method
-        # call rather than refiner(...). The parent thought_core FSDP group must
-        # own/refetch those weights for the entire core forward.
-        for stage in model.thought_core.voxel_stages:
-            fully_shard(stage, mesh=mesh, mp_policy=mixed_precision)
-        fully_shard(model.thought_core, mesh=mesh, mp_policy=mixed_precision)
-        fully_shard(model, mesh=mesh, mp_policy=mixed_precision)
-        return model
-    from torch.distributed.fsdp import FullyShardedDataParallel, MixedPrecision
-    mixed_precision = MixedPrecision(
+        else:
+            raise RuntimeError(f"FSDP2 backend is not configured for device type {device.type!r}")
+
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+    mesh = init_device_mesh(device.type, (world_size,))
+    mixed_precision = MixedPrecisionPolicy(
         param_dtype=torch.bfloat16,
         reduce_dtype=torch.float32,
-        buffer_dtype=torch.bfloat16,
         cast_forward_inputs=True,
     )
-    return FullyShardedDataParallel(model, device_id=device, mixed_precision=mixed_precision)
+    # Each cortical voxel stage is a real child module and is called with
+    # module(...), so it can safely own an independent FSDP2 all-gather group.
+    for stage in model.thought_core.voxel_stages:
+        fully_shard(stage, mesh=mesh, mp_policy=mixed_precision)
+
+    # The dense refiner's per-tick forward_stage() is invoked as a direct method
+    # call, not refiner(...). Keep its parameters in the parent thought-core
+    # group so its all-gather hooks run before the entire cortical forward.
+    fully_shard(model.thought_core, mesh=mesh, mp_policy=mixed_precision)
+    fully_shard(model, mesh=mesh, mp_policy=mixed_precision)
+    return model
 
 
 def main() -> int:
