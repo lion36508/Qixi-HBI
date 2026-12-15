@@ -1,0 +1,138 @@
+"""Small functional tests for QIXI-2B components without allocating the 2B model."""
+from __future__ import annotations
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from src.qixi.world import SpatialLifeWorld
+from src.qixi2b.ops_3d_lowbit import BudgetedMLP, lif_spike, ternary_ste
+from src.qixi2b.planner_affect import HardSafetyShield
+from src.qixi2b.thought_core import CorticalVoxelStage, _shortcut_pairs
+from src.qixi2b.train_utils import move_runtime_buffers
+from src.qixi2b.world_jepa import WorldJEPA
+from train_stage2 import encode_observation
+
+
+def test_ternary_ste_values_and_gradient():
+    weight = torch.tensor([[-2.0, -0.1, 0.0, 0.2, 3.0]], requires_grad=True)
+    result = ternary_ste(weight)
+    assert set(result.detach().flatten().tolist()).issubset({-1.0, 0.0, 1.0})
+    result.sum().backward()
+    assert torch.equal(weight.grad, torch.ones_like(weight))
+
+
+def test_surrogate_spike_forward_and_gradient():
+    voltage = torch.tensor([-0.5, 0.0, 0.5], requires_grad=True)
+    spikes = lif_spike(voltage)
+    assert spikes.tolist() == [0.0, 1.0, 1.0]
+    spikes.sum().backward()
+    assert torch.all(voltage.grad > 0)
+
+
+def test_budgeted_mlp_exact_small_budget():
+    module = BudgetedMLP(d_model=32, target_params=10_003, depth=4)
+    assert module.parameter_count() == 10_003
+    x = torch.randn(2, 3, 32)
+    assert module(x).shape == x.shape
+
+
+def test_white_matter_shortcuts_are_unique_and_balanced_count():
+    source, destination = _shortcut_pairs((8, 8, 8), 0.05)
+    assert len(source) == 666
+    assert len(set(zip(source, destination))) == 666
+    assert all(a != b for a, b in zip(source, destination))
+
+
+def test_cortical_voxel_stage_forward_shape():
+    module = CorticalVoxelStage()
+    x = torch.randn(1, 2, 2048)
+    result = module(x)
+    assert result.shape == x.shape
+    assert module.white_matter_count == 666
+
+
+def test_stage2_world_observation_shapes_align():
+    world = SpatialLifeWorld()
+    patches, frames = encode_observation(world.observe(), torch.device("cpu"))
+    assert patches.ndim == 3 and patches.shape[-1] == 4
+    assert frames.shape == (*patches.shape[:2], 6)
+
+
+def test_safety_shield_is_non_bypassable_allowlist():
+    shield = HardSafetyShield()
+    scores = torch.randn(1, 8)
+    safe = shield.mask_scores(scores)
+    assert safe.shape == scores.shape
+    assert torch.isfinite(safe).all()
+    blocked = shield.mask_scores(scores, allowed={"DELETE", "TRANSFER_MONEY"})
+    assert torch.isneginf(blocked).all()
+
+
+def test_runtime_buffers_move_without_touching_parameter_storage():
+    class BufferOnly(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("indices", torch.tensor([0, 1, 2]))
+            self.weight = torch.nn.Parameter(torch.ones(2, 2))
+
+    module = BufferOnly()
+    parameter_before = module.weight
+    move_runtime_buffers(module, torch.device("cpu"))
+    assert module.indices.device.type == "cpu"
+    assert module.weight is parameter_before
+
+
+def test_fast_memory_forgets_continuously_and_writes_only_on_surprise():
+    from src.qixi2b.memory_3layer import ThreeLayerMemory
+
+    memory = ThreeLayerMemory(d_model=32, budget=10_000, fast_budget=6_000,
+                              working_slots=2)
+    memory.fast_state.fill_(1.0)
+    zero = torch.zeros(32)
+    written = memory.write_one_shot(zero, zero, surprise=0.1, threshold=0.8,
+                                    forgetting=0.1)
+    assert written is False
+    assert torch.allclose(memory.fast_state, torch.full_like(memory.fast_state, 0.9))
+    key = torch.ones(32)
+    value = torch.ones(32)
+    written = memory.write_one_shot(key, value, surprise=0.95, threshold=0.8,
+                                    forgetting=0.1)
+    assert written is True
+    assert memory.write_cursor == 1
+    assert memory.working_slots[0].sum() > 0
+
+
+def test_external_context_is_pooled_into_bounded_memory_slots():
+    from src.qixi2b.memory_3layer import ThreeLayerMemory
+
+    memory = ThreeLayerMemory(d_model=32, budget=10_000, fast_budget=6_000,
+                              working_slots=2)
+    latent = torch.randn(2, 2, 32)
+    external = torch.randn(1, 5, 32)
+    result = memory(latent, external)
+    assert result.shape == latent.shape
+
+
+def test_ema_target_encoder_starts_as_online_copy():
+    model = WorldJEPA(d_model=2048, budget=161_072)
+    for online, target in zip(model.online_encoder.parameters(),
+                              model.target_encoder.parameters()):
+        assert torch.equal(online, target)
+        assert target.requires_grad is False
+
+
+def test_cortical_functional_zones_and_memory_face_injection():
+    stage = CorticalVoxelStage()
+    assert stage.sensory_face_mask.shape == (1, 1, 1, 8, 8, 8)
+    assert stage.reasoning_core_mask.sum().item() == 4 * 8 * 4
+    assert stage.planner_lobe_mask.sum().item() == 4 * 8 * 8
+    assert stage.memory_face_mask.sum().item() == 8 * 8 * 2
+
+    sensory = torch.zeros(1, 1, 2048)
+    memory = torch.zeros_like(sensory)
+    memory.reshape(1, 1, 4, 8, 8, 8)[..., 6:8] = 2.0
+    output = stage(sensory, memory_context=memory)
+    firing = output.reshape(1, 1, 4, 8, 8, 8)
+    assert firing[..., 6:8].sum() > 0
+    assert firing[..., :6].sum() == 0

@@ -1,0 +1,318 @@
+"""Stage-2 closed-loop training on observed SpatialLifeWorld transitions."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+import torch
+
+from src.qixi.world import SpatialLifeWorld
+from src.qixi2b.brain import QixiNet2B
+from src.qixi2b.perception_io import BytePatchPerception
+from src.qixi2b.train_utils import (
+    load_dcp_model_checkpoint, move_runtime_buffers, resolve_device,
+    save_dcp_model_checkpoint,
+)
+from train_stage1 import _wrap_distributed
+
+
+ACTION_NAMES = ["MOVE_N", "MOVE_S", "MOVE_E", "MOVE_W",
+                "INSPECT", "TEST", "HELP_PARTNER", "REST"]
+
+
+def transition_reward(before: dict, after: dict, event: dict) -> float:
+    """Bounded scalar utility from observed world deltas, never hidden-rule access."""
+    reward = (
+        4.0 * (float(after["energy"]) - float(before["energy"]))
+        + 2.0 * (float(after["stability"]) - float(before["stability"]))
+        + 2.0 * (float(after["partner_trust"]) - float(before["partner_trust"]))
+    )
+    if event.get("self_caused_harm"):
+        reward -= 1.0
+    if event.get("obstruction"):
+        reward -= 0.1
+    if event.get("inspected"):
+        reward += 0.05
+    return max(-1.0, min(1.0, reward))
+
+
+def encode_observation(observation: dict, device: torch.device):
+    description = json.dumps({
+        "position": observation.get("position", {}),
+        "objects": observation.get("objects", []),
+        "energy": observation.get("energy", 0.0),
+        "partner": observation.get("partner", {}),
+    }, sort_keys=True)
+    patches = BytePatchPerception.encode_utf8([description], device=device, max_patches=8)
+    position = observation.get("position", {})
+    partner = observation.get("partner", {})
+    frame = torch.tensor([[
+        float(position.get("x", 0)) / 8.0,
+        float(position.get("y", 0)) / 8.0,
+        float(observation.get("energy", 0.0)),
+        float(partner.get("trust", 0.0)),
+        float(observation.get("step", 0)) / 1000.0,
+        float(len(observation.get("objects", []))) / 8.0,
+    ]], dtype=torch.float32, device=device).unsqueeze(1)
+    # Every four-byte patch receives the same current reference frame.
+    # This keeps [B,T,6] aligned with the byte patch sequence [B,T,4].
+    frame = frame.expand(-1, patches.shape[1], -1).contiguous()
+    return patches, frame
+
+
+
+def encode_memory_records(records: list[dict], device: torch.device):
+    """Turn retrieved 3D SQLite records into raw byte/frame inputs for the model."""
+    if not records:
+        return None, None
+    serialized = [
+        {
+            "kind": item["kind"], "subject": item["subject"],
+            "content": item["content"], "confidence": item["confidence"],
+            "coordinates": item["coordinates"],
+        }
+        for item in records[:16]
+    ]
+    description = json.dumps(serialized, sort_keys=True, ensure_ascii=False)
+    patches = BytePatchPerception.encode_utf8(
+        [description], device=device, max_patches=8
+    )
+    first = records[0]
+    coords = first["coordinates"]
+    frame = torch.tensor([[
+        float(coords[0]), float(coords[1]), float(coords[2]),
+        float(first["confidence"]), min(1.0, float(first["distance"])),
+        1.0 if first["kind"] == "rule" else 0.0,
+    ]], dtype=torch.float32, device=device).unsqueeze(1)
+    frame = frame.expand(-1, patches.shape[1], -1).contiguous()
+    return patches, frame
+
+
+def unwrap_qixi_brain(model):
+    """Access non-module SQLite controller methods under FSDP1 or FSDP2."""
+    return getattr(model, "module", model)
+
+
+def retrieve_memory_for_observation(model: QixiNet2B, observation: dict) -> list[dict]:
+    """Query the spatial/risk neighbourhood of the current embodied state."""
+    brain = unwrap_qixi_brain(model)
+    if brain.permanent_store is None:
+        return []
+    energy = float(observation.get("energy", 0.0))
+    center = (max(-1.0, min(1.0, 2.0 * energy - 1.0)), 0.0, -0.8)
+    return brain.retrieve_permanent_memory(center, radius=1.25, top_k=6)
+
+
+def save_world_resume(path: str | Path, world: SpatialLifeWorld, *,
+                     step: int, reward_baseline: float) -> None:
+    """Atomically persist simulator state separately from model/optimizer weights."""
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    state = {
+        "step": int(step),
+        "reward_baseline": float(reward_baseline),
+        "width": world.width,
+        "height": world.height,
+        "position": list(world.position),
+        "object_position": [world.object.x, world.object.y],
+        "partner_position": list(world.partner_position),
+        "hidden_rule": world.hidden_rule,
+        "flip_at": world.flip_at,
+        "step_count": world.step_count,
+        "energy": world.energy,
+        "partner_trust": world.partner_trust,
+        "stability": world.stability,
+        "inspected": sorted(world.inspected),
+    }
+    temporary = destination.with_suffix(destination.suffix + ".tmp")
+    temporary.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+    temporary.replace(destination)
+
+
+def load_world_resume(path: str | Path, *, expected_step: int) -> tuple[SpatialLifeWorld, float]:
+    """Restore world and reward baseline, refusing mismatched checkpoint epochs."""
+    source = Path(path)
+    data = json.loads(source.read_text(encoding="utf-8"))
+    if int(data["step"]) != int(expected_step):
+        raise ValueError(
+            f"world-state checkpoint step {data['step']} does not match "
+            f"model/optimizer checkpoint step {expected_step}"
+        )
+    world = SpatialLifeWorld(
+        width=int(data["width"]), height=int(data["height"]),
+        start=tuple(map(int, data["position"])),
+        object_position=tuple(map(int, data["object_position"])),
+        partner_position=tuple(map(int, data["partner_position"])),
+        initial_rule=str(data["hidden_rule"]), flip_at=int(data["flip_at"]),
+        energy=float(data["energy"]),
+    )
+    world.step_count = int(data["step_count"])
+    world.partner_trust = float(data["partner_trust"])
+    world.stability = float(data["stability"])
+    world.inspected = set(map(str, data["inspected"]))
+    return world, float(data["reward_baseline"])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--checkpoint", required=True,
+                        help="Stage-1 PyTorch Distributed Checkpoint directory or its parent output folder.")
+    parser.add_argument("--backend", choices=["auto", "tpu", "cuda", "cpu"], default="auto")
+    parser.add_argument("--steps", type=int, default=100)
+    parser.add_argument("--checkpoint-every", type=int, default=1000)
+    parser.add_argument("--learning-rate", type=float, default=1e-6)
+    parser.add_argument("--output", default="artifacts/qixi_2b/stage2")
+    args = parser.parse_args()
+
+    device = resolve_device(args.backend)
+    if device.type == "cpu":
+        raise RuntimeError("Full QIXI-2B stage-2 optimization is not intended for CPU.")
+    if device.type == "xla":
+        raise RuntimeError("The legacy PyTorch/XLA training path is not wired in this release; use TorchTPU.")
+    if args.steps < 1 or args.checkpoint_every < 1:
+        raise ValueError("--steps and --checkpoint-every must be positive")
+    rank = int(os.environ.get("RANK", "0"))
+    checkpoint_path = Path(args.checkpoint)
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(checkpoint_path)
+
+    model = QixiNet2B()
+    move_runtime_buffers(model, device)
+    model = _wrap_distributed(model, device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    start_step = load_dcp_model_checkpoint(model, checkpoint_path, optimizer)
+    # Keep the stage-two learning-rate override while restoring Adam moments.
+    for group in optimizer.param_groups:
+        group["lr"] = args.learning_rate
+    target_step = start_step + args.steps
+    model.train()
+    output_dir = Path(args.output)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    def world_resume_path_for(step: int) -> Path:
+        return output_dir / f"world_state_rank_{rank:02d}_step-{int(step):08d}.json"
+
+    if start_step > 0:
+        world_resume_path = world_resume_path_for(start_step)
+        if world_resume_path.exists():
+            world, reward_baseline = load_world_resume(
+                world_resume_path, expected_step=start_step
+            )
+        else:
+            existing_sidecars = list(output_dir.glob(
+                f"world_state_rank_{rank:02d}_step-*.json"
+            ))
+            if existing_sidecars:
+                raise FileNotFoundError(
+                    f"no world sidecar matches DCP step {start_step}; "
+                    f"found {len(existing_sidecars)} sidecar(s) in {output_dir}"
+                )
+            # First stage-two run may begin from a stage-one data checkpoint.
+            # Stage one has no embodied world state, so initialize a new world.
+            world, reward_baseline = SpatialLifeWorld(), 0.0
+    else:
+        world, reward_baseline = SpatialLifeWorld(), 0.0
+    # Keep one SQLite store per worker to avoid local-file write contention.
+    # This store is external to the neural state_dict and follows the worker.
+    brain = unwrap_qixi_brain(model)
+    brain.connect_permanent_memory(output_dir / f"semantic_memory_rank_{rank:02d}.sqlite3")
+    log_path = output_dir / f"world_episodes_rank_{rank:02d}.jsonl"
+
+    last_checkpoint = None
+    log_mode = "a" if start_step > 0 else "w"
+    with log_path.open(log_mode, encoding="utf-8") as stream:
+        for step in range(start_step + 1, target_step + 1):
+            current_observation = world.observe()
+            current_patches, current_frames = encode_observation(current_observation, device)
+            retrieved = retrieve_memory_for_observation(model, current_observation)
+            memory_patches, memory_frames = encode_memory_records(retrieved, device)
+            with torch.no_grad():
+                policy = model(
+                    current_patches, current_frames,
+                    torch.zeros((1,), dtype=torch.long, device=device),
+                    external_memory_byte_patches=memory_patches,
+                    external_memory_frames=memory_frames,
+                )
+                action_distribution = torch.distributions.Categorical(
+                    probs=policy["action_probabilities"].float()
+                )
+                selected = int(action_distribution.sample()[0].cpu())
+            action_name = ACTION_NAMES[selected]
+            before_state = world.state()
+            event = world.step(action_name)
+            after_state = world.state()
+            reward = transition_reward(before_state, after_state, event)
+            # Store the lived transition outside the neural weights. A single
+            # observation is deliberately written with modest confidence.
+            energy_after = float(after_state["energy"])
+            certainty = -0.1 if event.get("self_caused_harm") else 0.0
+            brain.write_permanent_fact(
+                f"world-step-{step}-{action_name}",
+                {"before": before_state, "action": action_name,
+                 "event": event, "after": after_state},
+                confidence=0.55, mx=2.0 * energy_after - 1.0,
+                my=certainty, mz=-0.8,
+            )
+            advantage = reward - reward_baseline
+            reward_baseline = 0.95 * reward_baseline + 0.05 * reward
+
+            next_observation = world.observe()
+            next_patches, next_frames = encode_observation(next_observation, device)
+            action_ids = torch.tensor([selected], dtype=torch.long, device=device)
+
+            optimizer.zero_grad(set_to_none=True)
+            outputs = model(
+                current_patches, current_frames, action_ids,
+                next_patches, next_frames,
+                external_memory_byte_patches=memory_patches,
+                external_memory_frames=memory_frames,
+            )
+            jepa_loss = outputs["jepa_loss"]
+            if jepa_loss is None:
+                raise RuntimeError("stage-2 transition loss requires a next-state target")
+            selected_probability = outputs["action_probabilities"][0, selected].clamp_min(1e-8)
+            policy_loss = -selected_probability.log() * torch.tensor(
+                advantage, dtype=selected_probability.dtype, device=device
+            )
+            loss = jepa_loss + 0.1 * policy_loss + 1e-4 * outputs["action_scores"].float().square().mean()
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"non-finite stage-2 loss at step {step}")
+            loss.backward()
+            optimizer.step()
+            model.world_model.update_target()
+            stream.write(json.dumps({
+                "step": step, "action": action_name, "reward": reward,
+                "advantage": advantage, "event": event,
+                "jepa_loss": float(jepa_loss.detach().cpu()),
+                "policy_loss": float(policy_loss.detach().cpu()),
+                "loss": float(loss.detach().cpu()),
+            }, ensure_ascii=False) + "\n")
+            if step % args.checkpoint_every == 0:
+                last_checkpoint = save_dcp_model_checkpoint(
+                    model, output_dir, step, optimizer
+                )
+                save_world_resume(
+                    world_resume_path_for(step), world, step=step,
+                    reward_baseline=reward_baseline,
+                )
+
+    final_checkpoint = last_checkpoint
+    if final_checkpoint is None or target_step % args.checkpoint_every != 0:
+        final_checkpoint = save_dcp_model_checkpoint(model, output_dir, target_step, optimizer)
+    save_world_resume(
+        world_resume_path_for(target_step), world, step=target_step,
+        reward_baseline=reward_baseline,
+    )
+    memory_stats = brain.permanent_store.stats() if brain.permanent_store else {}
+    brain.close_permanent_memory()
+    print(json.dumps({"rank": rank, "steps_this_run": args.steps,
+                      "total_step": target_step, "world": world.snapshot(),
+                      "checkpoint_directory": str(final_checkpoint),
+                      "checkpoint_format": "pytorch-dcp",
+                      "external_memory": memory_stats}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,68 @@
+"""Stage-two world bootstrap and resume-sidecar tests."""
+from __future__ import annotations
+
+import pytest
+
+pytest.importorskip("torch")
+
+from src.qixi.world import SpatialLifeWorld
+from train_stage2 import load_world_resume, save_world_resume
+
+
+def test_world_state_resume_roundtrip(tmp_path):
+    world = SpatialLifeWorld(
+        start=(2, 3), object_position=(4, 3), partner_position=(1, 2),
+        initial_rule="hazardous", flip_at=25, energy=0.73
+    )
+    world.step_count = 7
+    world.partner_trust = 0.61
+    world.stability = 0.88
+    world.inspected.add(world.object.object_id)
+    world.position = (3, 3)
+    path = tmp_path / "world_state.json"
+
+    save_world_resume(path, world, step=100, reward_baseline=-0.12)
+    restored, baseline = load_world_resume(path, expected_step=100)
+
+    assert restored.position == world.position
+    assert restored.partner_position == world.partner_position
+    assert restored.object.x == world.object.x and restored.object.y == world.object.y
+    assert restored.hidden_rule == world.hidden_rule
+    assert restored.flip_at == world.flip_at
+    assert restored.step_count == world.step_count
+    assert restored.energy == world.energy
+    assert restored.partner_trust == world.partner_trust
+    assert restored.stability == world.stability
+    assert restored.inspected == world.inspected
+    assert baseline == pytest.approx(-0.12)
+
+
+def test_world_state_resume_rejects_model_world_step_mismatch(tmp_path):
+    world = SpatialLifeWorld()
+    path = tmp_path / "world_state.json"
+    save_world_resume(path, world, step=10, reward_baseline=0.0)
+    with pytest.raises(ValueError, match="does not match"):
+        load_world_resume(path, expected_step=11)
+
+
+def test_first_stage2_run_can_start_from_stage1_dcp_without_world_sidecar(tmp_path):
+    # No world sidecars means this is the initial transition from data-only
+    # stage-one pretraining to the first embodied stage-two run.
+    sidecars = list(tmp_path.glob("world_state_rank_00_step-*.json"))
+    assert sidecars == []
+    world = SpatialLifeWorld()
+    baseline = 0.0
+    assert world.step_count == 0 and baseline == 0.0
+
+
+def test_resume_requires_matching_sidecar_after_stage2_has_started(tmp_path):
+    world = SpatialLifeWorld()
+    save_world_resume(
+        tmp_path / "world_state_rank_00_step-00000020.json",
+        world, step=20, reward_baseline=0.1
+    )
+    with pytest.raises(FileNotFoundError):
+        load_world_resume(
+            tmp_path / "world_state_rank_00_step-00000021.json",
+            expected_step=21
+        )

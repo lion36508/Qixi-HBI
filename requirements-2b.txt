@@ -1,0 +1,4 @@
+# Optional dependencies for 2B model assembly, meta-shape verification and training.
+torch>=2.6,<3.0
+PyYAML>=6.0,<7.0
+numpy>=1.26,<3.0
