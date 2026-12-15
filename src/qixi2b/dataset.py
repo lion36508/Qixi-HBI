@@ -61,15 +61,18 @@ class JsonlTransitionDataset(Dataset):
 
     @staticmethod
     def _action_id(value: Any) -> int:
+        if isinstance(value, bool):
+            raise ValueError("action must be a declared action name or integer id")
         if isinstance(value, str):
             key = value.upper()
             if key not in ACTION_TO_ID:
                 raise ValueError(f"unsupported action: {value}")
             return ACTION_TO_ID[key]
-        result = int(value)
-        if not 0 <= result < len(ACTION_TO_ID):
+        if not isinstance(value, int):
+            raise ValueError("action id must be an integer in [0,7]")
+        if not 0 <= value < len(ACTION_TO_ID):
             raise ValueError("action id must be in [0,7]")
-        return result
+        return value
 
     def __getitem__(self, index: int):
         with self.path.open("rb") as stream:
@@ -80,9 +83,14 @@ class JsonlTransitionDataset(Dataset):
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError(f"invalid JSONL transition at row {index}") from exc
 
+        if not isinstance(record, dict):
+            raise ValueError(f"row {index} must be a JSON object")
         for field in ("text", "next_text", "frame", "next_frame", "action"):
             if field not in record:
                 raise ValueError(f"row {index} missing required field {field!r}")
+        for field in ("text", "next_text"):
+            if not isinstance(record[field], str):
+                raise ValueError(f"row {index} field {field!r} must be a string")
         patches = BytePatchPerception.encode_utf8(
             [str(record["text"])], max_patches=self.max_patches
         )[0]
