@@ -18,8 +18,8 @@ from src.qixi2b.brain import QixiNet2B
 from src.qixi2b.ops_3d_lowbit import BudgetedMLP
 from src.qixi2b.dataset import JsonlTransitionDataset, collate_transitions
 from src.qixi2b.train_utils import (
-    distributed_rank, make_synthetic_batch, move_runtime_buffers, resolve_device,
-    save_dcp_model_checkpoint,
+    distributed_rank, load_dcp_model_checkpoint, make_synthetic_batch,
+    move_runtime_buffers, resolve_device, save_dcp_model_checkpoint,
 )
 from verify_2b import verify
 
@@ -84,6 +84,9 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--sequence-length", type=int, default=2)
     parser.add_argument("--output", default="artifacts/qixi_2b/stage1")
+    parser.add_argument("--resume", default=None,
+                        help="Optional DCP checkpoint directory to resume model and AdamW state.")
+    parser.add_argument("--checkpoint-every", type=int, default=1000)
     parser.add_argument("--dataset", default=None,
                         help="Optional JSONL transition dataset; omit only for synthetic wiring smoke batches.")
     parser.add_argument("--train", action="store_true",
@@ -102,14 +105,21 @@ def main() -> int:
         raise RuntimeError("Full QIXI-2B training is disabled on CPU; use TPU v5e-8 or a suitable multi-GPU host.")
     if device.type == "xla":
         raise RuntimeError("The legacy PyTorch/XLA training path is not wired in this release; use TorchTPU.")
-    if args.steps < 1:
-        raise ValueError("--steps must be positive")
+    if args.steps < 1 or args.checkpoint_every < 1:
+        raise ValueError("--steps and --checkpoint-every must be positive")
 
     # The full FP32 master parameters are first created on host memory, then sharded.
     model = QixiNet2B()
     move_runtime_buffers(model, device)
     model = _wrap_distributed(model, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    start_step = 0
+    if args.resume:
+        start_step = load_dcp_model_checkpoint(model, args.resume, optimizer)
+        for group in optimizer.param_groups:
+            group["lr"] = args.learning_rate
+    if start_step >= args.steps:
+        raise ValueError(f"resume checkpoint step {start_step} must be lower than target --steps {args.steps}")
     rank, world_size = distributed_rank()
     model.train()
     loader = None
@@ -130,7 +140,8 @@ def main() -> int:
             print(json.dumps({"dataset": str(args.dataset), "records": len(dataset),
                               "batch_size": args.batch_size, "sequence_length": args.sequence_length}))
 
-    for step in range(1, args.steps + 1):
+    last_saved_step = start_step
+    for step in range(start_step + 1, args.steps + 1):
         if loader is None:
             batch = make_synthetic_batch(device, args.batch_size, args.sequence_length)
         else:
@@ -153,13 +164,25 @@ def main() -> int:
         loss.backward()
         optimizer.step()
         model.world_model.update_target()
+        if step % args.checkpoint_every == 0:
+            checkpoint_path = save_dcp_model_checkpoint(
+                model, args.output, step, optimizer
+            )
+            last_saved_step = step
+            if rank == 0:
+                print(json.dumps({"checkpoint": str(checkpoint_path), "step": step,
+                                  "format": "pytorch-dcp"}))
         if rank == 0 and (step == 1 or step % 10 == 0):
             print(json.dumps({"step": step, "loss": float(loss.detach().cpu()),
                               "world_size": world_size, "device": str(device)}))
 
-    checkpoint_path = save_dcp_model_checkpoint(model, args.output, args.steps, optimizer)
-    if rank == 0:
-        print(json.dumps({"checkpoint": str(checkpoint_path), "format": "pytorch-dcp"}))
+    if last_saved_step != args.steps:
+        checkpoint_path = save_dcp_model_checkpoint(
+            model, args.output, args.steps, optimizer
+        )
+        if rank == 0:
+            print(json.dumps({"checkpoint": str(checkpoint_path), "step": args.steps,
+                              "format": "pytorch-dcp"}))
     if torch.distributed.is_initialized():
         torch.distributed.barrier()
     return 0

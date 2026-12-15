@@ -111,6 +111,7 @@ def main() -> int:
                         help="Stage-1 PyTorch Distributed Checkpoint directory or its parent output folder.")
     parser.add_argument("--backend", choices=["auto", "tpu", "cuda", "cpu"], default="auto")
     parser.add_argument("--steps", type=int, default=100)
+    parser.add_argument("--checkpoint-every", type=int, default=1000)
     parser.add_argument("--learning-rate", type=float, default=1e-6)
     parser.add_argument("--output", default="artifacts/qixi_2b/stage2")
     args = parser.parse_args()
@@ -120,8 +121,8 @@ def main() -> int:
         raise RuntimeError("Full QIXI-2B stage-2 optimization is not intended for CPU.")
     if device.type == "xla":
         raise RuntimeError("The legacy PyTorch/XLA training path is not wired in this release; use TorchTPU.")
-    if args.steps < 1:
-        raise ValueError("--steps must be positive")
+    if args.steps < 1 or args.checkpoint_every < 1:
+        raise ValueError("--steps and --checkpoint-every must be positive")
     rank = int(os.environ.get("RANK", "0"))
     checkpoint_path = Path(args.checkpoint)
     if not checkpoint_path.exists():
@@ -131,10 +132,12 @@ def main() -> int:
     move_runtime_buffers(model, device)
     model = _wrap_distributed(model, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
-    load_dcp_model_checkpoint(model, checkpoint_path, optimizer)
+    start_step = load_dcp_model_checkpoint(model, checkpoint_path, optimizer)
     # Keep the stage-two learning-rate override while restoring Adam moments.
     for group in optimizer.param_groups:
         group["lr"] = args.learning_rate
+    if start_step >= args.steps:
+        raise ValueError(f"resume checkpoint step {start_step} must be lower than target --steps {args.steps}")
     model.train()
     world = SpatialLifeWorld()
     output_dir = Path(args.output)
@@ -146,9 +149,10 @@ def main() -> int:
     log_path = output_dir / f"world_episodes_rank_{rank:02d}.jsonl"
 
     last_checkpoint = None
-    with log_path.open("w", encoding="utf-8") as stream:
+    log_mode = "a" if start_step > 0 else "w"
+    with log_path.open(log_mode, encoding="utf-8") as stream:
         reward_baseline = 0.0
-        for step in range(1, args.steps + 1):
+        for step in range(start_step + 1, args.steps + 1):
             current_observation = world.observe()
             current_patches, current_frames = encode_observation(current_observation, device)
             retrieved = retrieve_memory_for_observation(model, current_observation)
@@ -214,13 +218,13 @@ def main() -> int:
                 "policy_loss": float(policy_loss.detach().cpu()),
                 "loss": float(loss.detach().cpu()),
             }, ensure_ascii=False) + "\n")
-            if step % 20 == 0:
+            if step % args.checkpoint_every == 0:
                 last_checkpoint = save_dcp_model_checkpoint(
                     model, output_dir, step, optimizer
                 )
 
     final_checkpoint = last_checkpoint
-    if final_checkpoint is None or args.steps % 20 != 0:
+    if final_checkpoint is None or args.steps % args.checkpoint_every != 0:
         final_checkpoint = save_dcp_model_checkpoint(model, output_dir, args.steps, optimizer)
     memory_stats = brain.permanent_store.stats() if brain.permanent_store else {}
     brain.close_permanent_memory()
