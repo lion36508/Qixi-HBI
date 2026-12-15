@@ -73,7 +73,6 @@ def save_dcp_model_checkpoint(model, output: str | Path, step: int,
                               optimizer: torch.optim.Optimizer | None = None) -> Path:
     """Save canonical FSDP2 model and optional optimizer state via PyTorch DCP."""
     import torch.distributed.checkpoint as dcp
-    from torch.distributed.checkpoint import DefaultLoadPlanner
     from torch.distributed.checkpoint.state_dict import (
         StateDictOptions,
         get_model_state_dict,
@@ -100,6 +99,7 @@ def load_dcp_model_checkpoint(model, checkpoint_path: str | Path,
                               optimizer: torch.optim.Optimizer | None = None) -> int:
     """Load canonical FSDP2 model and optional optimizer states from a DCP checkpoint."""
     import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint import DefaultLoadPlanner
     from torch.distributed.checkpoint.state_dict import (
         StateDictOptions,
         get_model_state_dict,
