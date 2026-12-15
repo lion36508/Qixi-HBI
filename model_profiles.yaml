@@ -1,3 +1,4 @@
+version: "0.1.0"
 profiles:
   2b:
     description: Full QIXI-2B research assembly

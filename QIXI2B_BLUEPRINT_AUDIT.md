@@ -9,7 +9,7 @@
 
 | Blueprint item | Current implementation | Status / qualification |
 |---|---|---|
-| Common latent width 2048 and 256-byte input | `2b.yaml`, `perception_io.py` | Implemented as a byte-patch prototype; not a complete language tokenizer/decoder |
+| Common latent width 2048 and 256-byte input | `model_profiles.yaml`, `perception_io.py` | Implemented as a byte-patch prototype; not a complete language tokenizer/decoder |
 | Exact 2,000,000,000 parameter budget | `brain.py`, `verify_2b.py` | Meta-device count/shape audit; does not allocate or train all weights |
 | Scale-preserving ternary STE projections and surrogate LIF | `ops_3d_lowbit.py`, `thought_core.py` | Per-tensor scaled {-s,0,+s} forward values with identity STE gradient; dense PyTorch kernels, no zero-multiply or speedup claim |
 | 24 cortical stages, 8×8×8 voxels, 4 channels | `thought_core.py` | Shape and recurrent lattice implemented; stages process sequence positions as ticks |
@@ -56,3 +56,13 @@ Affect feedback now uses a shared event projection for harm, prosocial help,
 success and obstruction, with bounded cross-channel updates to the existing
 seven-channel state. This remains a small deterministic appraisal mechanism,
 not a full OCC model or evidence of felt emotion.
+
+
+## Canonical configuration
+
+The single source of truth for all model sizes and architecture controls is
+`model_profiles.yaml` (profiles: 15m, 50m, 2b). `2b.yaml` is now a
+compatibility pointer only; `verify_2b.py` follows it to the canonical 2B
+profile. The meta audit constructs QixiNet2B from the same kwargs returned by
+`load_profile("2b")`, so training and verification no longer carry separate
+parameter, stage, gating or memory-budget declarations.

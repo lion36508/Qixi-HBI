@@ -248,8 +248,9 @@ packer implements simple 2-bit packing, not entropy coding; it does not claim
 a 620 MB measured mobile runtime or prove that the resulting model can run on
 a phone.
 
-See 2b.yaml, MODEL_CARD.md and REFERENCES.md for the declared model
-configuration, limitations and current TPU/PyTorch documentation.
+See model_profiles.yaml, MODEL_CARD.md and REFERENCES.md for the canonical
+model configuration, limitations and current TPU/PyTorch documentation.
+The deprecated 2b.yaml file is retained as a pointer for older scripts.
 
 
 ### Reusable inference API

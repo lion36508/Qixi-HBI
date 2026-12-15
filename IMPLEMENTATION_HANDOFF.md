@@ -305,3 +305,11 @@ This is an initial world-learning improvement, not completion of the full target
 
 - QixiNet2B exposes the exact count of per-sample FP32 fast-memory writes that pass the configured surprise threshold.
 - Stage-2 episode JSONL logs record fast_memory_writes alongside the JEPA surprise score, making a measured one-shot write distinct from prediction surprise alone.
+
+
+## 2026-12-15 — One canonical model-profile configuration
+
+- Moved the top-level version into model_profiles.yaml and retained 15M/50M/2B architecture and parameter budgets there as the sole active source of truth.
+- verify_2b.py now constructs QixiNet2B from load_profile("2b") kwargs, including cortical stage/gating, memory, white-matter and checkpointing settings, rather than using separate hard-coded constructor defaults.
+- verify_2b.py defaults to model_profiles.yaml. The old 2b.yaml is a compatibility pointer and is followed automatically; explicit historical/custom legacy config mappings remain supported.
+- Updated the legacy build-inspector notebook, README and blueprint audit to read the canonical 2B profile.
