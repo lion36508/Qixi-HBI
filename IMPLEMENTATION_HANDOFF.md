@@ -291,3 +291,11 @@ This is an initial world-learning improvement, not completion of the full target
 - The synthetic transition generator's fallback six-float frame now includes z and nearest-object 3D distance.
 - Stage-1's default sequence length is eight patches, matching the complete world sensor; structured observations fail clearly when a smaller patch budget is explicitly requested.
 - Added regression coverage for exact sensor parity between online encoding and JSONL loading, plus rejection of undersized world-sensor budgets.
+
+
+## 2026-12-15 — Working-slot memory read-path completion
+
+- Found that one-shot surprise writes updated working_slots but the memory forward path did not consume those slots.
+- Added an explicit pooled working-slot context to ThreeLayerMemory.forward alongside the FP32 fast-state query, learned fast-weight network and permanent-query network.
+- Added a regression test proving both fast_state and working_slots independently change the memory output.
+- Sleep continues to clear fast_state, working_slots and write_cursor; DCP snapshots continue to serialize the three buffers as zeros.

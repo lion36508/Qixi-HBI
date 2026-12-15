@@ -302,3 +302,25 @@ def test_raw_sensor_byte_encoder_preserves_exact_patch_order_and_padding():
     assert patches.shape == (1, 5, 4)
     assert patches[0, :4].reshape(-1).tolist() == list(range(16))
     assert patches[0, 4].tolist() == [0, 0, 0, 0]
+
+
+
+def test_fast_state_and_working_slots_are_both_read_by_memory_forward():
+    from src.qixi2b.memory_3layer import ThreeLayerMemory
+
+    torch.manual_seed(321)
+    memory = ThreeLayerMemory(
+        d_model=32, budget=10_000, fast_budget=6_000, working_slots=2
+    ).eval()
+    latent = torch.randn(1, 2, 32)
+
+    with torch.no_grad():
+        baseline = memory(latent).clone()
+        memory.working_slots[0].fill_(0.75)
+        working_read = memory(latent).clone()
+        memory.working_slots.zero_()
+        memory.fast_state.fill_(0.01)
+        fast_read = memory(latent).clone()
+
+    assert not torch.allclose(baseline, working_read)
+    assert not torch.allclose(baseline, fast_read)

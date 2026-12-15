@@ -643,3 +643,11 @@ through the same fixed 3D world-sensor encoder used by Stage-2 and inference.
 It does not train on the first bytes of a long JSON string. Plain-text JSONL
 records remain supported as a legacy compatibility format. The default
 Stage-1 sequence length is eight patches, matching the complete world sensor.
+
+
+The three-layer memory now has an actual read path for all episode-local
+working state: the FP32 fast-weight matrix is queried by the current latent,
+and the bounded working-slot ring is pooled into a working-context vector
+that is read alongside the learned fast/permanent query networks. Both
+episode-local buffers are cleared at Sleep and written as zeros in DCP
+checkpoint snapshots.

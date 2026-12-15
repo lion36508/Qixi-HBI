@@ -32,7 +32,16 @@ class ThreeLayerMemory(nn.Module):
         disk_query = torch.matmul(
             latent, self.fast_state.to(device=latent.device, dtype=latent.dtype)
         )
-        memory_state = (fast_features + controller_features + disk_query) / 3.0
+        # The bounded working-slot ring is a real read path, not a write-only
+        # diagnostic buffer. Empty slots are zero; the active slot values are
+        # pooled into a single episodic working context and broadcast over the
+        # current latent sequence. Sleep clears this context at the boundary.
+        working_context = self.working_slots.to(
+            device=latent.device, dtype=latent.dtype
+        ).mean(dim=0).view(1, 1, -1)
+        memory_state = (
+            fast_features + controller_features + disk_query + working_context
+        ) / 4.0
         if external_context is not None:
             context = external_context.to(device=latent.device, dtype=latent.dtype)
             if context.ndim == 2:
