@@ -5,6 +5,7 @@ import math
 
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint as activation_checkpoint
 from torch.nn import functional as F
 
 from .ops_3d_lowbit import BudgetedMLP, lif_spike, ternary_ste
@@ -174,10 +175,14 @@ class CorticalThoughtCore(nn.Module):
                  certainty_target: float = 0.75,
                  cortex_shape: tuple[int, int, int] = (8, 8, 8),
                  cortex_channels: int = 4,
-                 white_matter_fraction: float = 0.05) -> None:
+                 white_matter_fraction: float = 0.05,
+                 gradient_checkpointing: bool = True) -> None:
         super().__init__()
         self.d_model, self.stages = int(d_model), int(stages)
         self.sparse_banks, self.top_k = int(sparse_banks), int(top_k)
+        if not isinstance(gradient_checkpointing, bool):
+            raise ValueError("gradient_checkpointing must be a boolean")
+        self.gradient_checkpointing = gradient_checkpointing
         self.cortex_shape = tuple(map(int, cortex_shape))
         self.cortex_channels = int(cortex_channels)
         if math.prod(self.cortex_shape) * self.cortex_channels != self.d_model:
@@ -220,11 +225,31 @@ class CorticalThoughtCore(nn.Module):
     def forward(self, latent: torch.Tensor,
                 memory_context: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         x = latent
+        use_checkpoint = (
+            self.training and self.gradient_checkpointing and torch.is_grad_enabled()
+        )
         for index in range(self.stages):
-            x = self.voxel_stages[index](
-                x, memory_context if index == 0 else None
-            )
-            x = self.refiner.forward_stage(index, x)
+            voxel_stage = self.voxel_stages[index]
+            stage_memory = memory_context if index == 0 else None
+            if use_checkpoint:
+                if stage_memory is None:
+                    x = activation_checkpoint(
+                        voxel_stage, x, use_reentrant=False
+                    )
+                else:
+                    x = activation_checkpoint(
+                        voxel_stage, x, stage_memory, use_reentrant=False
+                    )
+                x = activation_checkpoint(
+                    lambda value, stage_index=index: self.refiner.forward_stage(
+                        stage_index, value
+                    ),
+                    x,
+                    use_reentrant=False,
+                )
+            else:
+                x = voxel_stage(x, stage_memory)
+                x = self.refiner.forward_stage(index, x)
         # Recurrent cortical-bank feedback supplies 1..16 adaptive internal
         # thought ticks after the 24-stage 3D cortical pass. Each batch member
         # freezes independently once its router certainty reaches the target.

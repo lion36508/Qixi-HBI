@@ -464,3 +464,13 @@ goal/ID, rule revision and a small safe last-event summary are serialized.
 Arbitrary nested keys such as hidden rules, private partner state or unknown
 feature fields are dropped. Non-finite numeric input, invalid world dimensions
 and invalid rule revisions are rejected before model inference.
+
+
+### Activation checkpointing scope
+
+Each profile's `gradient_checkpointing` setting is wired into the cortical
+voxel/refiner stages. In gradient-enabled training, each paired cortical
+voxel and residual-refiner stage is recomputed during backward to trade compute
+for lower saved-activation memory. Evaluation and inference bypass it. JEPA,
+memory and planner activations are not covered by this flag; accelerator peak
+memory still needs to be measured.

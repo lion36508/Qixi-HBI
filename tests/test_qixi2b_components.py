@@ -219,3 +219,32 @@ def test_world_jepa_uses_mean_action_embedding_when_action_is_not_selected():
         actual=model(latent,None)["prediction"]
     assert torch.allclose(actual,expected)
     assert torch.isfinite(actual).all()
+
+
+def test_cortical_activation_checkpointing_backward_matches_eager_reference():
+    from src.qixi2b.thought_core import CorticalThoughtCore
+
+    torch.manual_seed(17)
+    eager = CorticalThoughtCore(
+        d_model=256, budget=500_000, stages=2, sparse_banks=4, top_k=2,
+        max_thought_ticks=2, cortex_shape=(4, 4, 4), cortex_channels=4,
+        gradient_checkpointing=False,
+    )
+    checkpointed = CorticalThoughtCore(
+        d_model=256, budget=500_000, stages=2, sparse_banks=4, top_k=2,
+        max_thought_ticks=2, cortex_shape=(4, 4, 4), cortex_channels=4,
+        gradient_checkpointing=True,
+    )
+    checkpointed.load_state_dict(eager.state_dict())
+    eager.train()
+    checkpointed.train()
+    x1 = torch.randn(1, 2, 256, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    y1 = eager(x1)["thought"]
+    y2 = checkpointed(x2)["thought"]
+    assert torch.allclose(y1, y2, atol=1e-6, rtol=1e-5)
+    y1.square().mean().backward()
+    y2.square().mean().backward()
+    assert torch.isfinite(x1.grad).all()
+    assert torch.isfinite(x2.grad).all()
+    assert torch.allclose(x1.grad, x2.grad, atol=1e-5, rtol=1e-4)

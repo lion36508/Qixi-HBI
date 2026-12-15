@@ -38,7 +38,8 @@ class QixiNet2B(nn.Module):
                  sparse_banks: int = 8,
                  top_k_banks: int = 2,
                  fast_memory_budget: int | None = None,
-                 white_matter_fraction: float = 0.05) -> None:
+                 white_matter_fraction: float = 0.05,
+                 gradient_checkpointing: bool = True) -> None:
         super().__init__()
         self.d_model = int(d_model)
         selected = dict(DEFAULT_BUDGETS if budgets is None else budgets)
@@ -74,6 +75,7 @@ class QixiNet2B(nn.Module):
             cortex_shape=cortex_shape,
             cortex_channels=cortex_channels,
             white_matter_fraction=white_matter_fraction,
+            gradient_checkpointing=gradient_checkpointing,
         )
         self.planner_affect = PlannerAffect(self.d_model, selected["planner_affect"])
         # External data is deliberately not an nn.Module and never enters state_dict().

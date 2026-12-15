@@ -181,3 +181,6 @@ This is an initial world-learning improvement, not completion of the full target
 - Added an explicit gradient_checkpointing flag to all three model profile declarations, forwarded it through load_profile() and included it in meta audit reports.
 - Updated the source-level blueprint's next-work list to reflect the shipped inference API and bounded harm/prosocial affect coupling.
 - Hardened the shared public observation encoder with an explicit field whitelist, finite-number validation, bounded feature projection and safe last-event projection. Nested private/unknown fields are excluded before JSON byte-patch encoding; invalid non-finite observations fail before model execution.
+
+- Wired profile-level `gradient_checkpointing` through the root model into the cortical core. Non-reentrant activation checkpointing recomputes each voxel/refiner pair during gradient-enabled training; evaluation bypasses it. JEPA, memory and planner activations remain outside this switch.
+- Added forward/backward equivalence and finite-gradient tests for checkpointed and eager cortical passes.

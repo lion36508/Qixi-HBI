@@ -42,3 +42,10 @@
 ## Verification boundary
 
 This audit was updated after the first direct-main cognition wiring commits on 2026-12-15. The audit is source-level only: it does not claim a TPU is provisioned, real training has run, the EFE heads are calibrated, or the architecture has learned useful behavior.
+
+### Activation-checkpointing qualification (2026-12-15)
+
+The profile-level switch covers the 3D voxel stages and their paired dense
+residual-refiner stages only. It is active during gradient-enabled training
+and bypassed during inference. JEPA, memory and planner activations are not
+checkpointed by this flag; no measured TPU memory reduction is claimed.

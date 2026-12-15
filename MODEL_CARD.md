@@ -168,3 +168,12 @@ The inference adapter serializes a whitelist of public observation fields only.
 Unknown nested object/partner/event keys are omitted before byte-patch encoding,
 and non-finite numeric observations are rejected. Current object-feature
 whitelist is shape, brightness and color.
+
+
+## Activation checkpointing
+
+The profile-level `gradient_checkpointing` option applies to cortical voxel
+stages and their paired residual-refiner stages only. It uses non-reentrant
+PyTorch activation checkpointing during gradient-enabled training and is
+disabled in evaluation/inference. It does not checkpoint JEPA, memory or
+planner activations; no measured TPU HBM reduction is claimed.
