@@ -199,6 +199,23 @@ into byte patches and reference frames, and passes them into the memory path
 inside the model forward. Each worker has a separate SQLite file to avoid
 concurrent local-file writes. The database is not included in the neural state_dict.
 
+After all Stage-2 workers have stopped, merge their rank-local semantic stores
+into one lossless SQLite database (the command verifies every source digest,
+deduplicates identical payloads, and is safe to rerun):
+
+~~~bash
+python merge_semantic_memory.py --output artifacts/qixi_2b/semantic_memory_merged.sqlite3 \
+  artifacts/qixi_2b/stage2/semantic_memory_rank_00.sqlite3 \
+  artifacts/qixi_2b/stage2/semantic_memory_rank_01.sqlite3
+~~~
+
+The inputs are opened read-only. Each source is merged in one destination
+transaction; a corrupt record aborts that source import without leaving a
+partial copy. Run this after workers exit so no source database is being
+written during consolidation. Re-running the command skips records already
+copied by their verified payload digest. The merged file remains external to
+the neural state dict.
+
 This is a research assembly, not an optimized neuromorphic implementation:
 - The 1.15B thought-core budget includes about 1.116B parameters in a dense
   residual refiner MLP. The 24 cortical stages also have a small local 3D
