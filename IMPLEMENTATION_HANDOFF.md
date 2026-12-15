@@ -106,3 +106,8 @@ The new CI run must be checked against the latest `main` head before marking the
 - `f8bdc1489821bda4bad823a6d655a105a984133c`, `06f92567f530971ee0d330775e985e0542e26663` — test EFE scoring over candidate trajectories and JEPA rollout shapes.
 - `6e6e76a2ab5a6d632fec3b57c4130f55a68cb6f7` — refresh blueprint audit for candidate-action rollouts.
 
+
+
+- `4a0de6efb152d193d8c42a8a68f551dba651a08e` and `ae16600e4aae417f4e18debb6ffc8c40f5d3e5ec` — carry seven-channel affect through Stage-2 world steps, persist it in the JSON sidecar, restore it on resume, and cover current/legacy sidecar behavior with tests.
+
+Stage-2 still uses an environment-specific loop rather than a reusable root-level `QixiNet2B.step()` API. Cross-channel affect coupling and EFE head calibration remain research/evaluation work.
