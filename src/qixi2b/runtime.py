@@ -351,15 +351,17 @@ class QixiAgentRuntime:
                     rollout_horizon=self.rollout_horizon,
                 )
                 probabilities = outputs["action_probabilities"].float()
+                # Temperature precedes hard masks; otherwise clamping masked
+                # zeros before log-softmax would reintroduce forbidden actions.
+                if self.temperature != 1.0:
+                    logits = probabilities.clamp_min(1e-12).log() / self.temperature
+                    probabilities = torch.softmax(logits, dim=-1)
                 probabilities, matched_rules = apply_verified_memory_shield(
                     probabilities,
                     records,
                     observation,
                     allowed_actions=allowed_actions,
                 )
-                if self.temperature != 1.0:
-                    logits = probabilities.clamp_min(1e-12).log() / self.temperature
-                    probabilities = torch.softmax(logits, dim=-1)
                 selected = (
                     int(probabilities.argmax(dim=-1)[0].item())
                     if self.deterministic

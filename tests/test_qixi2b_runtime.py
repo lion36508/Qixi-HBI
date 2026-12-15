@@ -191,3 +191,22 @@ def test_runtime_rejects_allowlist_that_blocks_every_safe_action():
     runtime = QixiAgentRuntime(model)
     with pytest.raises(ValueError, match="at least one action"):
         runtime.step(observation(), allowed_actions=set())
+
+
+def test_temperature_never_reintroduces_a_memory_forbidden_action():
+    model = StubModel([0.001, 0.001, 0.001, 0.001, 0.001, 0.99, 0.001, 0.004])
+    runtime = QixiAgentRuntime(
+        model, memory_store=StubStore([rule_record()]), temperature=2.0
+    )
+    result = runtime.step(observation())
+    assert result["action_probabilities"][ACTION_NAMES.index("TEST")] == 0.0
+    assert result["action"] == "REST"
+
+
+def test_temperature_never_reintroduces_actions_outside_runtime_allowlist():
+    model = StubModel([0.7, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3])
+    runtime = QixiAgentRuntime(model, temperature=0.5)
+    result = runtime.step(observation(), allowed_actions={"REST"})
+    assert result["action"] == "REST"
+    assert result["action_probabilities"][ACTION_NAMES.index("MOVE_N")] == 0.0
+    assert result["action_probabilities"][ACTION_NAMES.index("REST")] == 1.0
