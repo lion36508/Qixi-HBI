@@ -136,8 +136,7 @@ def main() -> int:
     # Keep the stage-two learning-rate override while restoring Adam moments.
     for group in optimizer.param_groups:
         group["lr"] = args.learning_rate
-    if start_step >= args.steps:
-        raise ValueError(f"resume checkpoint step {start_step} must be lower than target --steps {args.steps}")
+    target_step = start_step + args.steps
     model.train()
     world = SpatialLifeWorld()
     output_dir = Path(args.output)
@@ -152,7 +151,7 @@ def main() -> int:
     log_mode = "a" if start_step > 0 else "w"
     with log_path.open(log_mode, encoding="utf-8") as stream:
         reward_baseline = 0.0
-        for step in range(start_step + 1, args.steps + 1):
+        for step in range(start_step + 1, target_step + 1):
             current_observation = world.observe()
             current_patches, current_frames = encode_observation(current_observation, device)
             retrieved = retrieve_memory_for_observation(model, current_observation)
@@ -224,11 +223,12 @@ def main() -> int:
                 )
 
     final_checkpoint = last_checkpoint
-    if final_checkpoint is None or args.steps % args.checkpoint_every != 0:
-        final_checkpoint = save_dcp_model_checkpoint(model, output_dir, args.steps, optimizer)
+    if final_checkpoint is None or target_step % args.checkpoint_every != 0:
+        final_checkpoint = save_dcp_model_checkpoint(model, output_dir, target_step, optimizer)
     memory_stats = brain.permanent_store.stats() if brain.permanent_store else {}
     brain.close_permanent_memory()
-    print(json.dumps({"rank": rank, "steps": args.steps, "world": world.snapshot(),
+    print(json.dumps({"rank": rank, "steps_this_run": args.steps,
+                      "total_step": target_step, "world": world.snapshot(),
                       "checkpoint_directory": str(final_checkpoint),
                       "checkpoint_format": "pytorch-dcp",
                       "external_memory": memory_stats}, indent=2))

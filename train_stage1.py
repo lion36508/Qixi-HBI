@@ -135,7 +135,19 @@ def main() -> int:
             dataset, batch_size=args.batch_size, sampler=sampler,
             collate_fn=collate_transitions, num_workers=0, drop_last=False
         )
+        epoch = start_step // max(1, len(loader))
+        sampler.set_epoch(epoch)
         iterator = iter(loader)
+        # Resume at the matching batch position inside the shuffled epoch.
+        batches_to_skip = start_step % max(1, len(loader))
+        for _ in range(batches_to_skip):
+            try:
+                next(iterator)
+            except StopIteration:
+                epoch += 1
+                sampler.set_epoch(epoch)
+                iterator = iter(loader)
+                break
         if rank == 0:
             print(json.dumps({"dataset": str(args.dataset), "records": len(dataset),
                               "batch_size": args.batch_size, "sequence_length": args.sequence_length}))
