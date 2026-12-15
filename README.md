@@ -120,6 +120,22 @@ The audit writes `artifacts/qixi_2b/meta_audit.json`, including a manifest of ev
 selected tensor shapes. It does not allocate the 2B parameter values, run a
 forward pass, benchmark speed, or train the model.
 
+### Validate a real training corpus
+
+Before launching Stage 1, validate every JSONL record and save a reproducible
+SHA-256/action-coverage report:
+
+~~~bash
+python validate_qixi2b_dataset.py datasets/qixi2b_transitions.jsonl \
+  --max-patches 8 --output artifacts/qixi_2b/dataset_validation.json
+~~~
+
+The validator reports file bytes, digest, row count, text lengths and counts
+for each of the eight action IDs. It checks schema and tensor encodability; it
+does **not** certify research quality, licensing, label correctness, split
+independence or suitability for a scientific claim. The two-row bundled sample
+is only a format example.
+
 ### Build and training entrypoints
 
 ~~~bash
