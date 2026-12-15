@@ -106,13 +106,18 @@ def retrieve_memory_for_observation(model: QixiNet2B, observation: dict) -> list
 
 
 def save_world_resume(path: str | Path, world: SpatialLifeWorld, *,
-                     step: int, reward_baseline: float) -> None:
+                     step: int, reward_baseline: float,
+                     affect_state: torch.Tensor | None = None) -> None:
     """Atomically persist simulator state separately from model/optimizer weights."""
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     state = {
         "step": int(step),
         "reward_baseline": float(reward_baseline),
+        "affect_state": (
+            affect_state.detach().to(device="cpu", dtype=torch.float32).tolist()
+            if affect_state is not None else None
+        ),
         "width": world.width,
         "height": world.height,
         "position": list(world.position),
@@ -131,7 +136,13 @@ def save_world_resume(path: str | Path, world: SpatialLifeWorld, *,
     temporary.replace(destination)
 
 
-def load_world_resume(path: str | Path, *, expected_step: int) -> tuple[SpatialLifeWorld, float]:
+def load_world_resume(
+    path: str | Path,
+    *,
+    expected_step: int,
+    return_affect: bool = False,
+    device: torch.device | str = "cpu",
+) -> tuple[SpatialLifeWorld, float] | tuple[SpatialLifeWorld, float, torch.Tensor]:
     """Restore world and reward baseline, refusing mismatched checkpoint epochs."""
     source = Path(path)
     data = json.loads(source.read_text(encoding="utf-8"))
@@ -152,7 +163,18 @@ def load_world_resume(path: str | Path, *, expected_step: int) -> tuple[SpatialL
     world.partner_trust = float(data["partner_trust"])
     world.stability = float(data["stability"])
     world.inspected = set(map(str, data["inspected"]))
-    return world, float(data["reward_baseline"])
+    baseline = float(data["reward_baseline"])
+    if not return_affect:
+        return world, baseline
+    affect_data = data.get("affect_state")
+    affect = (
+        torch.zeros((1, 7), dtype=torch.float32, device=device)
+        if affect_data is None else
+        torch.tensor(affect_data, dtype=torch.float32, device=device)
+    )
+    if affect.shape != (1, 7) or not torch.isfinite(affect).all():
+        raise ValueError("world sidecar affect_state must be a finite [1,7] tensor")
+    return world, baseline, affect
 
 
 def main() -> int:
@@ -197,11 +219,13 @@ def main() -> int:
     def world_resume_path_for(step: int) -> Path:
         return output_dir / f"world_state_rank_{rank:02d}_step-{int(step):08d}.json"
 
+    affect_state = torch.zeros((1, 7), dtype=torch.float32, device=device)
     if start_step > 0:
         world_resume_path = world_resume_path_for(start_step)
         if world_resume_path.exists():
-            world, reward_baseline = load_world_resume(
-                world_resume_path, expected_step=start_step
+            world, reward_baseline, affect_state = load_world_resume(
+                world_resume_path, expected_step=start_step,
+                return_affect=True, device=device,
             )
         else:
             existing_sidecars = list(output_dir.glob(
@@ -237,6 +261,8 @@ def main() -> int:
                     torch.zeros((1,), dtype=torch.long, device=device),
                     external_memory_byte_patches=memory_patches,
                     external_memory_frames=memory_frames,
+                    previous_affect=affect_state,
+                    affect_dt=1.0,
                     rollout_horizon=args.rollout_horizon,
                 )
                 action_distribution = torch.distributions.Categorical(
@@ -272,6 +298,9 @@ def main() -> int:
                 next_patches, next_frames,
                 external_memory_byte_patches=memory_patches,
                 external_memory_frames=memory_frames,
+                previous_affect=affect_state,
+                affect_dt=1.0,
+                harm_signal=1.0 if event.get("self_caused_harm") else 0.0,
             )
             jepa_loss = outputs["jepa_loss"]
             if jepa_loss is None:
@@ -286,12 +315,19 @@ def main() -> int:
             loss.backward()
             optimizer.step()
             model.world_model.update_target()
+            affect_state = outputs["affect"].detach()
             stream.write(json.dumps({
                 "step": step, "action": action_name, "reward": reward,
                 "advantage": advantage, "event": event,
                 "jepa_loss": float(jepa_loss.detach().cpu()),
                 "policy_loss": float(policy_loss.detach().cpu()),
                 "loss": float(loss.detach().cpu()),
+                "affect": affect_state[0].detach().cpu().tolist(),
+                "thought_ticks": int(outputs["thought_ticks"][0].detach().cpu()),
+                "surprise_score": (
+                    float(outputs["surprise_score"][0].detach().cpu())
+                    if outputs["surprise_score"] is not None else None
+                ),
             }, ensure_ascii=False) + "\n")
             if step % args.checkpoint_every == 0:
                 last_checkpoint = save_dcp_model_checkpoint(
@@ -300,6 +336,7 @@ def main() -> int:
                 save_world_resume(
                     world_resume_path_for(step), world, step=step,
                     reward_baseline=reward_baseline,
+                    affect_state=affect_state,
                 )
 
     final_checkpoint = last_checkpoint
@@ -308,6 +345,7 @@ def main() -> int:
     save_world_resume(
         world_resume_path_for(target_step), world, step=target_step,
         reward_baseline=reward_baseline,
+        affect_state=affect_state,
     )
     memory_stats = brain.permanent_store.stats() if brain.permanent_store else {}
     brain.close_permanent_memory()
