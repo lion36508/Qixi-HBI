@@ -114,6 +114,7 @@ def save_world_resume(path: str | Path, world: SpatialLifeWorld, *,
         "rule_flipped": bool(getattr(world, "rule_flipped", False)),
         "episode_seed": getattr(world, "episode_seed", None),
         "episode_length": getattr(world, "episode_length", None),
+        "last_event_feedback": world.observe().get("last_event", {}),
     }
     temporary = destination.with_suffix(destination.suffix + ".tmp")
     temporary.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
@@ -163,6 +164,9 @@ def load_world_resume(
         world.episode_seed = int(data["episode_seed"])
     if data.get("episode_length") is not None:
         world.episode_length = int(data["episode_length"])
+    feedback = data.get("last_event_feedback", {})
+    if isinstance(feedback, dict):
+        world.last_event = dict(feedback)
     world.partner_trust = float(data["partner_trust"])
     world.stability = float(data["stability"])
     world.inspected = set(map(str, data["inspected"]))
@@ -308,6 +312,7 @@ def main() -> int:
             retrieved = retrieve_memory_for_observation(model, current_observation)
             memory_patches, memory_frames = encode_memory_records(retrieved, device)
             with torch.no_grad():
+                last_event = current_observation.get("last_event", {})
                 policy = model(
                     current_patches, current_frames,
                     torch.zeros((1,), dtype=torch.long, device=device),
@@ -393,6 +398,7 @@ def main() -> int:
                 previous_affect=affect_state,
                 affect_dt=1.0,
                 harm_signal=1.0 if event.get("self_caused_harm") else 0.0,
+                prosocial_signal=1.0 if event.get("partner_helped") else 0.0,
             )
             jepa_loss = outputs["jepa_loss"]
             if jepa_loss is None:

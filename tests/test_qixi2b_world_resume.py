@@ -32,6 +32,7 @@ def test_world_state_resume_roundtrip(tmp_path):
     world.stability = 0.88
     world.inspected.add(world.object.object_id)
     world.position = (3, 3)
+    world.step("HELP_PARTNER")
     path = tmp_path / "world_state.json"
 
     save_world_resume(path, world, step=100, reward_baseline=-0.12)
@@ -56,6 +57,7 @@ def test_world_state_resume_roundtrip(tmp_path):
     assert restored.partner_trust == world.partner_trust
     assert restored.stability == world.stability
     assert restored.inspected == world.inspected
+    assert restored.observe()["last_event"]["partner_helped"] is True
     assert baseline == pytest.approx(-0.12)
 
 

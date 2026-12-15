@@ -73,6 +73,7 @@ class PlannerAffect(nn.Module):
         *,
         dt: float = 1.0,
         harm_signal: torch.Tensor | float | None = None,
+        prosocial_signal: torch.Tensor | float | None = None,
         imagined_trajectories: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor | None]:
         if not math.isfinite(float(dt)) or float(dt) < 0:
@@ -128,19 +129,45 @@ class PlannerAffect(nn.Module):
         decay = math.exp(-float(dt) / self.affect_tau)
         affect = decay * previous + (1.0 - decay) * affect_target
 
-        harm = torch.zeros(affect.shape[0], device=affect.device, dtype=affect.dtype)
-        if harm_signal is not None:
-            harm = torch.as_tensor(harm_signal, device=affect.device,
-                                   dtype=affect.dtype).reshape(-1)
-            if harm.numel() == 1:
-                harm = harm.expand(affect.shape[0])
-            if harm.numel() != affect.shape[0]:
-                raise ValueError("harm_signal must be scalar or have one value per batch item")
-            harm = harm.clamp(0.0, 1.0)
-            guilt = torch.tanh(affect[:, 3] + 0.8 * harm)
-            affect = torch.cat(
-                (affect[:, :3], guilt.unsqueeze(-1), affect[:, 4:]), dim=-1
+        def bounded_signal(value, name: str) -> torch.Tensor:
+            signal = torch.zeros(
+                affect.shape[0], device=affect.device, dtype=affect.dtype
             )
+            if value is not None:
+                signal = torch.as_tensor(
+                    value, device=affect.device, dtype=affect.dtype
+                ).reshape(-1)
+                if signal.numel() == 1:
+                    signal = signal.expand(affect.shape[0])
+                if signal.numel() != affect.shape[0]:
+                    raise ValueError(
+                        f"{name} must be scalar or have one value per batch item"
+                    )
+                if not torch.isfinite(signal).all():
+                    raise ValueError(f"{name} must be finite")
+                signal = signal.clamp(0.0, 1.0)
+            return signal
+
+        harm = bounded_signal(harm_signal, "harm_signal")
+        prosocial = bounded_signal(prosocial_signal, "prosocial_signal")
+        active_feedback = harm.gt(0) | prosocial.gt(0)
+        # Bounded cross-channel appraisal: harm raises stress, fear, anger,
+        # guilt/repair and sadness; prosocial repair softens stress/guilt and
+        # strengthens the social-bond channel. These are computational signals,
+        # not claims of felt emotion or a complete OCC model.
+        coupled = torch.stack(
+            (
+                torch.tanh(affect[:, 0] + 0.20 * harm - 0.10 * prosocial),
+                torch.tanh(affect[:, 1] + 0.10 * harm),
+                torch.tanh(affect[:, 2] + 0.05 * harm),
+                torch.tanh(affect[:, 3] + 0.80 * harm - 0.10 * prosocial),
+                torch.tanh(affect[:, 4] + 0.15 * harm),
+                torch.tanh(affect[:, 5] + 0.20 * prosocial),
+                affect[:, 6],
+            ),
+            dim=-1,
+        )
+        affect = torch.where(active_feedback.unsqueeze(-1), coupled, affect)
 
         repair_drive = affect[:, 3].clamp_min(0.0)
         # The current action set's seventh index is HELP_PARTNER. The hard
@@ -160,5 +187,7 @@ class PlannerAffect(nn.Module):
             "epistemic_value": epistemic_value,
             "affect": affect,
             "repair_drive": repair_drive,
+            "harm_signal": harm,
+            "prosocial_signal": prosocial,
             "policy_features": features,
         }

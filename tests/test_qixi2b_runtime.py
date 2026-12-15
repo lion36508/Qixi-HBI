@@ -20,6 +20,8 @@ class StubModel(torch.nn.Module):
         ]
         self.last_memory_patches = None
         self.last_previous_affect = None
+        self.last_harm_signal = None
+        self.last_prosocial_signal = None
         self.forward_calls = 0
 
     def forward(
@@ -35,6 +37,7 @@ class StubModel(torch.nn.Module):
         previous_affect=None,
         affect_dt=1.0,
         harm_signal=None,
+        prosocial_signal=None,
         rollout_horizon=0,
     ):
         self.forward_calls += 1
@@ -42,6 +45,8 @@ class StubModel(torch.nn.Module):
         assert frames.shape == (1, 8, 6)
         self.last_memory_patches = external_memory_byte_patches
         self.last_previous_affect = previous_affect.detach().clone()
+        self.last_harm_signal = harm_signal
+        self.last_prosocial_signal = prosocial_signal
         probs = torch.tensor(
             [self.probabilities], dtype=torch.float32, device=byte_patches.device
         )
@@ -79,6 +84,7 @@ def observation(*, episode_id="episode-a", revision=0):
         "episode_id": episode_id,
         "goal": "inspect_unknown_object_before_interacting",
         "rule_revision": revision,
+        "last_event": {},
     }
 
 
@@ -259,3 +265,19 @@ def test_runtime_and_cortical_planner_share_one_action_order():
     from src.qixi2b.planner_affect import HardSafetyShield
 
     assert HardSafetyShield.ACTIONS == ACTION_NAMES
+
+
+def test_runtime_applies_previous_world_feedback_to_cross_channel_affect():
+    model = StubModel()
+    runtime = QixiAgentRuntime(model)
+    current = observation()
+    current["last_event"] = {
+        "action": "HELP_PARTNER",
+        "self_caused_harm": False,
+        "partner_helped": True,
+        "rule_revision": 0,
+    }
+    result = runtime.step(current)
+    assert model.last_harm_signal == 0.0
+    assert model.last_prosocial_signal == 1.0
+    assert len(result["affect"]) == 7

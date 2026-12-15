@@ -52,12 +52,24 @@ class SpatialLifeWorld:
                             "position": {"x": self.object.x, "y": self.object.y},
                             "distance": distance,
                             "features": dict(self.object.features) if self.object.object_id in self.inspected else {}})
+        previous_event = self.last_event or {}
+        public_feedback = {
+            "action": previous_event.get("action"),
+            "self_caused_harm": bool(previous_event.get("self_caused_harm", False)),
+            "partner_helped": bool(previous_event.get("partner_helped", False)),
+            "obstruction": bool(previous_event.get("obstruction", False)),
+            "inspected": bool(previous_event.get("inspected")),
+            "rule_changed": bool(previous_event.get("rule_changed", False)),
+            "rule_revision": int(previous_event.get("rule_revision", self.rule_revision)),
+            "risk": float(previous_event.get("risk", 0.0)),
+        }
         return {"position": {"x": self.position[0], "y": self.position[1]},
                 "objects": objects,
                 "partner": {"position": {"x": self.partner_position[0], "y": self.partner_position[1]},
                             "trust": self.partner_trust},
                 "energy": self.energy, "step": self.step_count,
-                "rule_revision": self.rule_revision}
+                "rule_revision": self.rule_revision,
+                "last_event": public_feedback}
 
     def step(self, action: str) -> dict[str, Any]:
         action = str(action).upper()
@@ -114,8 +126,8 @@ class SpatialLifeWorld:
         else:
             event["unknown_action"] = True
         event["after"] = self.state()
-        event["observation"] = self.observe()
         self.last_event = event
+        event["observation"] = self.observe()
         return event
 
     def snapshot(self) -> dict[str, Any]:

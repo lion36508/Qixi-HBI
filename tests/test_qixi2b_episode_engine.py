@@ -92,3 +92,14 @@ def test_hidden_rule_sequence_is_reproducible_but_not_encoded_in_episode_id():
         item.episode_id != f"qixi-run-31415-episode-{index:08d}"
         for index, item in enumerate(first)
     )
+
+
+def test_world_observation_exposes_only_safe_last_event_feedback():
+    world = DynamicEpisodeEngine(seed=6).next_episode()
+    event = world.step("HELP_PARTNER")
+    observed = world.observe()
+    assert event["partner_helped"] is True
+    assert observed["last_event"]["partner_helped"] is True
+    assert observed["last_event"]["action"] == "HELP_PARTNER"
+    assert "hidden_rule" not in observed
+    assert "hidden_rule" not in observed["last_event"]

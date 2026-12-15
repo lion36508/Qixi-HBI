@@ -153,6 +153,7 @@ class QixiNet2B(nn.Module):
                 previous_affect: torch.Tensor | None = None,
                 affect_dt: float = 1.0,
                 harm_signal: torch.Tensor | float | None = None,
+                prosocial_signal: torch.Tensor | float | None = None,
                 rollout_horizon: int = 0) -> dict[str, torch.Tensor | None]:
         z = self.perception(byte_patches, frames)
         next_z = None
@@ -224,6 +225,7 @@ class QixiNet2B(nn.Module):
         policy = self.planner_affect(
             thought["thought"], previous_affect,
             dt=affect_dt, harm_signal=harm_signal,
+            prosocial_signal=prosocial_signal,
             imagined_trajectories=imagined_trajectories,
         )
         return {

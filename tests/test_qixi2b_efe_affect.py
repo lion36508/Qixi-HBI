@@ -28,7 +28,16 @@ def test_affect_ou_state_and_guilt_repair_drive():
     expected_guilt = torch.tanh(torch.tensor(1.8)).item()
     assert output["affect"][0, 3].item() == pytest.approx(expected_guilt)
     assert output["repair_drive"].item() == pytest.approx(expected_guilt)
-    assert torch.equal(output["affect"][:, [0, 1, 2, 4, 5, 6]], torch.ones(1, 6))
+    expected_channels = torch.tensor([[
+        torch.tanh(torch.tensor(1.20)).item(),
+        torch.tanh(torch.tensor(1.10)).item(),
+        torch.tanh(torch.tensor(1.05)).item(),
+        expected_guilt,
+        torch.tanh(torch.tensor(1.15)).item(),
+        1.0,
+        1.0,
+    ]])
+    assert torch.allclose(output["affect"], expected_channels, atol=1e-6)
     assert output["action_probabilities"].shape == (1, 8)
     assert torch.allclose(
         output["action_probabilities"].sum(dim=-1),
@@ -45,3 +54,29 @@ def test_planner_scores_three_step_candidate_world_rollouts():
     assert output["expected_free_energy"].shape == (2, 8)
     assert output["action_probabilities"].shape == (2, 8)
     assert torch.isfinite(output["rollout_candidate_efe"]).all()
+
+
+def test_prosocial_feedback_couples_bond_and_reduces_stress_and_guilt():
+    planner = PlannerAffect(d_model=64, budget=10_000)
+    thought = torch.zeros(1, 2, 64)
+    previous = torch.tensor([[0.6, 0.2, 0.1, 0.7, 0.3, 0.1, 0.0]])
+    baseline = planner(thought, previous_affect=previous, dt=0.0)
+    helped = planner(
+        thought, previous_affect=previous, dt=0.0,
+        prosocial_signal=1.0,
+    )
+    assert helped["affect"][0, 0] < baseline["affect"][0, 0]
+    assert helped["affect"][0, 3] < baseline["affect"][0, 3]
+    assert helped["affect"][0, 5] > baseline["affect"][0, 5]
+    assert torch.all(helped["affect"] >= -1.0)
+    assert torch.all(helped["affect"] <= 1.0)
+
+
+@pytest.mark.parametrize("signal", [float("nan"), float("inf"), -float("inf")])
+def test_affect_rejects_non_finite_external_feedback(signal):
+    planner = PlannerAffect(d_model=64, budget=10_000)
+    thought = torch.zeros(1, 1, 64)
+    with pytest.raises(ValueError, match="finite"):
+        planner(thought, harm_signal=signal)
+    with pytest.raises(ValueError, match="finite"):
+        planner(thought, prosocial_signal=signal)

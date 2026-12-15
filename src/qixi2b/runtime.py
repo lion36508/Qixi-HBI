@@ -41,6 +41,7 @@ def encode_agent_observation(
         "episode_id": observation.get("episode_id"),
         "goal": observation.get("goal"),
         "rule_revision": observation.get("rule_revision", 0),
+        "last_event": observation.get("last_event", {}),
     }
     text = json.dumps(visible, sort_keys=True, ensure_ascii=False)
     patches = BytePatchPerception.encode_utf8(
@@ -365,6 +366,7 @@ class QixiAgentRuntime:
         self.model.eval()
         try:
             with torch.inference_mode():
+                last_event = observation.get("last_event", {})
                 outputs = self.model(
                     patches,
                     frames,
@@ -373,6 +375,12 @@ class QixiAgentRuntime:
                     external_memory_frames=memory_frames,
                     previous_affect=self.affect_state,
                     affect_dt=self.affect_dt,
+                    harm_signal=(
+                        1.0 if last_event.get("self_caused_harm") else 0.0
+                    ),
+                    prosocial_signal=(
+                        1.0 if last_event.get("partner_helped") else 0.0
+                    ),
                     rollout_horizon=self.rollout_horizon,
                 )
                 probabilities = outputs["action_probabilities"].float()

@@ -154,3 +154,11 @@ This is an initial world-learning improvement, not completion of the full target
 - Added a 15M CPU synthetic forward/backward/AdamW/EMA single-step test with finite loss, gradients, model parameters and fast-memory state checks. This remains a small-model wiring smoke test, not a distributed or convergence run.
 
 - Centralized the eight action names/IDs in `src/qixi2b/actions.py`; the planner, runtime, Stage-2 loop, dataset loader and validator now use one ordering. Added an explicit cross-module order regression test.
+
+## Bounded cross-channel computational affect (2026-12-15)
+
+- Added a finite, bounded prosocial feedback signal alongside the existing harm signal.
+- Self-harm appraisals couple stress, fear, anger, guilt/repair and sadness; partner-help appraisals increase coupled-bond and moderate stress/guilt. All seven channels remain bounded in [-1,1].
+- Public observations now expose only a compact safe summary of the previous event (action/outcome flags, rule revision and risk), never the hidden rule. Stage-2 world sidecars persist this feedback summary for exact resume continuity.
+- Standalone inference consumes the last public event once. Stage-2 training folds the new event into affect during the transition update; its next policy preview does not double-apply the same event.
+- This is deterministic computational coupling, not felt emotion or a complete OCC appraisal model.

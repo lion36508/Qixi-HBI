@@ -381,3 +381,15 @@ The eight sensorimotor action names and their integer IDs are defined once in
 `src/qixi2b/actions.py`. The planner, Stage-2 policy loop, inference runtime,
 JSONL training loader and corpus validator all import that mapping so action
 indices do not silently drift between training and deployment.
+
+
+### Cross-channel computational affect
+
+The seven numeric affect channels use bounded, deterministic feedback coupling:
+observed self-harm raises stress/fear/anger/guilt/sadness; a partner-help
+outcome raises the bond channel and moderates stress/guilt. Public world
+observations carry a small last-event feedback summary, and world sidecars
+preserve it across resume. Stage-2 folds the just-observed outcome into affect
+once during its training update; the next policy preview does not apply that
+same event again. These are engineered state variables, not felt emotions or
+a complete OCC implementation.

@@ -149,3 +149,9 @@ only; it does not demonstrate distributed training, convergence or task
 quality. The runtime adapter persists/restores affect, rollout horizon and
 temperature, while the action vocabulary is shared by training, planner and
 inference code.
+
+The seven numeric affect channels include bounded deterministic cross-channel
+coupling for observed self-harm and prosocial partner-help outcomes. The values
+are engineered computational state, not felt emotion or evidence of
+consciousness. Stage-2 sidecars persist the last public event summary and affect
+state, and the training loop applies each transition's event feedback once.
