@@ -28,11 +28,11 @@ python run_full_brain.py
 ~~~
 Writes a snapshot, experience log and SQLite store under artifacts/qixi_brain_v1/. Restore it in Python with QixiBrain.load_snapshot("artifacts/qixi_brain_v1").
 
-### All seven benchmarks
+### All eight A–H benchmarks
 ~~~bash
 python benchmark_qixi.py
 ~~~
-Writes artifacts/BENCHMARK_REPORT.md and artifacts/benchmark_results.json. The suite now includes Test H for the 3D cortical cube, sparse shortcuts, LIF activity, semantic 3D retrieval and SpatialLifeWorld adaptation.
+Writes artifacts/BENCHMARK_REPORT.md and artifacts/benchmark_results.json. The suite includes Tests A–G and Test H for the 3D cortical cube, sparse shortcuts, LIF activity, semantic 3D retrieval and SpatialLifeWorld adaptation.
 
 ### Unified A–H suite through pytest
 ~~~bash

@@ -52,6 +52,7 @@ These are software tests, not scientific evidence of cognition or battery effici
 - Ternary accumulation is a software primitive, not a measured 1.58-bit accelerator.
 - LIF activity and operation counts do not measure electrical energy; sparse firing does not establish that the CPU skipped proportional compute.
 - The 3D cube is a software lattice; its connection and packed-weight figures do not imply a custom neuromorphic chip.
+- Test H's graph-hop count is a shortest-path calculation on the connectivity graph, not measured LIF signal-transit latency. The 2-bit packed weight footprint is theoretical; the report also lists actual NumPy array/index and state-buffer bytes.
 - Affect labels are computational variables, not felt emotions.
 - The allowlist is not a sandbox for arbitrary code or external actions.
 - Configured stores are bounded; total process RAM and artifact storage are not constant.

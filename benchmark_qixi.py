@@ -172,12 +172,15 @@ def run_all(output_dir: str | Path = "artifacts", long_steps: int = 10000) -> di
     cube = CorticalCube3D(shape=(8, 8, 8), channels=16, shortcut_fraction=0.05,
                           neighborhood=6, threshold=1.0, backend="numpy")
     active_samples = []
+    all_active_samples = []
     for tick in range(16):
         stimulus = cube.stimulus("sensory", amplitude=0.75) if tick < 3 else None
         telemetry = cube.step(stimulus)
+        all_active_samples.append(float(telemetry["active_spike_pct"]))
         if tick >= 5:
             active_samples.append(float(telemetry["active_spike_pct"]))
     mean_active_pct = statistics.mean(active_samples) if active_samples else 0.0
+    peak_active_pct = max(all_active_samples) if all_active_samples else 0.0
     start_corner, goal_corner = (0, 0, 0), (7, 7, 7)
     hops_without = cube.shortest_path_hops(start_corner, goal_corner, include_shortcuts=False)
     hops_with = cube.shortest_path_hops(start_corner, goal_corner, include_shortcuts=True)
@@ -232,6 +235,7 @@ def run_all(output_dir: str | Path = "artifacts", long_steps: int = 10000) -> di
     adaptation_brain.close()
 
     hops_ok = hops_with is not None and hops_with <= 5 and hops_without is not None and hops_without >= 20
+    peak_spike_observed = peak_active_pct > 0.0
     memory_ok = cube.parameter_count < dense_columns and cube.ternary_weight_bytes < cube.dense_baseline_weight_bytes
     h_pass = (
         cube.columns == 512
@@ -239,6 +243,7 @@ def run_all(output_dir: str | Path = "artifacts", long_steps: int = 10000) -> di
         and parameter_reduction >= 90.0
         and memory_ok
         and mean_active_pct < 25.0
+        and peak_spike_observed
         and hops_ok
         and integrated_cortex_wired
         and adaptation_steps is not None and adaptation_steps <= 4
@@ -261,10 +266,12 @@ def run_all(output_dir: str | Path = "artifacts", long_steps: int = 10000) -> di
         "dense_fp32_weight_memory_kb": round(cube.dense_baseline_weight_bytes / 1024, 3),
         "ternary_2bit_packed_weight_memory_kb": round(cube.ternary_weight_bytes / 1024, 3),
         "parameter_reduction_percent": round(parameter_reduction, 4),
+        "peak_active_spike_percent_during_stimulus": round(peak_active_pct, 6),
+        "mean_active_spike_percent_all_ticks": round(statistics.mean(all_active_samples), 6),
         "active_spike_percent_steady_window": round(mean_active_pct, 6),
         "silent_spike_percent_steady_window": round(100.0 - mean_active_pct, 6),
-        "corner_to_corner_hops_without_shortcuts": hops_without,
-        "corner_to_corner_hops_with_shortcuts": hops_with,
+        "corner_to_corner_graph_hops_without_shortcuts": hops_without,
+        "corner_to_corner_graph_hops_with_shortcuts": hops_with,
         "task_rule_adaptation_steps_after_flip": adaptation_steps,
         "cortical_cube_wired_into_qixibrain": integrated_cortex_wired,
         "semantic_neighborhood_results": len(nearby),
@@ -272,9 +279,11 @@ def run_all(output_dir: str | Path = "artifacts", long_steps: int = 10000) -> di
         "rule_certainty_my_before_sleep": before_rule_my,
         "rule_certainty_my_after_sleep": after_rule_my,
         "backend": cube.backend,
+        "actual_numpy_weight_and_index_bytes": cube.telemetry()["actual_numpy_weight_and_index_bytes"],
+        "state_buffer_bytes": cube.telemetry()["state_buffer_bytes"],
     }
     tests.append(_item("H — 3D cortical cube vs dense 2D baseline", h_pass, h_metrics,
-        "Connection/parameter counts and LIF firing are software proxies. No watts, actual CPU sparse-compute speedup, battery saving or 1 ms lookup guarantee is claimed."))
+        "Connection/parameter counts and LIF firing are software proxies. The graph-hop value is a shortest-path topology count, not measured signal latency. The 2-bit packed size is theoretical; actual NumPy array/index bytes are reported separately. No watts, actual CPU sparse-compute speedup, battery saving or 1 ms lookup guarantee is claimed."))
 
     elapsed = time.perf_counter() - started
     passed = sum(item["passed"] for item in tests)

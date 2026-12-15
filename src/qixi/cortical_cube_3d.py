@@ -94,6 +94,10 @@ class CorticalCube3D:
             except ImportError:
                 if self.backend_requested == "torch":
                     raise RuntimeError("PyTorch backend requested but torch is not installed")
+        if self.backend == "numpy":
+            # The NumPy runtime only needs quantized values; release the FP32
+            # master array instead of retaining an unused dense precision copy.
+            self.master_weights = None
         self.membrane = np.zeros((1, self.channels, *self.shape), dtype=np.float32)
         self.spikes = np.zeros_like(self.membrane)
         self.tick_count = 0
@@ -418,7 +422,16 @@ class CorticalCube3D:
                          max(1, self.dense_baseline_parameters)), 6
             ),
             "parameter_count": self.parameter_count,
-            "ternary_weight_bytes_2bit_packed": self.ternary_weight_bytes,
+            "theoretical_ternary_weight_bytes_2bit_packed": self.ternary_weight_bytes,
+            "actual_ternary_kernel_array_bytes": int(self.ternary_weights.nbytes),
+            "shortcut_weight_array_bytes": int(self.shortcut_weights.nbytes),
+            "shortcut_index_array_bytes": int(self.src_idx.nbytes + self.dst_idx.nbytes),
+            "actual_numpy_weight_and_index_bytes": int(
+                self.ternary_weights.nbytes + self.shortcut_weights.nbytes
+                + self.src_idx.nbytes + self.dst_idx.nbytes
+                + (self.master_weights.nbytes if self.master_weights is not None else 0)
+            ),
+            "state_buffer_bytes": int(self.membrane.nbytes + self.spikes.nbytes),
             "dense_fp32_weight_bytes": self.dense_baseline_weight_bytes,
             "local_channel_ops_per_tick_upper_bound": self.last_local_ops,
             "white_matter_channel_ops_per_tick_upper_bound": self.last_shortcut_ops,
