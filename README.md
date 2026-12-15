@@ -403,3 +403,14 @@ in local Jupyter, enter the read-only token through a hidden prompt. It is sent
 to Git as a temporary environment header, not embedded in a clone URL or
 notebook output. The zero-to-build notebook is for CPU/meta audits; use the
 guarded compact Colab notebook for optional TPU training.
+
+
+### Activation checkpointing
+
+The QIXI-2B cortical core can recompute each voxel stage and dense residual
+refiner stage during backward with PyTorch non-reentrant activation
+checkpointing. It is enabled by default while the model is in training mode
+and disabled automatically in evaluation/inference mode. The 15M CPU
+forward/backward/AdamW smoke exercises this path. Activation-memory savings
+have not yet been measured on a TPU or multi-GPU run, and distributed
+FSDP2/TorchTPU compatibility still requires a provisioned hardware smoke test.

@@ -164,3 +164,9 @@ This is an initial world-learning improvement, not completion of the full target
 - This is deterministic computational coupling, not felt emotion or a complete OCC appraisal model.
 
 - Updated the two older notebooks to authenticate against the private repository through a Colab Secret or hidden Jupyter prompt, removing unauthenticated `!git clone` commands. The Zero-to-Build notebook is now an audit-only CPU/meta inspector and shows current launcher entrypoints. CI parses every notebook code cell as Python and checks for token leakage/stale commands.
+
+## Activation checkpointing (2026-12-15)
+
+- Wired non-reentrant activation checkpointing into each cortical voxel stage and each dense residual refiner stage.
+- Checkpoint recomputation runs only when the model is training; evaluation/inference does not incur the extra recompute.
+- The 15M CPU forward/backward/AdamW smoke uses this path. It checks finite gradients and updates, not activation-memory savings. No TPU or FSDP2 activation-memory measurement has been performed yet.
