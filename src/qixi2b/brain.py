@@ -5,6 +5,7 @@ import torch
 from torch import nn
 
 from .memory_3layer import ThreeLayerMemory
+from .permanent_memory import SQLiteSemanticMemory
 from .perception_io import BytePatchPerception
 from .planner_affect import PlannerAffect
 from .thought_core import CorticalThoughtCore
@@ -38,6 +39,60 @@ class QixiNet2B(nn.Module):
         self.memory = ThreeLayerMemory(self.d_model, selected["memory_3layer"])
         self.thought_core = CorticalThoughtCore(self.d_model, selected["thought_core"])
         self.planner_affect = PlannerAffect(self.d_model, selected["planner_affect"])
+        # External data is deliberately not an nn.Module and never enters state_dict().
+        self.permanent_store: SQLiteSemanticMemory | None = None
+
+    def connect_permanent_memory(self, database: str) -> dict[str, int]:
+        if self.permanent_store is not None:
+            self.permanent_store.close()
+        self.permanent_store = SQLiteSemanticMemory(database)
+        return self.permanent_store.stats()
+
+    def write_permanent_fact(self, subject: str, content, **kwargs) -> int:
+        if self.permanent_store is None:
+            raise RuntimeError("Connect a permanent SQLite memory store first")
+        return self.permanent_store.put_fact(subject, content, **kwargs)
+
+    def write_permanent_rule(self, subject: str, conditions: dict, effects: dict,
+                             **kwargs) -> int:
+        if self.permanent_store is None:
+            raise RuntimeError("Connect a permanent SQLite memory store first")
+        return self.permanent_store.put_rule(subject, conditions, effects, **kwargs)
+
+    def retrieve_permanent_memory(self, center: tuple[float, float, float], *,
+                                  radius: float = 0.25, top_k: int = 12) -> list[dict]:
+        if self.permanent_store is None:
+            return []
+        return self.permanent_store.query_3d_neighborhood(
+            center, radius=radius, top_k=top_k
+        )
+
+    def encode_permanent_context(self, records: list[dict], *,
+                                 device: torch.device | str = "cpu",
+                                 max_patches: int = 8) -> torch.Tensor:
+        if not records:
+            raise ValueError("at least one retrieved memory record is required")
+        serialized = [
+            {
+                "kind": item["kind"], "subject": item["subject"],
+                "content": item["content"], "confidence": item["confidence"],
+                "coordinates": item["coordinates"],
+            } for item in records[:64]
+        ]
+        text = json.dumps(serialized, ensure_ascii=False, sort_keys=True)
+        patches = self.perception.encode_utf8([text], device=device, max_patches=max_patches)
+        coords = records[0]["coordinates"]
+        confidence = float(records[0]["confidence"])
+        frame_row = [float(coords[0]), float(coords[1]), float(coords[2]),
+                     confidence, 0.0, 0.0]
+        frames = torch.tensor([frame_row], dtype=torch.float32, device=device).unsqueeze(1)
+        frames = frames.expand(-1, patches.shape[1], -1).contiguous()
+        return self.perception(patches, frames)
+
+    def close_permanent_memory(self) -> None:
+        if self.permanent_store is not None:
+            self.permanent_store.close()
+            self.permanent_store = None
 
     def parameter_breakdown(self) -> dict[str, int]:
         modules = {
@@ -53,7 +108,8 @@ class QixiNet2B(nn.Module):
     def forward(self, byte_patches: torch.Tensor, frames: torch.Tensor,
                 action_ids: torch.Tensor,
                 next_byte_patches: torch.Tensor | None = None,
-                next_frames: torch.Tensor | None = None) -> dict[str, torch.Tensor | None]:
+                next_frames: torch.Tensor | None = None,
+                external_memory_context: torch.Tensor | None = None) -> dict[str, torch.Tensor | None]:
         z = self.perception(byte_patches, frames)
         next_z = None
         if next_byte_patches is not None:
@@ -61,7 +117,7 @@ class QixiNet2B(nn.Module):
                 raise ValueError("next_frames is required with next_byte_patches")
             next_z = self.perception(next_byte_patches, next_frames).detach()
         world = self.world_model(z, action_ids, next_z)
-        memory = self.memory(z + world["prediction"])
+        memory = self.memory(z + world["prediction"], external_memory_context)
         thought = self.thought_core(z + world["prediction"] + memory)
         policy = self.planner_affect(thought["thought"])
         return {

@@ -22,11 +22,22 @@ class ThreeLayerMemory(nn.Module):
         self.working_capacity = int(working_slots)
         self.write_cursor = 0
 
-    def forward(self, latent: torch.Tensor) -> torch.Tensor:
+    def forward(self, latent: torch.Tensor,
+                external_context: torch.Tensor | None = None) -> torch.Tensor:
         fast_features = self.fast_weight_net(latent)
         controller_features = self.permanent_query_net(latent)
-        disk_query = torch.matmul(latent, self.fast_state.to(dtype=latent.dtype))
-        return (fast_features + controller_features + disk_query) / 3.0
+        disk_query = torch.matmul(
+            latent, self.fast_state.to(device=latent.device, dtype=latent.dtype)
+        )
+        memory_state = (fast_features + controller_features + disk_query) / 3.0
+        if external_context is not None:
+            context = external_context.to(device=latent.device, dtype=latent.dtype)
+            if context.ndim == 2:
+                context = context.unsqueeze(1)
+            if context.shape[-1] != latent.shape[-1]:
+                raise ValueError("external memory context width must equal d_model")
+            memory_state = memory_state + context
+        return memory_state
 
     @torch.no_grad()
     def write_one_shot(self, key: torch.Tensor, value: torch.Tensor,
