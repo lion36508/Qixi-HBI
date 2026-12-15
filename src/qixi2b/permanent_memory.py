@@ -37,6 +37,8 @@ class SQLiteSemanticMemory:
           ON semantic_records(mx, my, mz);
         CREATE INDEX IF NOT EXISTS semantic_records_kind_subject
           ON semantic_records(kind, subject);
+        CREATE INDEX IF NOT EXISTS semantic_records_digest
+          ON semantic_records(digest);
         """)
         self.connection.commit()
         try:
@@ -97,6 +99,97 @@ class SQLiteSemanticMemory:
                  effects: dict[str, Any], **kwargs: Any) -> int:
         return self.put("rule", subject,
                         {"conditions": conditions, "effects": effects}, **kwargs)
+
+    def merge_from(self, source_database: str | Path) -> dict[str, int]:
+        """Merge one worker database atomically, verifying and deduplicating records.
+
+        The source is opened read-only. Exact semantic payloads are deduplicated
+        by their SHA-256 digest, making repeated imports safe. A corrupt source
+        row aborts the entire import from that database.
+        """
+        source_path = Path(source_database).expanduser()
+        if not source_path.is_file():
+            raise FileNotFoundError(f"semantic-memory source does not exist: {source_path}")
+        if self.database != ":memory:":
+            target_path = Path(self.database).expanduser().resolve()
+            if source_path.resolve() == target_path:
+                raise ValueError("source and destination semantic-memory databases must differ")
+
+        source_uri = source_path.resolve().as_uri() + "?mode=ro"
+        source = sqlite3.connect(source_uri, uri=True)
+        source.row_factory = sqlite3.Row
+        inserted = 0
+        duplicates = 0
+        source_records = 0
+        try:
+            columns = {
+                str(row["name"])
+                for row in source.execute("PRAGMA table_info(semantic_records)")
+            }
+            required = {
+                "id", "kind", "subject", "content_json", "confidence",
+                "mx", "my", "mz", "digest", "created_at",
+            }
+            missing = sorted(required - columns)
+            if missing:
+                raise ValueError(
+                    "source is not a compatible semantic-memory database; "
+                    f"missing columns: {', '.join(missing)}"
+                )
+
+            if self.connection.in_transaction:
+                raise RuntimeError("destination has an active transaction; finish it before merge")
+
+            rows = source.execute("SELECT * FROM semantic_records ORDER BY id")
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                for row in rows:
+                    source_records += 1
+                    content = json.loads(row["content_json"])
+                    payload = self._payload(
+                        row["kind"], row["subject"], content,
+                        row["confidence"], row["mx"], row["my"], row["mz"],
+                    )
+                    expected_digest = self._digest(payload)
+                    if expected_digest != str(row["digest"]):
+                        raise ValueError(
+                            "semantic-memory integrity check failed for "
+                            f"{source_path} record id={row['id']}"
+                        )
+
+                    existing = self.connection.execute(
+                        "SELECT 1 FROM semantic_records WHERE digest=? LIMIT 1",
+                        (expected_digest,),
+                    ).fetchone()
+                    if existing is not None:
+                        duplicates += 1
+                        continue
+
+                    self.connection.execute(
+                        """INSERT INTO semantic_records
+                           (kind,subject,content_json,confidence,mx,my,mz,digest,created_at)
+                           VALUES(?,?,?,?,?,?,?,?,?)""",
+                        (
+                            str(row["kind"]), str(row["subject"]),
+                            self._canonical(content), float(row["confidence"]),
+                            float(row["mx"]), float(row["my"]), float(row["mz"]),
+                            expected_digest, float(row["created_at"]),
+                        ),
+                    )
+                    inserted += 1
+                self.connection.commit()
+            except BaseException:
+                self.connection.rollback()
+                raise
+        finally:
+            source.close()
+
+        self._rebuild_graph()
+        return {
+            "source_records": source_records,
+            "inserted": inserted,
+            "duplicates": duplicates,
+        }
 
     def _graph_add(self, record_id: int, payload: dict[str, Any]) -> None:
         if self.graph is None:
