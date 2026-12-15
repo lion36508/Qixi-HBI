@@ -158,15 +158,19 @@ def test_runtime_keeps_global_verified_rule_active_across_revisions():
 
 def test_runtime_state_roundtrip_and_episode_reset():
     model = StubModel()
-    runtime = QixiAgentRuntime(model)
+    runtime = QixiAgentRuntime(model, rollout_horizon=4, temperature=0.75)
     runtime.step(observation())
     state = runtime.get_state()
     assert len(state["affect_state"][0]) == 7
-    restored = QixiAgentRuntime(StubModel())
+    restored = QixiAgentRuntime(
+        StubModel(), rollout_horizon=0, temperature=2.0
+    )
     restored.load_state(state)
     assert torch.allclose(
         restored.affect_state, torch.tensor(state["affect_state"])
     )
+    assert restored.rollout_horizon == 4
+    assert restored.temperature == pytest.approx(0.75)
     restored.reset_episode()
     assert torch.equal(restored.affect_state, torch.zeros(1, 7))
 
@@ -229,3 +233,29 @@ def test_real_15m_model_executes_one_cpu_observation_to_action_smoke():
     assert decision["thought_ticks"] >= 1
     assert len(decision["affect"]) == 7
     assert model.training is True
+
+
+def test_runtime_load_state_rejects_invalid_settings_without_partial_update():
+    runtime = QixiAgentRuntime(
+        StubModel(), rollout_horizon=2, temperature=1.5
+    )
+    before = runtime.get_state()
+    invalid_states = [
+        {**before, "rollout_horizon": 6},
+        {**before, "rollout_horizon": 1.5},
+        {**before, "temperature": 0.0},
+        {**before, "temperature": float("nan")},
+    ]
+    for state in invalid_states:
+        with pytest.raises(ValueError):
+            runtime.load_state(state)
+        after = runtime.get_state()
+        assert after["rollout_horizon"] == before["rollout_horizon"]
+        assert after["temperature"] == before["temperature"]
+        assert after["affect_state"] == before["affect_state"]
+
+
+def test_runtime_and_cortical_planner_share_one_action_order():
+    from src.qixi2b.planner_affect import HardSafetyShield
+
+    assert HardSafetyShield.ACTIONS == ACTION_NAMES

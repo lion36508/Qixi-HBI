@@ -146,3 +146,9 @@ This is an initial world-learning improvement, not completion of the full target
 - Added `generate_qixi2b_transitions.py` to emit deterministic synthetic JSONL from the dynamic world, with public current/next observations, actions, six-float frames and visible outcomes.
 - The generator does not serialize hidden interaction rules; it refuses accidental overwrite, writes atomically and reports SHA-256/action counts.
 - Its output is explicitly synthetic wiring/pretraining data, not research-quality evidence or learned world knowledge. Validate it with `validate_qixi2b_dataset.py` before use.
+
+## Runtime state and compact optimizer smoke (2026-12-15)
+
+- `QixiAgentRuntime.load_state()` now restores affect, rollout horizon and temperature atomically after validating every field. Invalid settings leave the previous runtime state untouched.
+- Added `src/qixi2b/actions.py` as the canonical action vocabulary/ID mapping shared by cortical planner, Stage-2 training and inference.
+- Added a 15M CPU synthetic forward/backward/AdamW/EMA single-step test with finite loss, gradients, model parameters and fast-memory state checks. This remains a small-model wiring smoke test, not a distributed or convergence run.

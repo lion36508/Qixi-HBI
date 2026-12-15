@@ -142,3 +142,10 @@ applies verified episode/revision-scoped harmful-rule masks and keeps affect
 state between calls. It returns a proposed action; the caller remains
 responsible for environment execution and external safety. Tests use a stub
 model and do not establish task performance or a trained model deployment.
+
+The CPU CI suite includes a one-step forward/backward/AdamW/EMA smoke on the
+15M profile using synthetic transitions. It checks finite loss and gradients
+only; it does not demonstrate distributed training, convergence or task
+quality. The runtime adapter persists/restores affect, rollout horizon and
+temperature, while the action vocabulary is shared by training, planner and
+inference code.

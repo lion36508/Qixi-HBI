@@ -195,3 +195,12 @@ def test_cortical_voxel_stage_supports_compact_4x4x4_lattice():
     result = module(x, memory_context=memory)
     assert result.shape == x.shape
     assert result.reshape(1, 2, 4, 4, 4, 4)[..., 3].sum() > 0
+
+
+def test_stage2_action_names_use_the_same_order_as_planner_allowlist():
+    from src.qixi2b.actions import ACTION_NAMES
+    from src.qixi2b.planner_affect import HardSafetyShield
+    from train_stage2 import ACTION_NAMES as STAGE2_ACTION_NAMES
+
+    assert STAGE2_ACTION_NAMES == ACTION_NAMES
+    assert tuple(HardSafetyShield.ACTIONS) == ACTION_NAMES

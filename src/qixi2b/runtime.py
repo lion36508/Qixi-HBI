@@ -7,15 +7,8 @@ from typing import Any, Iterable
 
 import torch
 
+from .actions import ACTION_NAMES, ACTION_TO_ID, REST_ID
 from .perception_io import BytePatchPerception
-
-
-ACTION_NAMES = (
-    "MOVE_N", "MOVE_S", "MOVE_E", "MOVE_W",
-    "INSPECT", "TEST", "HELP_PARTNER", "REST",
-)
-ACTION_TO_ID = {name: index for index, name in enumerate(ACTION_NAMES)}
-REST_ID = ACTION_TO_ID["REST"]
 
 
 def _unwrap_model(model):
@@ -310,7 +303,7 @@ class QixiAgentRuntime:
         }
 
     def load_state(self, state: dict[str, Any]) -> None:
-        """Restore affect state after validating shape and numeric range."""
+        """Restore affect and runtime settings atomically after validation."""
         if not isinstance(state, dict) or "affect_state" not in state:
             raise ValueError("runtime state must include affect_state")
         restored = torch.tensor(
@@ -320,7 +313,32 @@ class QixiAgentRuntime:
             raise ValueError("affect_state must be a finite [1,7] array")
         if (restored.abs() > 1.00001).any():
             raise ValueError("affect_state channels must be within [-1,1]")
+
+        raw_horizon = state.get("rollout_horizon", self.rollout_horizon)
+        if isinstance(raw_horizon, bool):
+            raise ValueError("rollout_horizon must be an integer in [0,5]")
+        try:
+            horizon_number = float(raw_horizon)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("rollout_horizon must be an integer in [0,5]") from exc
+        if (
+            not math.isfinite(horizon_number)
+            or not horizon_number.is_integer()
+            or not 0 <= int(horizon_number) <= 5
+        ):
+            raise ValueError("rollout_horizon must be an integer in [0,5]")
+
+        try:
+            restored_temperature = float(state.get("temperature", self.temperature))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("temperature must be finite and positive") from exc
+        if not math.isfinite(restored_temperature) or restored_temperature <= 0:
+            raise ValueError("temperature must be finite and positive")
+
+        # Update all fields only after every incoming value has been validated.
         self.affect_state = restored
+        self.rollout_horizon = int(horizon_number)
+        self.temperature = restored_temperature
 
     def _retrieve(self, observation: dict[str, Any]) -> list[dict[str, Any]]:
         return retrieve_verified_memory(self.memory_store, observation)

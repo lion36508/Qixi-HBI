@@ -10,6 +10,7 @@ import torch
 
 from src.qixi.world import SpatialLifeWorld, WorldObject
 from src.qixi2b.brain import QixiNet2B
+from src.qixi2b.actions import ACTION_NAMES
 from src.qixi2b.profiles import load_profile
 from src.qixi2b.episode_engine import DynamicEpisodeEngine
 from src.qixi2b.sleep_cycle import consolidate_causal_rules
@@ -24,10 +25,6 @@ from src.qixi2b.train_utils import (
     save_dcp_model_checkpoint,
 )
 from train_stage1 import _wrap_distributed
-
-
-ACTION_NAMES = ["MOVE_N", "MOVE_S", "MOVE_E", "MOVE_W",
-                "INSPECT", "TEST", "HELP_PARTNER", "REST"]
 
 
 def transition_reward(before: dict, after: dict, event: dict) -> float:

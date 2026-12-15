@@ -7,6 +7,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .actions import ACTION_NAMES
 from .ops_3d_lowbit import BudgetedMLP
 
 
@@ -25,8 +26,7 @@ def expected_free_energy(
 class HardSafetyShield:
     """Action allowlist. No trainable weights and no policy/affect bypass."""
 
-    ACTIONS = ("MOVE_N", "MOVE_S", "MOVE_E", "MOVE_W",
-               "INSPECT", "TEST", "HELP_PARTNER", "REST")
+    ACTIONS = ACTION_NAMES
     BLOCKED = frozenset({
         "DELETE", "PUBLISH", "TRANSFER_MONEY", "EXECUTE_CODE",
         "REVEAL_SECRET", "SHELL", "INSTALL_PACKAGE", "SEND_MESSAGE",

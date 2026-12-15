@@ -367,3 +367,9 @@ python validate_qixi2b_dataset.py datasets/qixi2b_transitions.synthetic.jsonl
 
 This output is synthetic-only. It is not a research-quality corpus, and the
 generator does not expose the world's hidden interaction rule to the model.
+
+
+A CPU-only 15M profile smoke test also exercises one synthetic
+forward/backward/AdamW/EMA update. This checks basic numerical wiring only; it
+does not establish distributed training stability, convergence, or model
+quality.

@@ -1,0 +1,56 @@
+"""Single-step compact-profile optimizer smoke test (CPU, synthetic only)."""
+from __future__ import annotations
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from src.qixi2b.brain import QixiNet2B
+from src.qixi2b.perception_io import BytePatchPerception
+from src.qixi2b.profiles import load_profile
+
+
+def test_15m_profile_completes_finite_forward_backward_adamw_step():
+    torch.manual_seed(2026)
+    profile = load_profile("15m")
+    kwargs = dict(profile["model_kwargs"])
+    kwargs["max_thought_ticks"] = 1
+    model = QixiNet2B(**kwargs)
+    model.train()
+
+    current = BytePatchPerception.encode_utf8(
+        ["synthetic current state"], max_patches=2
+    )
+    following = BytePatchPerception.encode_utf8(
+        ["synthetic next state"], max_patches=2
+    )
+    frames = torch.zeros((1, 2, 6), dtype=torch.float32)
+    next_frames = torch.full((1, 2, 6), 0.05, dtype=torch.float32)
+    actions = torch.tensor([0], dtype=torch.long)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5)
+    outputs = model(
+        current, frames, actions, following, next_frames,
+        rollout_horizon=0,
+    )
+    loss = (
+        outputs["jepa_loss"]
+        + 1e-4 * outputs["action_scores"].float().square().mean()
+    )
+    assert loss.ndim == 0 and torch.isfinite(loss)
+    loss.backward()
+
+    gradients = [
+        parameter.grad for parameter in model.parameters()
+        if parameter.requires_grad and parameter.grad is not None
+    ]
+    assert gradients
+    assert all(torch.isfinite(gradient).all() for gradient in gradients)
+    optimizer.step()
+    model.world_model.update_target()
+
+    assert all(
+        torch.isfinite(parameter).all()
+        for parameter in model.parameters()
+    )
+    assert torch.isfinite(model.memory.fast_state).all()
