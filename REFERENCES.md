@@ -55,3 +55,10 @@ SpikingJelly, pymdp, FAISS, NetworkX, SymPy or Continuous Thought Machines.
 The exploratory emotionist-ai and viva_emotion repositories are omitted from
 this research reference list. No third-party source code or model weights are
 bundled by this repository.
+
+
+## 3D cortical lattice and semantic indexing
+- [PyTorch Conv3d](https://pytorch.org/docs/stable/generated/torch.nn.Conv3d.html) — optional tensor backend.
+- [NumPy](https://numpy.org/doc/stable/) — default vectorized CPU backend.
+- [NetworkX](https://networkx.org/documentation/stable/) — optional in-memory semantic graph mirror.
+- [Plotly 3D scatter](https://plotly.com/python/3d-scatter-plots/) — interactive cube and semantic-memory inspector.

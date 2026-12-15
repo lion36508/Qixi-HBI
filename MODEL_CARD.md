@@ -31,7 +31,7 @@ python benchmark_qixi.py
 The program writes actual measurements to artifacts/BENCHMARK_REPORT.md and
 artifacts/benchmark_results.json. No measurements are pre-filled in this card.
 
-The suite covers:
+The unified suite covers A–H:
 - A: 10,000-step bounded-store exercise and Python allocation tracing.
 - B: online predictor adaptation after a hidden simulated rule changes.
 - C: SQLite fact-store swap while preserving the reasoning-core object.
@@ -40,6 +40,7 @@ The suite covers:
 - F: guilt appraisal, auto-repair, negative action/context lock, partner trust,
   sadness/amusement signals and hard action filtering.
 - G: grounded retrieval from stored facts and abstention for unknown facts.
+- H: 3D cortical lattice vs a dense 2D column-graph baseline, ternary parameter/storage counts, shortcut path hops, LIF spike activity, SQLite 3D-neighbourhood queries and rule-flip adaptation in SpatialLifeWorld.
 
 These are software tests, not scientific evidence of cognition or battery efficiency.
 
@@ -47,8 +48,10 @@ These are software tests, not scientific evidence of cognition or battery effici
 
 - The world is deterministic and synthetic.
 - The predictor is an online EMA state-delta model, not V-JEPA or JEPA training.
+- The default 3D cortical backend uses NumPy; an optional PyTorch backend uses Conv3d and a straight-through ternary estimator, but is not enabled by default.
 - Ternary accumulation is a software primitive, not a measured 1.58-bit accelerator.
-- LIF activity and operation counts do not measure electrical energy.
+- LIF activity and operation counts do not measure electrical energy; sparse firing does not establish that the CPU skipped proportional compute.
+- The 3D cube is a software lattice; its connection and packed-weight figures do not imply a custom neuromorphic chip.
 - Affect labels are computational variables, not felt emotions.
 - The allowlist is not a sandbox for arbitrary code or external actions.
 - Configured stores are bounded; total process RAM and artifact storage are not constant.

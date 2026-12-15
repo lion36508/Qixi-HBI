@@ -311,9 +311,7 @@ class MemoryController:
             (self.max_facts,))
         self.connection.commit()
         fact_id = int(cur.lastrowid)
-        self._graph_add(f"fact:{fact_id}", label=str(subject), mx=stake, my=certainty,
-                        mz=domain, record_type="fact",
-                        content={"predicate": str(predicate), "value": value})
+        self._rebuild_graph()
         return fact_id
 
     def update_fact(self, fact_id: int, value: Any, confidence: float | None = None) -> bool:
@@ -361,9 +359,7 @@ class MemoryController:
             (self.max_rules,))
         self.connection.commit()
         rule_id = int(cur.lastrowid)
-        self._graph_add(f"rule:{rule_id}", label=str(action), mx=stake, my=certainty,
-                        mz=domain, record_type="rule",
-                        content={"conditions": conditions, "effects": effects})
+        self._rebuild_graph()
         return rule_id
 
     def read_facts(self, query: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
