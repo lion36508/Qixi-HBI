@@ -16,9 +16,9 @@ class ThreeLayerMemory(nn.Module):
         self.fast_weight_net = BudgetedMLP(d_model, fast_budget, depth=4)
         self.permanent_query_net = BudgetedMLP(d_model, controller_budget, depth=3)
         self.register_buffer("working_slots",
-                             torch.zeros(working_slots, d_model, device="cpu"), persistent=False)
+                             torch.zeros(working_slots, d_model), persistent=False)
         self.register_buffer("fast_state",
-                             torch.zeros(d_model, d_model, device="cpu"), persistent=False)
+                             torch.zeros(d_model, d_model), persistent=False)
         self.working_capacity = int(working_slots)
         self.write_cursor = 0
 
