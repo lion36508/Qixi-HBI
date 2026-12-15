@@ -11,6 +11,7 @@ from .ops_3d_lowbit import BudgetedMLP, lif_spike, ternary_ste
 
 
 def _shortcut_pairs(shape: tuple[int, int, int], fraction: float = 0.05):
+    """Generate unique, balanced cross-zone shortcuts deterministically."""
     x_size, y_size, z_size = shape
     pools = [[], [], [], []]
     for x in range(x_size):
@@ -18,33 +19,46 @@ def _shortcut_pairs(shape: tuple[int, int, int], fraction: float = 0.05):
             for z in range(z_size):
                 if z <= 1:
                     zone = 0
-                elif x >= 2 and x <= 5 and 2 <= z <= 5:
+                elif 2 <= z <= min(5, z_size - 3) and 2 <= x <= min(5, x_size - 3):
                     zone = 1
-                elif x <= 1 or x >= 6:
+                elif x <= 1 or x >= x_size - 2:
                     zone = 2
-                elif z >= 6:
+                elif z >= z_size - 2:
                     zone = 3
                 else:
                     zone = 1
                 pools[zone].append((x * y_size + y) * z_size + z)
+
     total = x_size * y_size * z_size
     target = int(round(total * 26 * fraction))
-    pairs, seen, cursor = [], set(), 0
-    while len(pairs) < target:
-        source_zone = cursor % 4
-        target_zone = (source_zone + 1) % 4
-        source_pool, target_pool = pools[source_zone], pools[target_zone]
-        source = source_pool[(cursor * 31 + 7) % len(source_pool)]
-        destination = target_pool[(cursor * 37 + 11) % len(target_pool)]
-        pair = (source, destination)
-        if source != destination and pair not in seen:
-            pairs.append(pair)
-            seen.add(pair)
-        cursor += 1
-        if cursor > target * 200:
-            raise RuntimeError("could not construct deterministic white-matter links")
-    return [p[0] for p in pairs], [p[1] for p in pairs]
+    zone_pairs = [(0, 1), (1, 2), (2, 3), (3, 0), (0, 2),
+                  (1, 3), (1, 0), (2, 1), (3, 2), (0, 3)]
+    for source_zone, target_zone in zone_pairs:
+        if not pools[source_zone] or not pools[target_zone]:
+            raise ValueError("each cortical zone must contain at least one voxel")
 
+    pairs = []
+    seen = set()
+    cursor = 0
+    attempts = 0
+    while len(pairs) < target:
+        pair_index = cursor % len(zone_pairs)
+        local_index = cursor // len(zone_pairs)
+        source_zone, target_zone = zone_pairs[pair_index]
+        source_pool = pools[source_zone]
+        target_pool = pools[target_zone]
+        source = source_pool[local_index % len(source_pool)]
+        destination_index = (local_index * 17 + local_index // len(source_pool)) % len(target_pool)
+        destination = target_pool[destination_index]
+        edge = (source, destination)
+        if source != destination and edge not in seen:
+            seen.add(edge)
+            pairs.append(edge)
+        cursor += 1
+        attempts += 1
+        if attempts > target * 100:
+            raise RuntimeError("could not construct enough unique cross-zone white-matter links")
+    return [edge[0] for edge in pairs], [edge[1] for edge in pairs]
 
 class CorticalVoxelStage(nn.Module):
     """Four channels × 8 × 8 × 8 equals 2048 features per cortical stage."""
