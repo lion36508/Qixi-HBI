@@ -1,0 +1,65 @@
+"""Small functional tests for QIXI-2B components without allocating the 2B model."""
+from __future__ import annotations
+
+import torch
+
+from src.qixi.world import SpatialLifeWorld
+from src.qixi2b.ops_3d_lowbit import BudgetedMLP, lif_spike, ternary_ste
+from src.qixi2b.planner_affect import HardSafetyShield
+from src.qixi2b.thought_core import CorticalVoxelStage, _shortcut_pairs
+from train_stage2 import encode_observation
+
+
+def test_ternary_ste_values_and_gradient():
+    weight = torch.tensor([[-2.0, -0.1, 0.0, 0.2, 3.0]], requires_grad=True)
+    result = ternary_ste(weight)
+    assert set(result.detach().flatten().tolist()).issubset({-1.0, 0.0, 1.0})
+    result.sum().backward()
+    assert torch.equal(weight.grad, torch.ones_like(weight))
+
+
+def test_surrogate_spike_forward_and_gradient():
+    voltage = torch.tensor([-0.5, 0.0, 0.5], requires_grad=True)
+    spikes = lif_spike(voltage)
+    assert spikes.tolist() == [0.0, 1.0, 1.0]
+    spikes.sum().backward()
+    assert torch.all(voltage.grad > 0)
+
+
+def test_budgeted_mlp_exact_small_budget():
+    module = BudgetedMLP(d_model=32, target_params=10_003, depth=4)
+    assert module.parameter_count() == 10_003
+    x = torch.randn(2, 3, 32)
+    assert module(x).shape == x.shape
+
+
+def test_white_matter_shortcuts_are_unique_and_balanced_count():
+    source, destination = _shortcut_pairs((8, 8, 8), 0.05)
+    assert len(source) == 666
+    assert len(set(zip(source, destination))) == 666
+    assert all(a != b for a, b in zip(source, destination))
+
+
+def test_cortical_voxel_stage_forward_shape():
+    module = CorticalVoxelStage()
+    x = torch.randn(1, 2, 2048)
+    result = module(x)
+    assert result.shape == x.shape
+    assert module.white_matter_count == 666
+
+
+def test_stage2_world_observation_shapes_align():
+    world = SpatialLifeWorld()
+    patches, frames = encode_observation(world.observe(), torch.device("cpu"))
+    assert patches.ndim == 3 and patches.shape[-1] == 4
+    assert frames.shape == (*patches.shape[:2], 6)
+
+
+def test_safety_shield_is_non_bypassable_allowlist():
+    shield = HardSafetyShield()
+    scores = torch.randn(1, 8)
+    safe = shield.mask_scores(scores)
+    assert safe.shape == scores.shape
+    assert torch.isfinite(safe).all()
+    blocked = shield.mask_scores(scores, allowed={"DELETE", "TRANSFER_MONEY"})
+    assert torch.isneginf(blocked).all()

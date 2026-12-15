@@ -36,6 +36,9 @@ def encode_observation(observation: dict, device: torch.device):
         float(observation.get("step", 0)) / 1000.0,
         float(len(observation.get("objects", []))) / 8.0,
     ]], dtype=torch.float32, device=device).unsqueeze(1)
+    # Every four-byte patch receives the same current reference frame.
+    # This keeps [B,T,6] aligned with the byte patch sequence [B,T,4].
+    frame = frame.expand(-1, patches.shape[1], -1).contiguous()
     return patches, frame
 
 

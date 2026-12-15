@@ -24,8 +24,20 @@ def _wrap_distributed(model, device: torch.device):
     if world_size <= 1:
         raise RuntimeError("2B training requires a multi-device process group; launch all devices")
     if not torch.distributed.is_initialized():
-        backend = "tpu_dist" if device.type == "tpu" else "nccl"
-        torch.distributed.init_process_group(backend=backend)
+        if device.type == "tpu":
+            import os
+            missing = [
+                name for name in ("TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES", "WORLD_SIZE")
+                if not os.environ.get(name)
+            ]
+            if missing:
+                raise RuntimeError(
+                    "TorchTPU topology must be initialized before workers start. "
+                    "Run scripts/launch_tpu_stage1.sh (or set): " + ", ".join(missing)
+                )
+            torch.distributed.init_process_group(backend="tpu_dist")
+        else:
+            torch.distributed.init_process_group(backend="nccl")
     if device.type == "tpu":
         from torch.distributed.device_mesh import init_device_mesh
         from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
