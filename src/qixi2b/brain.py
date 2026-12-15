@@ -124,7 +124,8 @@ class QixiNet2B(nn.Module):
                 external_memory_frames: torch.Tensor | None = None,
                 previous_affect: torch.Tensor | None = None,
                 affect_dt: float = 1.0,
-                harm_signal: torch.Tensor | float | None = None) -> dict[str, torch.Tensor | None]:
+                harm_signal: torch.Tensor | float | None = None,
+                rollout_horizon: int = 0) -> dict[str, torch.Tensor | None]:
         z = self.perception(byte_patches, frames)
         next_z = None
         if next_byte_patches is not None:
@@ -132,6 +133,11 @@ class QixiNet2B(nn.Module):
                 raise ValueError("next_frames is required with next_byte_patches")
             next_z = self.perception(next_byte_patches, next_frames).detach()
         world = self.world_model(z, action_ids, next_z)
+        imagined_trajectories = None
+        if int(rollout_horizon) > 0:
+            imagined_trajectories = self.world_model.imagine_actions(
+                z, horizon=int(rollout_horizon)
+            )
         if external_memory_byte_patches is not None:
             if external_memory_frames is None:
                 raise ValueError("external_memory_frames is required with external_memory_byte_patches")
@@ -190,6 +196,7 @@ class QixiNet2B(nn.Module):
         policy = self.planner_affect(
             thought["thought"], previous_affect,
             dt=affect_dt, harm_signal=harm_signal,
+            imagined_trajectories=imagined_trajectories,
         )
         return {
             "latent": z,
@@ -204,6 +211,7 @@ class QixiNet2B(nn.Module):
             "action_scores": policy["action_scores"],
             "action_probabilities": policy["action_probabilities"],
             "expected_free_energy": policy["expected_free_energy"],
+            "rollout_candidate_efe": policy["rollout_candidate_efe"],
             "affect": policy["affect"],
             "repair_drive": policy["repair_drive"],
         }
