@@ -10,6 +10,7 @@ import torch
 
 from src.qixi.world import SpatialLifeWorld, WorldObject
 from src.qixi2b.brain import QixiNet2B
+from src.qixi2b.profiles import load_profile
 from src.qixi2b.episode_engine import DynamicEpisodeEngine
 from src.qixi2b.sleep_cycle import consolidate_causal_rules
 from src.qixi2b.perception_io import BytePatchPerception
@@ -287,6 +288,8 @@ def resolve_stage2_checkpoint(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--profile", choices=["15m", "50m", "2b"], default="2b",
+                        help="Model parameter profile; use the same profile when resuming a checkpoint.")
     parser.add_argument("--checkpoint", default=None,
                         help="Optional Stage-1/Stage-2 PyTorch Distributed Checkpoint directory.")
     parser.add_argument("--init-from-scratch", action="store_true",
@@ -330,7 +333,8 @@ def main() -> int:
                 "choose a new --output path"
             )
 
-    model = QixiNet2B()
+    selected_profile = load_profile(args.profile)
+    model = QixiNet2B(**selected_profile["model_kwargs"])
     move_runtime_buffers(model, device)
     model = _wrap_distributed(model, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)

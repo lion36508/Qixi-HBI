@@ -125,3 +125,10 @@ This is an initial world-learning improvement, not completion of the full target
 
 - Added a direct Stage-2 `--init-from-scratch` path so online world interaction can be the first training objective; no offline JSONL corpus is required for this path. Fresh scratch runs refuse non-empty output directories to avoid inheriting stale memories/checkpoints.
 - Stage-1 static JSONL JEPA warm-up remains optional and separate. This does not yet deliver 15M/50M model profiles or runtime-verified Colab/Kaggle notebooks.
+
+## Configurable model-size profiles (2026-12-15)
+
+- Generalized the QIXI PyTorch assembly so latent width, cortex lattice/channel count, cortical stage count and sparse-bank count are configurable while preserving the existing 2B defaults.
+- Added 15M and 50M parameter-budget profiles with exact declared module totals and a metadata-only audit. These are smaller parameterizations, not quantized versions of the 2B model.
+- Stage-2 accepts `--profile 15m|50m|2b`; new scratch runs can select a compact profile without a Stage-1 corpus. Checkpoint resumes must use the same profile as the checkpoint.
+- Meta checks verify counts and tensor shapes only. No TPU memory-fit, numerical convergence, speed or benchmark-quality claim follows from these profiles.

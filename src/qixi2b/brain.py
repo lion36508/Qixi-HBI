@@ -1,7 +1,8 @@
-"""Unified QixiNet2B: one 2.00B-parameter non-transformer assembly."""
+"""Unified configurable QIXI cognitive-model family, including the 2B assembly."""
 from __future__ import annotations
 
 import json
+import math
 
 import torch
 from torch import nn
@@ -24,29 +25,55 @@ DEFAULT_BUDGETS = {
 
 
 class QixiNet2B(nn.Module):
-    """Unified d_model=2048 recurrent cognitive architecture; no self-attention."""
+    """Unified recurrent cognitive architecture with configurable latent/cortex sizes; no self-attention."""
 
     def __init__(self, d_model: int = 2048,
                  budgets: dict[str, int] | None = None,
                  min_thought_ticks: int = 1,
                  max_thought_ticks: int = 16,
-                 certainty_target: float = 0.75) -> None:
+                 certainty_target: float = 0.75,
+                 cortex_shape: tuple[int, int, int] = (8, 8, 8),
+                 cortex_channels: int = 4,
+                 thought_stages: int = 24,
+                 sparse_banks: int = 8,
+                 top_k_banks: int = 2,
+                 fast_memory_budget: int | None = None,
+                 white_matter_fraction: float = 0.05) -> None:
         super().__init__()
-        if int(d_model) != 2048:
-            raise ValueError("QIXI-2B v0.1 parameter budget is specified for d_model=2048")
         self.d_model = int(d_model)
         selected = dict(DEFAULT_BUDGETS if budgets is None else budgets)
-        if sum(selected.values()) != 2_000_000_000:
-            raise ValueError("module budget must sum to exactly 2,000,000,000 parameters")
+        if set(selected) != set(DEFAULT_BUDGETS):
+            raise ValueError(f"budgets must define exactly: {sorted(DEFAULT_BUDGETS)}")
+        selected = {str(name): int(value) for name, value in selected.items()}
+        if any(value <= 0 for value in selected.values()):
+            raise ValueError("all module budgets must be positive")
+        self.total_parameter_budget = sum(selected.values())
         self.budgets = selected
+        if self.d_model < 39:
+            raise ValueError("d_model must be at least 39 for the affect feature heads")
+        if math.prod(cortex_shape) * int(cortex_channels) != self.d_model:
+            raise ValueError("d_model must equal product(cortex_shape) * cortex_channels")
         self.perception = BytePatchPerception(self.d_model, selected["perception_io"])
         self.world_model = WorldJEPA(self.d_model, selected["world_jepa"])
-        self.memory = ThreeLayerMemory(self.d_model, selected["memory_3layer"])
+        selected_fast_budget = (
+            int(fast_memory_budget) if fast_memory_budget is not None
+            else min(300_000_000, int(selected["memory_3layer"] * 0.70))
+        )
+        self.memory = ThreeLayerMemory(
+            self.d_model, selected["memory_3layer"],
+            fast_budget=selected_fast_budget,
+        )
         self.thought_core = CorticalThoughtCore(
             self.d_model, selected["thought_core"],
+            stages=thought_stages,
+            sparse_banks=sparse_banks,
+            top_k=top_k_banks,
             min_thought_ticks=min_thought_ticks,
             max_thought_ticks=max_thought_ticks,
             certainty_target=certainty_target,
+            cortex_shape=cortex_shape,
+            cortex_channels=cortex_channels,
+            white_matter_fraction=white_matter_fraction,
         )
         self.planner_affect = PlannerAffect(self.d_model, selected["planner_affect"])
         # External data is deliberately not an nn.Module and never enters state_dict().

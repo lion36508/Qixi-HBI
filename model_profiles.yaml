@@ -1,0 +1,61 @@
+profiles:
+  2b:
+    description: Full QIXI-2B research assembly
+    total_parameters: 2000000000
+    d_model: 2048
+    cortex_shape: [8, 8, 8]
+    cortex_channels: 4
+    thought_stages: 24
+    sparse_banks: 8
+    top_k_banks: 2
+    white_matter_fraction: 0.05
+    fast_memory_budget: 300000000
+    min_thought_ticks: 1
+    max_thought_ticks: 16
+    certainty_target: 0.75
+    budgets:
+      perception_io: 60000000
+      world_jepa: 240000000
+      memory_3layer: 430000000
+      thought_core: 1150000000
+      planner_affect: 120000000
+  50m:
+    description: Compact QIXI 50M profile
+    total_parameters: 50000000
+    d_model: 512
+    cortex_shape: [4, 8, 8]
+    cortex_channels: 2
+    thought_stages: 12
+    sparse_banks: 4
+    top_k_banks: 2
+    white_matter_fraction: 0.05
+    fast_memory_budget: 5000000
+    min_thought_ticks: 1
+    max_thought_ticks: 12
+    certainty_target: 0.75
+    budgets:
+      perception_io: 2000000
+      world_jepa: 5000000
+      memory_3layer: 10000000
+      thought_core: 25000000
+      planner_affect: 8000000
+  15m:
+    description: Small QIXI 15M profile
+    total_parameters: 15000000
+    d_model: 256
+    cortex_shape: [4, 4, 4]
+    cortex_channels: 4
+    thought_stages: 8
+    sparse_banks: 4
+    top_k_banks: 2
+    white_matter_fraction: 0.05
+    fast_memory_budget: 1500000
+    min_thought_ticks: 1
+    max_thought_ticks: 8
+    certainty_target: 0.70
+    budgets:
+      perception_io: 600000
+      world_jepa: 1500000
+      memory_3layer: 3000000
+      thought_core: 7000000
+      planner_affect: 2900000

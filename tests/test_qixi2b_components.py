@@ -165,3 +165,18 @@ def test_ema_target_changes_only_via_configured_ema_update():
     expected = original_target * 0.5 + online.detach() * 0.5
     assert torch.allclose(target, expected)
     assert target.grad is None
+
+
+def test_cortical_voxel_stage_supports_compact_4x4x4_lattice():
+    module = CorticalVoxelStage(channels=4, shape=(4, 4, 4))
+    assert module.white_matter_count == 83
+    assert module.sensory_face_mask.any()
+    assert module.reasoning_core_mask.any()
+    assert module.planner_lobe_mask.any()
+    assert module.memory_face_mask.any()
+    x = torch.zeros(1, 2, 256)
+    memory = torch.zeros_like(x)
+    memory.reshape(1, 2, 4, 4, 4, 4)[..., 3] = 2.0
+    result = module(x, memory_context=memory)
+    assert result.shape == x.shape
+    assert result.reshape(1, 2, 4, 4, 4, 4)[..., 3].sum() > 0

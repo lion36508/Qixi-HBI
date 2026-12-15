@@ -81,7 +81,7 @@ benchmark, convergence result or trained model. No 2B training run, accelerator
 smoke test, packed mobile inference test or downstream task evaluation is
 claimed in this repository release.
 
-The stage-1 script accepts a streaming-indexed JSONL transition corpus; synthetic sequence batches are used only when no dataset is supplied. The included sample file is synthetic schema documentation, not a research-quality training corpus. Real training requires a separately curated corpus, a provisioned multi-chip accelerator, validated FSDP2/TorchTPU configuration, checkpoint recovery, and measured memory/throughput experiments. The training memory budget in README.md is arithmetic plus an explicit activation-overhead assumption; it is not measured HBM usage.
+The optional stage-1 script accepts a streaming-indexed JSONL transition corpus; synthetic sequence batches are blocked unless `--allow-synthetic-data` is explicitly supplied. The included sample file is synthetic schema documentation, not a research-quality training corpus. Real training requires a separately curated corpus, a provisioned multi-chip accelerator, validated FSDP2/TorchTPU configuration, checkpoint recovery, and measured memory/throughput experiments. The training memory budget in README.md is arithmetic plus an explicit activation-overhead assumption; it is not measured HBM usage.
 
 The 2-bit packer stores four ternary symbols per byte, and unpack_lowbit.py
 can reconstruct an approximate FP32/BF16 state dict. It is not entropy-coded
@@ -107,3 +107,17 @@ from the neural state dict and the in-memory NetworkX mirror is bounded.
 The sleep helper uses CPU-offloaded BF16 anchors and one Fisher scalar per
 parameter tensor. It is an approximate, memory-bounded EWC mechanism rather
 than a full per-weight diagonal Fisher implementation.
+
+
+## Compact PyTorch profiles
+
+The configurable PyTorch family now also declares 15M and 50M parameter
+profiles in model_profiles.yaml. Their latent widths and 3D cortical lattice
+sizes are smaller than the 2B configuration. `python verify_profiles.py`
+checks exact parameter counts and shapes on the PyTorch meta device. These are
+separately parameterized research models, not quantized 2B checkpoints.
+
+The profile audits allocate metadata only. They do not establish numerical
+forward quality, accelerator fit, convergence, throughput, energy efficiency
+or suitability for mobile deployment. Stage-2 checkpoints must be resumed with
+the same profile used to create them.

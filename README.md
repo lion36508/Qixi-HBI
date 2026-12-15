@@ -136,6 +136,37 @@ does **not** certify research quality, licensing, label correctness, split
 independence or suitability for a scientific claim. The two-row bundled sample
 is only a format example.
 
+### Compact QIXI model profiles
+
+The configurable PyTorch assembly has three parameter-budget profiles. These are
+different model sizes, not quantized versions of one another:
+
+| Profile | Parameters | Latent width | 3D cortex | Cortical stages | Sparse banks |
+|---|---:|---:|---|---:|---:|
+| `15m` | 15,000,000 | 256 | 4×4×4 × 4 channels | 8 | 4 |
+| `50m` | 50,000,000 | 512 | 4×8×8 × 2 channels | 12 | 4 |
+| `2b` | 2,000,000,000 | 2048 | 8×8×8 × 4 channels | 24 | 8 |
+
+Meta-only shape and exact parameter checks for the compact profiles:
+
+~~~bash
+python verify_profiles.py
+~~~
+
+Start a world-first Stage-2 run with a smaller profile on a provisioned
+multi-device TPU/CUDA host. Use a new output folder for each run:
+
+~~~bash
+bash scripts/launch_tpu_stage2.sh --init-from-scratch --profile 15m \
+  --steps 1000 --output artifacts/qixi_15m/run_01
+~~~
+
+Use `--profile 50m` to select the 50M model. The default remains `2b`.
+Always resume a checkpoint with the same profile used to create it. The compact
+profiles reduce parameter count; they do not imply measured TPU fit, inference
+speed, convergence or task quality. CI audits their exact meta-device shapes
+without allocating weights or running accelerator training.
+
 ### Build and training entrypoints
 
 ~~~bash
