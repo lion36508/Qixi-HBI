@@ -34,8 +34,13 @@ class ThreeLayerMemory(nn.Module):
             context = external_context.to(device=latent.device, dtype=latent.dtype)
             if context.ndim == 2:
                 context = context.unsqueeze(1)
-            if context.shape[-1] != latent.shape[-1]:
-                raise ValueError("external memory context width must equal d_model")
+            if context.ndim != 3 or context.shape[-1] != latent.shape[-1]:
+                raise ValueError("external memory context must have shape [B,T,d_model] or [B,d_model]")
+            # Retrieved records are a variable-length context; pool them to one
+            # slot so they broadcast over the current working sequence.
+            context = context.mean(dim=1, keepdim=True)
+            if context.shape[0] not in (1, latent.shape[0]):
+                raise ValueError("external memory context batch dimension is not broadcastable")
             memory_state = memory_state + context
         return memory_state
 

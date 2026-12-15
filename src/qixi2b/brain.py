@@ -1,6 +1,8 @@
 """Unified QixiNet2B: one 2.00B-parameter non-transformer assembly."""
 from __future__ import annotations
 
+import json
+
 import torch
 from torch import nn
 
