@@ -281,10 +281,13 @@ usable runtime checkpoint.
 ### External 3D semantic memory and honest prototype limits
 
 QIXI-2B has a separate SQLite semantic store in src/qixi2b/permanent_memory.py.
-It stores lossless JSON records, SHA-256 integrity digests and coordinates
-(mx,my,mz) for stakes, certainty and domain. The NetworkX in-memory mirror is
-capped at 4,096 recent nodes by default; SQLite remains the lossless source of
-truth. QixiNet2B exposes connect_permanent_memory, write_permanent_fact,
+It stores lossless JSON fact/rule records, SHA-256 integrity digests and
+coordinates (mx,my,mz) for stakes, certainty and domain. Sleep also writes
+verified directed action-to-outcome edges to the persistent SQLite
+causal_edges table, including the supporting conditions, confidence and
+evidence count. When NetworkX is installed, a separate bounded MultiDiGraph
+mirrors the most recent causal edges; SQLite remains the lossless source of
+truth for both records and edges. QixiNet2B exposes connect_permanent_memory, write_permanent_fact,
 write_permanent_rule, retrieve_permanent_memory and encode_permanent_context.
 Stage 2 queries the top local records before each action, removes episode/object
 identifiers and record subjects from the neural-memory payload, then converts
@@ -310,8 +313,8 @@ python merge_semantic_memory.py --output artifacts/qixi_2b/semantic_memory_merge
 ~~~
 
 The inputs are opened read-only. Each source is merged in one destination
-transaction; a corrupt record aborts that source import without leaving a
-partial copy. Run this after workers exit so no source database is being
+transaction; semantic-record and causal-edge digests are both verified, and a
+corrupt row aborts that source import without leaving a partial copy. Run this after workers exit so no source database is being
 written during consolidation. Re-running the command skips records already
 copied by their verified payload digest. The merged file remains external to
 the neural state dict.

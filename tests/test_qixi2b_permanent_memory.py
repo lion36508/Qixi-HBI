@@ -75,20 +75,38 @@ def test_merge_worker_databases_is_verified_deduplicated_and_repeatable(tmp_path
             "route", {"blocked": False}, {"action": "MOVE_E"},
             confidence=0.8, mx=0.2, my=0.6, mz=-0.2
         )
+        worker1.put_causal_edge(
+            "action:TEST", "outcome:harmful",
+            conditions={"scope": "episode", "episode_id": "worker-1"},
+            confidence=0.9, support=3,
+        )
 
         first = merged.merge_from(worker0_path)
         second = merged.merge_from(worker1_path)
         repeated = merged.merge_from(worker1_path)
 
-        assert first == {"source_records": 1, "inserted": 1, "duplicates": 0}
-        assert second == {"source_records": 2, "inserted": 1, "duplicates": 1}
-        assert repeated == {"source_records": 2, "inserted": 0, "duplicates": 2}
+        assert first == {
+            "source_records": 1, "inserted": 1, "duplicates": 0,
+            "source_edges": 0, "inserted_edges": 0, "duplicate_edges": 0,
+        }
+        assert second == {
+            "source_records": 2, "inserted": 1, "duplicates": 1,
+            "source_edges": 1, "inserted_edges": 1, "duplicate_edges": 0,
+        }
+        assert repeated == {
+            "source_records": 2, "inserted": 0, "duplicates": 2,
+            "source_edges": 1, "inserted_edges": 0, "duplicate_edges": 1,
+        }
         records = merged.query_3d_neighborhood(
             (0.0, 0.0, 0.0), radius=1.0, top_k=10
         )
         assert len(records) == 2
         assert all(record["verified"] for record in records)
         assert {record["subject"] for record in records} == {"shared", "route"}
+        causal_edges = merged.query_causal_edges()
+        assert len(causal_edges) == 1 and causal_edges[0]["verified"] is True
+        assert causal_edges[0]["source"] == "action:TEST"
+        assert merged.stats()["causal_edges"] == 1
         if merged.graph is not None:
             assert merged.stats()["graph_nodes"] <= 2
     finally:

@@ -121,6 +121,7 @@ def consolidate_causal_rules(
     groups = store.causal_evidence_groups()
     qualified = 0
     rule_ids: list[int] = []
+    causal_edge_ids: list[int] = []
     for group in groups:
         support = int(group["support"])
         if support < int(min_support):
@@ -159,12 +160,23 @@ def consolidate_causal_rules(
             my=2.0 * confidence - 1.0, mz=-0.8,
         )
         rule_ids.append(int(rule_id))
+        edge_id = store.put_causal_edge(
+            f"action:{group['action']}",
+            f"outcome:{outcome}",
+            conditions=dict(group["conditions"]),
+            confidence=confidence,
+            support=support,
+            evidence_type="repeated_observed_intervention",
+        )
+        causal_edge_ids.append(int(edge_id))
 
     return {
         "evidence_groups": len(groups),
         "qualified_groups": qualified,
         "rules_consolidated": len(rule_ids),
         "rule_ids": rule_ids,
+        "causal_edges_written": len(causal_edge_ids),
+        "causal_edge_ids": causal_edge_ids,
         "min_support": int(min_support),
         "min_confidence": float(min_confidence),
     }

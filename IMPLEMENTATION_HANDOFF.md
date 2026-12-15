@@ -227,3 +227,12 @@ This is an initial world-learning improvement, not completion of the full target
 - Distributed workers reduce the halt flag at each gate boundary, ensuring all FSDP ranks take the same number of sharded stage calls.
 - Added stage-count/halt diagnostics to model outputs, runtime decisions and Stage-2 episode logs, plus easy/uncertain regression tests.
 - The gate is an uncalibrated routing heuristic; no energy/latency savings are claimed without hardware measurements.
+
+
+## 2026-12-15 — Persistent directed causal graph
+
+- Added a durable SQLite causal_edges table with SHA-256 integrity digests, source/action nodes, outcome/effect nodes, context conditions, confidence and evidence support.
+- Sleep now promotes each qualified repeated-intervention rule into a directed action-to-outcome edge. Edge writes are idempotent.
+- Added a separately bounded optional NetworkX MultiDiGraph mirror; SQLite is the unbounded source of truth.
+- Extended rank-local semantic-memory merge to verify, deduplicate and transactionally import causal edges as well as semantic records.
+- Added tests for positive Sleep edge creation, persistence after reopen, and idempotent edge merging.

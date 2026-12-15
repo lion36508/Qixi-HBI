@@ -17,7 +17,7 @@ def main() -> int:
     parser.add_argument("--output", required=True,
                         help="Destination SQLite database (created if needed).")
     parser.add_argument("--graph-capacity", type=int, default=4096,
-                        help="Maximum nodes retained in the optional NetworkX mirror.")
+                        help="Maximum semantic nodes and causal edges retained in optional NetworkX mirrors.")
     parser.add_argument("sources", nargs="+",
                         help="One or more rank-local semantic_memory SQLite files.")
     args = parser.parse_args()
@@ -45,10 +45,13 @@ def main() -> int:
             "sources": results,
             "totals": {
                 key: sum(item[key] for item in results)
-                for key in ("source_records", "inserted", "duplicates")
+                for key in (
+                    "source_records", "inserted", "duplicates",
+                    "source_edges", "inserted_edges", "duplicate_edges",
+                )
             },
             "destination": store.stats(),
-            "integrity": "all imported rows verified",
+            "integrity": "all imported semantic records and causal edges verified",
             "rerunnable": True,
         }
         print(json.dumps(report, indent=2, sort_keys=True))

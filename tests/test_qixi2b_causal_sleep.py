@@ -30,7 +30,12 @@ def test_causal_sleep_promotes_repeated_harmful_episode_rule_and_retrieves_it(tm
         assert rules[0]["content"]["conditions"]["episode_id"] == "episode-1"
         assert rules[0]["content"]["effects"]["forbid_action"] == "TEST"
         assert rules[0]["content"]["effects"]["support"] == 2
+        edges = store.query_causal_edges(source="action:TEST", target="outcome:harmful")
+        assert len(edges) == 1 and edges[0]["verified"] is True
+        assert edges[0]["conditions"]["episode_id"] == "episode-1"
+        assert edges[0]["support"] == 2
         assert store.stats()["records"] == 1
+        assert store.stats()["causal_edges"] == 1
     finally:
         store.close()
 
@@ -51,6 +56,7 @@ def test_causal_sleep_does_not_promote_single_or_conflicting_evidence(tmp_path):
         conflict = consolidate_causal_rules(store, min_support=2, min_confidence=0.8)
         assert conflict["rules_consolidated"] == 0
         assert store.stats()["records"] == 0
+        assert store.stats()["causal_edges"] == 0
     finally:
         store.close()
 
@@ -130,5 +136,10 @@ def test_live_world_rest_interventions_consolidate_and_persist_a_rule(tmp_path):
         )
         assert len(rules) == 1
         assert reopened.stats()["records"] == 1
+        edges = reopened.query_causal_edges(
+            source="action:REST", target="outcome:beneficial"
+        )
+        assert len(edges) == 1 and edges[0]["verified"] is True
+        assert reopened.stats()["causal_edges"] == 1
     finally:
         reopened.close()

@@ -53,13 +53,28 @@ class SQLiteSemanticMemory:
         );
         CREATE INDEX IF NOT EXISTS causal_observations_context
           ON causal_observations(episode_id, subject, action);
+        CREATE TABLE IF NOT EXISTS causal_edges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL,
+            target TEXT NOT NULL,
+            conditions_json TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            support INTEGER NOT NULL,
+            evidence_type TEXT NOT NULL,
+            digest TEXT NOT NULL UNIQUE,
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS causal_edges_source_target
+          ON causal_edges(source, target);
         """)
         self.connection.commit()
         try:
             import networkx as nx
             self.graph = nx.MultiDiGraph() if self.graph_capacity > 0 else None
+            self.causal_graph = nx.MultiDiGraph() if self.graph_capacity > 0 else None
         except ImportError:
             self.graph = None
+            self.causal_graph = None
         self._rebuild_graph()
 
     @staticmethod
@@ -119,6 +134,99 @@ class SQLiteSemanticMemory:
                  effects: dict[str, Any], **kwargs: Any) -> int:
         return self.put("rule", subject,
                         {"conditions": conditions, "effects": effects}, **kwargs)
+
+    @staticmethod
+    def _causal_edge_payload(
+        source: str, target: str, conditions: dict[str, Any],
+        confidence: float, support: int, evidence_type: str,
+    ) -> dict[str, Any]:
+        return {
+            "source": str(source),
+            "target": str(target),
+            "conditions": conditions,
+            "confidence": float(confidence),
+            "support": int(support),
+            "evidence_type": str(evidence_type),
+        }
+
+    def put_causal_edge(
+        self,
+        source: str,
+        target: str,
+        *,
+        conditions: dict[str, Any],
+        confidence: float,
+        support: int,
+        evidence_type: str = "repeated_observed_intervention",
+    ) -> int:
+        """Persist a digest-verified directed edge in the external causal graph."""
+        source_name, target_name = str(source).strip(), str(target).strip()
+        kind = str(evidence_type).strip()
+        score = float(confidence)
+        if not source_name or not target_name or not kind:
+            raise ValueError("causal edge source, target and evidence_type must be non-empty")
+        if not isinstance(conditions, dict):
+            raise TypeError("causal edge conditions must be a dictionary")
+        if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+            raise ValueError("causal edge confidence must be finite and in [0,1]")
+        if isinstance(support, bool) or int(support) < 1:
+            raise ValueError("causal edge support must be a positive integer")
+        payload = self._causal_edge_payload(
+            source_name, target_name, conditions, score, int(support), kind
+        )
+        digest = self._digest(payload)
+        existing = self.connection.execute(
+            "SELECT id FROM causal_edges WHERE digest=? LIMIT 1", (digest,)
+        ).fetchone()
+        if existing is not None:
+            return int(existing["id"])
+        cursor = self.connection.execute(
+            """INSERT INTO causal_edges
+               (source,target,conditions_json,confidence,support,evidence_type,digest,created_at)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (
+                source_name, target_name, self._canonical(conditions), score,
+                int(support), kind, digest, time.time(),
+            ),
+        )
+        self.connection.commit()
+        edge_id = int(cursor.lastrowid)
+        self._causal_graph_add(edge_id, payload, digest)
+        return edge_id
+
+    def query_causal_edges(
+        self,
+        *,
+        source: str | None = None,
+        target: str | None = None,
+        top_k: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Return persistent directed edges, marking each digest verification result."""
+        clauses, params = [], []
+        if source is not None:
+            clauses.append("source=?")
+            params.append(str(source))
+        if target is not None:
+            clauses.append("target=?")
+            params.append(str(target))
+        sql = "SELECT * FROM causal_edges"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(max(1, min(10000, int(top_k))))
+        results = []
+        for row in self.connection.execute(sql, params):
+            conditions = json.loads(row["conditions_json"])
+            payload = self._causal_edge_payload(
+                row["source"], row["target"], conditions,
+                row["confidence"], row["support"], row["evidence_type"],
+            )
+            results.append({
+                "id": int(row["id"]),
+                **payload,
+                "verified": self._digest(payload) == str(row["digest"]),
+            })
+        return results
 
     def record_causal_intervention(
         self, event_key: str, *, episode_id: str, subject: str, action: str,
@@ -224,6 +332,9 @@ class SQLiteSemanticMemory:
         inserted = 0
         duplicates = 0
         source_records = 0
+        inserted_edges = 0
+        duplicate_edges = 0
+        source_edges = 0
         try:
             columns = {
                 str(row["name"])
@@ -280,6 +391,58 @@ class SQLiteSemanticMemory:
                         ),
                     )
                     inserted += 1
+
+                edge_table = source.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='causal_edges'"
+                ).fetchone()
+                if edge_table is not None:
+                    edge_columns = {
+                        str(row["name"])
+                        for row in source.execute("PRAGMA table_info(causal_edges)")
+                    }
+                    edge_required = {
+                        "id", "source", "target", "conditions_json", "confidence",
+                        "support", "evidence_type", "digest", "created_at",
+                    }
+                    missing_edge_columns = sorted(edge_required - edge_columns)
+                    if missing_edge_columns:
+                        raise ValueError(
+                            "source causal graph is incompatible; missing columns: "
+                            + ", ".join(missing_edge_columns)
+                        )
+                    for edge in source.execute("SELECT * FROM causal_edges ORDER BY id"):
+                        source_edges += 1
+                        edge_conditions = json.loads(edge["conditions_json"])
+                        edge_payload = self._causal_edge_payload(
+                            edge["source"], edge["target"], edge_conditions,
+                            edge["confidence"], edge["support"], edge["evidence_type"],
+                        )
+                        edge_digest = self._digest(edge_payload)
+                        if edge_digest != str(edge["digest"]):
+                            raise ValueError(
+                                "causal graph integrity check failed for "
+                                f"{source_path} edge id={edge['id']}"
+                            )
+                        exists = self.connection.execute(
+                            "SELECT 1 FROM causal_edges WHERE digest=? LIMIT 1",
+                            (edge_digest,),
+                        ).fetchone()
+                        if exists is not None:
+                            duplicate_edges += 1
+                            continue
+                        self.connection.execute(
+                            """INSERT INTO causal_edges
+                               (source,target,conditions_json,confidence,support,evidence_type,digest,created_at)
+                               VALUES(?,?,?,?,?,?,?,?)""",
+                            (
+                                str(edge["source"]), str(edge["target"]),
+                                self._canonical(edge_conditions),
+                                float(edge["confidence"]), int(edge["support"]),
+                                str(edge["evidence_type"]), edge_digest,
+                                float(edge["created_at"]),
+                            ),
+                        )
+                        inserted_edges += 1
                 self.connection.commit()
             except BaseException:
                 self.connection.rollback()
@@ -292,6 +455,9 @@ class SQLiteSemanticMemory:
             "source_records": source_records,
             "inserted": inserted,
             "duplicates": duplicates,
+            "source_edges": source_edges,
+            "inserted_edges": inserted_edges,
+            "duplicate_edges": duplicate_edges,
         }
 
     def _graph_add(self, record_id: int, payload: dict[str, Any]) -> None:
@@ -313,18 +479,55 @@ class SQLiteSemanticMemory:
             )[:overflow]
             self.graph.remove_nodes_from(node_id for node_id, _ in oldest)
 
-    def _rebuild_graph(self) -> None:
-        if self.graph is None:
+    def _causal_graph_add(
+        self, edge_id: int, payload: dict[str, Any], digest: str
+    ) -> None:
+        if self.causal_graph is None:
             return
-        self.graph.clear()
-        for row in self.connection.execute(
-            "SELECT * FROM semantic_records ORDER BY id DESC LIMIT ?",
-            (self.graph_capacity,),
-        ):
-            self._graph_add(row["id"], self._payload(
-                row["kind"], row["subject"], json.loads(row["content_json"]),
-                row["confidence"], row["mx"], row["my"], row["mz"]
-            ))
+        source_node = f"action:{payload['source']}"
+        target_node = f"effect:{payload['target']}"
+        self.causal_graph.add_node(source_node, node_type="action", name=payload["source"])
+        self.causal_graph.add_node(target_node, node_type="effect", name=payload["target"])
+        self.causal_graph.add_edge(
+            source_node, target_node, key=int(edge_id),
+            edge_id=int(edge_id), confidence=payload["confidence"],
+            support=payload["support"], conditions=payload["conditions"],
+            evidence_type=payload["evidence_type"], digest=digest,
+        )
+        overflow = self.causal_graph.number_of_edges() - self.graph_capacity
+        if overflow > 0:
+            oldest = sorted(
+                self.causal_graph.edges(keys=True, data=True),
+                key=lambda item: int(item[3].get("edge_id", 0)),
+            )[:overflow]
+            self.causal_graph.remove_edges_from(
+                (source, target, key) for source, target, key, _ in oldest
+            )
+
+    def _rebuild_graph(self) -> None:
+        if self.graph is not None:
+            self.graph.clear()
+            for row in self.connection.execute(
+                "SELECT * FROM semantic_records ORDER BY id DESC LIMIT ?",
+                (self.graph_capacity,),
+            ):
+                self._graph_add(row["id"], self._payload(
+                    row["kind"], row["subject"], json.loads(row["content_json"]),
+                    row["confidence"], row["mx"], row["my"], row["mz"]
+                ))
+        if self.causal_graph is not None:
+            self.causal_graph.clear()
+            for row in self.connection.execute(
+                "SELECT * FROM causal_edges ORDER BY id DESC LIMIT ?",
+                (self.graph_capacity,),
+            ):
+                conditions = json.loads(row["conditions_json"])
+                payload = self._causal_edge_payload(
+                    row["source"], row["target"], conditions,
+                    row["confidence"], row["support"], row["evidence_type"],
+                )
+                if self._digest(payload) == str(row["digest"]):
+                    self._causal_graph_add(row["id"], payload, row["digest"])
 
     def query_3d_neighborhood(self, center: tuple[float, float, float], *,
                               radius: float = 0.25, top_k: int = 12,
@@ -381,7 +584,18 @@ class SQLiteSemanticMemory:
         records = int(self.connection.execute(
             "SELECT COUNT(*) FROM semantic_records"
         ).fetchone()[0])
-        return {"records": records, "graph_nodes": len(self.graph) if self.graph is not None else 0}
+        causal_edges = int(self.connection.execute(
+            "SELECT COUNT(*) FROM causal_edges"
+        ).fetchone()[0])
+        return {
+            "records": records,
+            "graph_nodes": len(self.graph) if self.graph is not None else 0,
+            "causal_edges": causal_edges,
+            "causal_graph_edges": (
+                self.causal_graph.number_of_edges()
+                if self.causal_graph is not None else 0
+            ),
+        }
 
     def close(self) -> None:
         self.connection.close()
