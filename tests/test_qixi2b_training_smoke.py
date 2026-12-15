@@ -63,3 +63,54 @@ def test_15m_profile_completes_finite_forward_backward_adamw_step():
         for parameter in model.parameters()
     )
     assert torch.isfinite(model.memory.fast_state).all()
+
+
+def test_50m_profile_completes_finite_forward_backward_adamw_step():
+    torch.manual_seed(2028)
+    profile = load_profile("50m")
+    kwargs = dict(profile["model_kwargs"])
+    kwargs["max_thought_ticks"] = 1
+    model = QixiNet2B(**kwargs)
+    model.train()
+
+    current = BytePatchPerception.encode_utf8(
+        ["synthetic current state for 50m"], max_patches=2
+    )
+    following = BytePatchPerception.encode_utf8(
+        ["synthetic next state for 50m"], max_patches=2
+    )
+    frames = torch.zeros((1, 2, 6), dtype=torch.float32)
+    next_frames = torch.full((1, 2, 6), 0.05, dtype=torch.float32)
+    actions = torch.tensor([0], dtype=torch.long)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5)
+    outputs = model(
+        current, frames, actions, following, next_frames,
+        rollout_horizon=0,
+    )
+    from train_stage2 import grounded_efe_supervision_loss
+
+    efe = grounded_efe_supervision_loss(
+        outputs,
+        action_id=0,
+        reward=0.1,
+        event={"risk": 0.0, "self_caused_harm": False},
+    )
+    loss = (
+        outputs["jepa_loss"]
+        + 0.25 * efe["total_loss"]
+        + 1e-4 * outputs["action_scores"].float().square().mean()
+    )
+    assert loss.ndim == 0 and torch.isfinite(loss)
+    loss.backward()
+
+    gradients = [
+        parameter.grad for parameter in model.parameters()
+        if parameter.requires_grad and parameter.grad is not None
+    ]
+    assert gradients
+    assert all(torch.isfinite(gradient).all() for gradient in gradients)
+    optimizer.step()
+    model.world_model.update_target()
+    assert all(torch.isfinite(parameter).all() for parameter in model.parameters())
+    assert torch.isfinite(model.memory.fast_state).all()
