@@ -13,8 +13,9 @@ from typing import Any
 class SQLiteSemanticMemory:
     """External facts/rules store; this data is not part of neural parameters."""
 
-    def __init__(self, database: str | Path) -> None:
+    def __init__(self, database: str | Path, *, graph_capacity: int = 4096) -> None:
         self.database = str(database)
+        self.graph_capacity = max(0, int(graph_capacity))
         self.connection = sqlite3.connect(self.database)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA journal_mode=WAL")
@@ -40,7 +41,7 @@ class SQLiteSemanticMemory:
         self.connection.commit()
         try:
             import networkx as nx
-            self.graph = nx.MultiDiGraph()
+            self.graph = nx.MultiDiGraph() if self.graph_capacity > 0 else None
         except ImportError:
             self.graph = None
         self._rebuild_graph()
@@ -101,16 +102,29 @@ class SQLiteSemanticMemory:
         if self.graph is None:
             return
         self.graph.add_node(
-            f"semantic:{record_id}", kind=payload["kind"], subject=payload["subject"],
+            f"semantic:{record_id}", record_id=int(record_id),
+            kind=payload["kind"], subject=payload["subject"],
             mx=payload["mx"], my=payload["my"], mz=payload["mz"],
             confidence=payload["confidence"], content=payload["content"],
         )
+        # NetworkX is only a bounded in-memory mirror/cache. SQLite remains the
+        # lossless source of truth and neighborhood queries do not depend on it.
+        overflow = self.graph.number_of_nodes() - self.graph_capacity
+        if overflow > 0:
+            oldest = sorted(
+                self.graph.nodes(data=True),
+                key=lambda item: int(item[1].get("record_id", 0))
+            )[:overflow]
+            self.graph.remove_nodes_from(node_id for node_id, _ in oldest)
 
     def _rebuild_graph(self) -> None:
         if self.graph is None:
             return
         self.graph.clear()
-        for row in self.connection.execute("SELECT * FROM semantic_records"):
+        for row in self.connection.execute(
+            "SELECT * FROM semantic_records ORDER BY id DESC LIMIT ?",
+            (self.graph_capacity,),
+        ):
             self._graph_add(row["id"], self._payload(
                 row["kind"], row["subject"], json.loads(row["content_json"]),
                 row["confidence"], row["mx"], row["my"], row["mz"]
