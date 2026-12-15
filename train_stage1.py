@@ -28,17 +28,31 @@ def _wrap_distributed(model, device: torch.device):
         torch.distributed.init_process_group(backend=backend)
     if device.type == "tpu":
         from torch.distributed.device_mesh import init_device_mesh
-        from torch.distributed.fsdp import fully_shard
+        from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
         mesh = init_device_mesh("tpu", (world_size,))
-        # FSDP2 wraps from leaves towards the root.
-        fully_shard(model.thought_core.refiner, mesh=mesh)
+        # Keep sharded optimizer/master weights in FP32 while FSDP2 gathers BF16
+        # parameters for forward/backward compute.
+        mixed_precision = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            cast_forward_inputs=True,
+        )
+        # FSDP2 wraps from leaves towards the root and moves managed tensors
+        # to the mesh device during wrapping.
+        fully_shard(model.thought_core.refiner, mesh=mesh, mp_policy=mixed_precision)
         for stage in model.thought_core.voxel_stages:
-            fully_shard(stage, mesh=mesh)
-        fully_shard(model.thought_core, mesh=mesh)
-        fully_shard(model, mesh=mesh)
+            fully_shard(stage, mesh=mesh, mp_policy=mixed_precision)
+        fully_shard(model.thought_core, mesh=mesh, mp_policy=mixed_precision)
+        fully_shard(model, mesh=mesh, mp_policy=mixed_precision)
         return model
-    from torch.distributed.fsdp import FullyShardedDataParallel
-    return FullyShardedDataParallel(model, device_id=device)
+    from torch.distributed.fsdp import FullyShardedDataParallel, MixedPrecision
+    mixed_precision = MixedPrecision(
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        buffer_dtype=torch.bfloat16,
+        cast_forward_inputs=True,
+    )
+    return FullyShardedDataParallel(model, device_id=device, mixed_precision=mixed_precision)
 
 
 def main() -> int:
@@ -68,7 +82,6 @@ def main() -> int:
     # The full FP32 master parameters are first created on host memory, then sharded.
     model = QixiNet2B()
     model = _wrap_distributed(model, device)
-    model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     rank, world_size = distributed_rank()
     model.train()

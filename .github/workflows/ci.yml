@@ -25,7 +25,7 @@ jobs:
       - name: Smoke-import Gradio app
         run: python -c "import app; assert app.demo is not None; print('Gradio app import OK')"
       - name: Check Python syntax (including Gradio app)
-        run: python -m compileall -q app.py src run_full_brain.py benchmark_qixi.py
+        run: python -m compileall -q .
       - name: Run full simulation
         run: python run_full_brain.py
       - name: Run QIXI-HBI A-H benchmark

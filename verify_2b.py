@@ -69,16 +69,24 @@ def verify(config_path: str = "2b.yaml", output_path: str = "artifacts/qixi_2b/m
         "frozen_parameter_count": sum(p.numel() for p in parameters if not p.requires_grad),
         "all_parameter_shapes_enumerated": len(parameter_manifest) == len(parameters),
         "memory_estimates_decimal_gb": {
-            "bf16_weights": expected_total * 2 / 1e9,
-            "fp32_master_weights": expected_total * 4 / 1e9,
-            "adam_moments_fp32": expected_total * 8 / 1e9,
-            "bf16_gradients": expected_total * 2 / 1e9,
-            "persistent_training_state_sum": expected_total * 16 / 1e9,
+            "fp32_parameter_shards_including_frozen_target": expected_total * 4 / 1e9,
+            "fp32_adam_moments_for_trainable_parameters": (
+                sum(p.numel() for p in parameters if p.requires_grad) * 8 / 1e9
+            ),
+            "fp32_gradient_buffers_for_trainable_parameters": (
+                sum(p.numel() for p in parameters if p.requires_grad) * 4 / 1e9
+            ),
+            "fp32_persistent_state_before_activations": (
+                expected_total * 4 / 1e9
+                + sum(p.numel() for p in parameters if p.requires_grad) * 12 / 1e9
+            ),
+            "bf16_full_unsharded_parameter_size_reference_only": expected_total * 2 / 1e9,
         },
         "warnings": [
             "Meta verification validates declared tensor shapes and parameter counts only.",
             "The target JEPA encoder is EMA-updated and excluded from gradient computation, but included in total parameter count.",
-            "Activation, communication, compiler and allocator overhead are not included in the memory sum.",
+            "The assembled parameters are FP32 metadata; the training entrypoint requests BF16 FSDP compute with FP32 optimizer/master shards and FP32 gradient reduction.",
+            "The memory arithmetic is a storage estimate, not a measured HBM peak; activation, all-gather, communication, compiler and allocator overhead are excluded.",
             "No training or accelerator execution is performed by this command."
         ]
     }

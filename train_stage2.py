@@ -67,7 +67,6 @@ def main() -> int:
 
     model = QixiNet2B()
     model = _wrap_distributed(model, device)
-    model.to(device)
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     state = checkpoint.get("model", checkpoint)
     model.load_state_dict(state, strict=True)

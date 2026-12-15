@@ -151,9 +151,7 @@ For 2B parameters, the simple decimal storage arithmetic is:
 - Persistent training-state subtotal: 32 GB, before activations, temporary
   buffers, communication and compiler overhead.
 
-An extra 35–50 GB for activations is an unverified planning assumption, not a
-measurement for this architecture. Therefore 67–82 GB is only an initial
-budgeting scenario, not a fit guarantee.
+The meta audit estimates about 31.04 GB for FP32 parameter shards plus FP32 Adam moments and gradient buffers, before activation memory; the frozen EMA target encoder has no optimizer/gradient state. The FSDP2 policy uses BF16 gathered parameters during compute but keeps FP32 shards. An extra 35–50 GB for activations is an unverified planning assumption, not a measurement for this architecture. Therefore 67–82 GB is only an initial budgeting scenario, not a fit guarantee.
 
 Two-bit symbol packing uses 500 MB of raw payload for 2B ternary values,
 before scales and container metadata. The theoretical entropy floor for a
