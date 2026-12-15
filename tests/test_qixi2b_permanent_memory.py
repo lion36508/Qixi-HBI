@@ -156,3 +156,26 @@ def test_merge_rejects_destination_as_its_own_source(tmp_path):
             store.merge_from(database)
     finally:
         store.close()
+
+
+
+def test_fts_search_indexes_existing_and_new_semantic_records(tmp_path):
+    path = tmp_path / "fts-semantic.sqlite3"
+    first = SQLiteSemanticMemory(path)
+    try:
+        fact_id = first.put_fact(
+            "rest_energy",
+            {"action": "REST", "outcome": "rest energy increased by 0.02"},
+            confidence=0.95,
+        )
+        matches = first.search_text("REST energy increased", top_k=5)
+        assert any(item["id"] == fact_id and item["verified"] for item in matches)
+    finally:
+        first.close()
+
+    reopened = SQLiteSemanticMemory(path)
+    try:
+        matches = reopened.search_text("REST energy increased", top_k=5)
+        assert any(item["id"] == fact_id and item["verified"] for item in matches)
+    finally:
+        reopened.close()

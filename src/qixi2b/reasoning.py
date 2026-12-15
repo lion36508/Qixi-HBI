@@ -256,6 +256,8 @@ def exact_alu(expression: str) -> Any:
             return visit(node.body)
         if isinstance(node, ast.Constant) and not isinstance(node.value, bool):
             if isinstance(node.value, (int, float)):
+                if isinstance(node.value, float) and not math.isfinite(node.value):
+                    raise ValueError("numeric literals must be finite")
                 if sp is not None:
                     return sp.Rational(str(node.value))
                 return Fraction(str(node.value))
@@ -270,6 +272,8 @@ def exact_alu(expression: str) -> Any:
                     exponent = int(right)
                 if exponent is None or abs(exponent) > 12:
                     raise ValueError("ALU exponent must be an integer in [-12,12]")
+                if left == 0 and exponent < 0:
+                    raise ZeroDivisionError("zero cannot be raised to a negative exponent")
                 return left ** exponent
             operation = _ARITHMETIC.get(type(node.op))
             if operation is None:

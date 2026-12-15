@@ -76,3 +76,11 @@ def test_exact_alu_rejects_code_names_huge_exponents_and_zero_division(expressio
 def test_exact_alu_rejects_oversized_expression():
     with pytest.raises(ValueError, match="256 characters"):
         exact_alu("1+" * 129 + "1")
+
+
+
+def test_exact_alu_rejects_nonfinite_float_literal_and_zero_negative_power():
+    with pytest.raises(ValueError, match="finite"):
+        exact_alu("1e9999")
+    with pytest.raises(ZeroDivisionError, match="negative exponent"):
+        exact_alu("0**-1")
