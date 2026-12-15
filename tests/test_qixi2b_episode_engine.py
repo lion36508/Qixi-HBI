@@ -1,6 +1,8 @@
 """Reproducible dynamic hidden-rule world episode tests."""
 from __future__ import annotations
 
+import pytest
+
 from src.qixi2b.episode_engine import DynamicEpisodeEngine
 
 

@@ -495,9 +495,17 @@ def apply_verified_memory_shield(
                 not isinstance(agent_position, (list, tuple))
                 or len(agent_position) != 2
                 or not isinstance(current_position, dict)
-                or [int(current_position.get("x", -999)), int(current_position.get("y", -999))]
-                != [int(agent_position[0]), int(agent_position[1])]
             ):
+                continue
+            try:
+                recorded_position = [int(agent_position[0]), int(agent_position[1])]
+                observed_position = [
+                    int(current_position.get("x", -999)),
+                    int(current_position.get("y", -999)),
+                ]
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if observed_position != recorded_position:
                 continue
         distance_band = conditions.get("distance_band")
         if distance_band:
