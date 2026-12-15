@@ -264,3 +264,11 @@ This is an initial world-learning improvement, not completion of the full target
 - Added a Colab T4 notebook for 15M/50M online Stage-2 training with Drive-backed output and optional private Hugging Face backup.
 - Added a Kaggle TPU v5e-8 notebook for eight-worker 2B FSDP2 training with TorchTPU device/API preflight and optional private Hugging Face backup, plus a Kaggle kernel metadata template.
 - Added CI validation that parses notebook JSON and Python code cells. No live Colab T4 or Kaggle TPU session has been provisioned or executed from this repository task.
+
+
+## 2026-12-15 — Verified grounded language port
+
+- Added an indexed SQLite FTS5 search over the external semantic-record archive, with a bounded LIKE fallback for SQLite builds without FTS5.
+- Added QixiAgentRuntime.answer_from_experience(question): it returns only records whose SHA-256 digest verifies and formats the stored fact/rule content without generative completion.
+- Unknown queries, disconnected memory and matching records with failed integrity checks return explicit abstention.
+- Added tests for a grounded stored answer, unknown-question abstention and corrupted-digest abstention.

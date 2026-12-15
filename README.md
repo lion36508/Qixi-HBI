@@ -595,3 +595,14 @@ The repository includes two hardware-specific launch notebooks:
 - `notebooks/kaggle/QIXI_Kaggle_TPUv5e8_2B.ipynb` — eight-worker 2B Stage-2 FSDP2 training on Kaggle TPU v5e-8. It checks the TorchTPU public launch API and all eight devices before starting, and supports optional private Hugging Face backup. `notebooks/kaggle/kernel-metadata.json` is a Kaggle CLI metadata template; replace the placeholder Kaggle username before pushing.
 
 Both notebooks require a private-repository read-only `GITHUB_TOKEN` secret. The Colab notebook uses `HF_TOKEN` optionally; the Kaggle notebook uses Kaggle Secrets for both tokens. The notebook JSON and embedded Python cells are checked by CI. CI does not provision or run a live T4 or TPU v5e-8 session, so accelerator fit, training stability, convergence and checkpoint-upload behavior still require validation in the user's allocated hardware session.
+
+
+### Grounded language / question port
+
+A loaded QixiAgentRuntime exposes answer_from_experience(question). It
+searches the external SQLite semantic archive through FTS5 (with a bounded
+LIKE fallback when FTS5 is not available), verifies each matching record's
+SHA-256 digest, and returns only the stored fact/rule content. It is not a
+text-generating LLM and does not invent explanations. When the database is
+disconnected, no record matches, or matching records fail integrity checks,
+the method abstains explicitly.

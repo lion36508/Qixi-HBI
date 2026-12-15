@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -67,6 +68,37 @@ class SQLiteSemanticMemory:
         CREATE INDEX IF NOT EXISTS causal_edges_source_target
           ON causal_edges(source, target);
         """)
+        self.fts_available = False
+        fts_preexisting = self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_records_fts'"
+        ).fetchone() is not None
+        try:
+            self.connection.executescript("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS semantic_records_fts
+            USING fts5(subject, content_json, content='semantic_records', content_rowid='id');
+            CREATE TRIGGER IF NOT EXISTS semantic_records_ai AFTER INSERT ON semantic_records BEGIN
+                INSERT INTO semantic_records_fts(rowid, subject, content_json)
+                VALUES (new.id, new.subject, new.content_json);
+            END;
+            CREATE TRIGGER IF NOT EXISTS semantic_records_ad AFTER DELETE ON semantic_records BEGIN
+                INSERT INTO semantic_records_fts(semantic_records_fts, rowid, subject, content_json)
+                VALUES ('delete', old.id, old.subject, old.content_json);
+            END;
+            CREATE TRIGGER IF NOT EXISTS semantic_records_au AFTER UPDATE ON semantic_records BEGIN
+                INSERT INTO semantic_records_fts(semantic_records_fts, rowid, subject, content_json)
+                VALUES ('delete', old.id, old.subject, old.content_json);
+                INSERT INTO semantic_records_fts(rowid, subject, content_json)
+                VALUES (new.id, new.subject, new.content_json);
+            END;
+            """)
+            if not fts_preexisting:
+                self.connection.execute(
+                    "INSERT INTO semantic_records_fts(semantic_records_fts) VALUES('rebuild')"
+                )
+            self.fts_available = True
+        except sqlite3.OperationalError:
+            # Some embedded SQLite builds omit FTS5; LIKE fallback stays correct.
+            self.fts_available = False
         self.connection.commit()
         try:
             import networkx as nx
@@ -559,6 +591,90 @@ class SQLiteSemanticMemory:
             })
         results.sort(key=lambda item: (item["distance"], -item["confidence"]))
         return results[:max(1, min(1000, int(top_k)))]
+
+    def search_text(self, query: str, *, top_k: int = 10) -> list[dict[str, Any]]:
+        """Search verified external records lexically for the grounded language port.
+
+        Full-text search is used when SQLite FTS5 is available. A bounded LIKE
+        fallback keeps the API portable on SQLite builds without FTS5.
+        """
+        if not isinstance(query, str):
+            raise TypeError("query must be a string")
+        tokens = re.findall(r"[a-z0-9_]+", query.lower())
+        stopwords = {
+            "what", "when", "where", "why", "how", "does", "do", "did",
+            "is", "are", "was", "were", "the", "a", "an", "of", "to",
+            "in", "on", "for", "with", "will", "can", "could", "should",
+            "would", "if", "it", "this", "that", "i", "we", "you",
+        }
+        terms = list(dict.fromkeys(
+            token for token in tokens if token not in stopwords
+        ))[:12]
+        if not terms:
+            return []
+        candidate_limit = max(100, min(5000, int(top_k) * 100))
+        if self.fts_available:
+            fts_query = " OR ".join(
+                '"' + term.replace('"', '""') + '"' for term in terms
+            )
+            rows = self.connection.execute(
+                """SELECT r.* FROM semantic_records_fts f
+                   JOIN semantic_records r ON r.id=f.rowid
+                   WHERE semantic_records_fts MATCH ?
+                   ORDER BY bm25(semantic_records_fts), r.confidence DESC, r.id DESC
+                   LIMIT ?""",
+                (fts_query, candidate_limit),
+            ).fetchall()
+        else:
+            clauses = " OR ".join(
+                "(lower(subject) LIKE ? OR lower(content_json) LIKE ?)"
+                for _ in terms
+            )
+            params: list[Any] = []
+            for term in terms:
+                pattern = f"%{term}%"
+                params.extend((pattern, pattern))
+            params.append(candidate_limit)
+            rows = self.connection.execute(
+                f"SELECT * FROM semantic_records WHERE {clauses} "
+                "ORDER BY confidence DESC, id DESC LIMIT ?",
+                params,
+            ).fetchall()
+
+        minimum_overlap = 1 if len(terms) == 1 else max(2, (len(terms) + 1) // 2)
+        ranked: list[dict[str, Any]] = []
+        term_set = set(terms)
+        for row in rows:
+            content = json.loads(row["content_json"])
+            payload = self._payload(
+                row["kind"], row["subject"], content,
+                row["confidence"], row["mx"], row["my"], row["mz"],
+            )
+            text_value = (
+                str(row["subject"]) + " " + self._canonical(content)
+            ).lower()
+            matched = term_set.intersection(re.findall(r"[a-z0-9_]+", text_value))
+            if len(matched) < minimum_overlap:
+                continue
+            ranked.append({
+                "id": int(row["id"]),
+                "kind": str(row["kind"]),
+                "subject": str(row["subject"]),
+                "content": content,
+                "confidence": float(row["confidence"]),
+                "coordinates": [
+                    float(row["mx"]), float(row["my"]), float(row["mz"])
+                ],
+                "matched_terms": sorted(matched),
+                "match_score": len(matched) / len(term_set),
+                "verified": self._digest(payload) == str(row["digest"]),
+            })
+        ranked.sort(
+            key=lambda item: (
+                -item["match_score"], -item["confidence"], -item["id"]
+            )
+        )
+        return ranked[:max(1, min(100, int(top_k)))]
 
     def promote_certainty(self, record_id: int, *, amount: float = 0.05) -> bool:
         row = self.connection.execute(

@@ -664,3 +664,62 @@ def test_runtime_exact_alu_is_available_without_changing_policy_weights():
     assert runtime.exact_calculation("2**8 + 7") == "263"
     with pytest.raises(ValueError, match="Only numeric"):
         runtime.exact_calculation("__import__('os').system('id')")
+
+
+
+def test_grounded_language_port_answers_only_from_verified_sqlite_memory(tmp_path):
+    from src.qixi2b.permanent_memory import SQLiteSemanticMemory
+
+    store = SQLiteSemanticMemory(tmp_path / "grounded-language.sqlite3")
+    try:
+        fact_id = store.put_fact(
+            "rest_energy",
+            {
+                "action": "REST",
+                "outcome": "rest energy increased by 0.02",
+            },
+            confidence=0.95,
+            mx=0.0, my=0.9, mz=-0.8,
+        )
+        runtime = QixiAgentRuntime(StubModel(), memory_store=store)
+
+        answer = runtime.answer_from_experience("REST energy increased")
+        assert answer["grounded"] is True
+        assert answer["abstained"] is False
+        assert "rest energy increased by 0.02" in answer["answer"]
+        assert answer["evidence"][0]["id"] == fact_id
+        assert answer["evidence"][0]["verified"] is True
+
+        unknown = runtime.answer_from_experience("volcanic temperature")
+        assert unknown["grounded"] is False
+        assert unknown["abstained"] is True
+        assert "no verified stored experience" in unknown["answer"]
+    finally:
+        store.close()
+
+
+def test_grounded_language_port_abstains_when_matching_record_digest_is_corrupt(tmp_path):
+    from src.qixi2b.permanent_memory import SQLiteSemanticMemory
+
+    store = SQLiteSemanticMemory(tmp_path / "corrupt-grounded-language.sqlite3")
+    try:
+        fact_id = store.put_fact(
+            "rest_energy",
+            {"action": "REST", "outcome": "rest energy increased"},
+            confidence=0.9, mx=0.0, my=0.8, mz=-0.8,
+        )
+        store.connection.execute(
+            "UPDATE semantic_records SET content_json=? WHERE id=?",
+            ('{"action":"REST","outcome":"fabricated energy result"}', fact_id),
+        )
+        store.connection.commit()
+
+        answer = QixiAgentRuntime(
+            StubModel(), memory_store=store
+        ).answer_from_experience("REST energy")
+        assert answer["grounded"] is False
+        assert answer["abstained"] is True
+        assert answer["evidence"][0]["verified"] is False
+        assert "integrity verification" in answer["answer"]
+    finally:
+        store.close()

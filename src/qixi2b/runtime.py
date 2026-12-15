@@ -688,6 +688,73 @@ class QixiAgentRuntime:
         """Evaluate a bounded exact numeric expression using SymPy when available."""
         return str(exact_alu(expression))
 
+    def answer_from_experience(self, question: str, *, top_k: int = 5) -> dict[str, Any]:
+        """Answer only from integrity-verified external SQLite facts and rules.
+
+        This is a retrieval/serialization port, not a generative language model.
+        Unknown or corrupt evidence causes an explicit abstention.
+        """
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("question must be a non-empty string")
+        search = getattr(self.memory_store, "search_text", None)
+        if not callable(search):
+            return {
+                "answer": "I do not have a connected searchable permanent memory store.",
+                "grounded": False,
+                "abstained": True,
+                "evidence": [],
+            }
+        matches = search(question, top_k=top_k)
+        verified = [record for record in matches if record.get("verified") is True]
+        if not verified:
+            reason = (
+                "Stored records matched the query but failed integrity verification."
+                if matches else
+                "I have no verified stored experience that answers this question."
+            )
+            return {
+                "answer": reason,
+                "grounded": False,
+                "abstained": True,
+                "evidence": [
+                    {
+                        "id": item.get("id"),
+                        "kind": item.get("kind"),
+                        "subject": item.get("subject"),
+                        "verified": False,
+                    }
+                    for item in matches
+                ],
+            }
+
+        lines = []
+        for record in verified:
+            content = json.dumps(
+                record["content"], ensure_ascii=False,
+                sort_keys=True, allow_nan=False,
+            )
+            if len(content) > 700:
+                content = content[:697] + "..."
+            lines.append(
+                f'{record["kind"]}: {record["subject"]} — {content}'
+            )
+        return {
+            "answer": "\n".join(lines),
+            "grounded": True,
+            "abstained": False,
+            "evidence": [
+                {
+                    "id": record["id"],
+                    "kind": record["kind"],
+                    "subject": record["subject"],
+                    "confidence": record["confidence"],
+                    "matched_terms": record["matched_terms"],
+                    "verified": True,
+                }
+                for record in verified
+            ],
+        }
+
     def step(
         self,
         observation: dict[str, Any],

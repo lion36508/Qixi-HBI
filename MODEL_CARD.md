@@ -213,3 +213,13 @@ inspection/safe test and obstruction/out-of-range attempts. Success and
 obstruction have limited cross-channel effects on stress, fear, anger, sadness
 and benign-humor channels. The affect state remains computational and does not
 represent felt emotion or a validated biological/OCC model.
+
+
+## Grounded language port
+
+The QIXI-2B inference adapter includes a lexical question-to-memory port over
+the external SQLite semantic archive. FTS5 is used when supported, with a
+bounded SQL LIKE fallback. Only SHA-256 verified records are returned;
+unknown questions and corrupt records cause explicit abstention. This is
+retrieval and serialization of stored experience, not free-form language
+generation or evidence of general language understanding.
