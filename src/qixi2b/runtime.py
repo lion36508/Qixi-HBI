@@ -206,6 +206,8 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
         "rule_revision": int(raw_revision),
         "last_event": last_event,
         "step": step,
+        "width": width,
+        "height": height,
     }
 
 
@@ -228,14 +230,8 @@ def encode_agent_observation(
         [text], device=device, max_patches=max_patches
     )
 
-    raw_width = _finite_observation_number(
-        observation.get("width", 8), "width", default=8
-    )
-    raw_height = _finite_observation_number(
-        observation.get("height", 8), "height", default=8
-    )
-    if raw_width <= 0 or raw_height <= 0:
-        raise ValueError("observation width and height must be positive")
+    raw_width = visible["width"]
+    raw_height = visible["height"]
     position = visible["position"]
     partner = visible["partner"]
     frame_row = [
@@ -555,10 +551,11 @@ class QixiAgentRuntime:
         The returned action is a recommendation for the caller to execute;
         this method never calls environment.step().
         """
+        public_observation = _public_observation_view(observation)
         patches, frames = encode_agent_observation(
-            observation, device=self.device, max_patches=self.max_patches
+            public_observation, device=self.device, max_patches=self.max_patches
         )
-        records = self._retrieve(observation)
+        records = self._retrieve(public_observation)
         memory_patches, memory_frames = encode_memory_records(
             records, device=self.device, max_patches=self.max_patches
         )
@@ -566,7 +563,7 @@ class QixiAgentRuntime:
         self.model.eval()
         try:
             with torch.inference_mode():
-                last_event = observation.get("last_event", {})
+                last_event = public_observation["last_event"]
                 outputs = self.model(
                     patches,
                     frames,
@@ -600,7 +597,7 @@ class QixiAgentRuntime:
                 probabilities, matched_rules = apply_verified_memory_shield(
                     probabilities,
                     records,
-                    observation,
+                    public_observation,
                     allowed_actions=allowed_actions,
                 )
                 selected = (
@@ -633,7 +630,7 @@ class QixiAgentRuntime:
                     "repair_drive": float(outputs["repair_drive"][0].item()),
                     "memory_records": len(records),
                     "matched_harmful_rules": matched_rules,
-                    "rule_revision": int(observation.get("rule_revision", 0)),
+                    "rule_revision": public_observation["rule_revision"],
                 }
         finally:
             if was_training:

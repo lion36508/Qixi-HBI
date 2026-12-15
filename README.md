@@ -474,3 +474,9 @@ voxel and residual-refiner stage is recomputed during backward to trade compute
 for lower saved-activation memory. Evaluation and inference bypass it. JEPA,
 memory and planner activations are not covered by this flag; accelerator peak
 memory still needs to be measured.
+
+
+The runtime builds one sanitized public-observation view and reuses it for byte
+encoding, semantic-memory retrieval and the harmful-rule action shield. World
+dimensions are retained for frame normalization; unknown/private nested
+fields do not enter retrieval or policy filtering.

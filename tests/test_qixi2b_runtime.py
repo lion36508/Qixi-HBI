@@ -410,3 +410,23 @@ def test_observation_encoder_rejects_invalid_dimensions_and_revision():
     raw["rule_revision"] = -1
     with pytest.raises(ValueError, match="non-negative integer"):
         encode_agent_observation(raw, device=torch.device("cpu"))
+
+
+def test_runtime_reuses_one_sanitized_observation_for_encode_retrieval_and_shield():
+    model = StubModel()
+    runtime = QixiAgentRuntime(model)
+    raw = observation()
+    raw["energy"] = None
+    raw["partner"]["trust"] = None
+    raw["width"] = 4
+    raw["height"] = 4
+    raw["hidden_rule"] = "hazardous"
+    raw["last_event"] = {
+        "action": "HELP_PARTNER",
+        "partner_helped": True,
+        "hidden_rule": "safe",
+    }
+    result = runtime.step(raw)
+    assert result["rule_revision"] == 0
+    assert model.last_prosocial_signal == 1.0
+    assert model.last_patch_shape == (1, 8, 4)

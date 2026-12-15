@@ -184,3 +184,4 @@ This is an initial world-learning improvement, not completion of the full target
 
 - Wired profile-level `gradient_checkpointing` through the root model into the cortical core. Non-reentrant activation checkpointing recomputes each voxel/refiner pair during gradient-enabled training; evaluation bypasses it. JEPA, memory and planner activations remain outside this switch.
 - Added forward/backward equivalence and finite-gradient tests for checkpointed and eager cortical passes.
+- Made QixiAgentRuntime.step() reuse the sanitized public observation for byte encoding, SQLite retrieval, memory shielding and returned rule revision. Width/height are validated and preserved for frame normalization; optional null energy/trust values fall back to zero before downstream consumers.
