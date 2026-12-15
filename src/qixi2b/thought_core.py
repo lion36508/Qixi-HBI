@@ -273,7 +273,10 @@ class CorticalThoughtCore(nn.Module):
                 1.0 - stage_entropy / math.log(self.sparse_banks)
             ).clamp(0.0, 1.0)
             if index + 1 >= self.min_cortical_stages:
-                cortical_halted |= stage_certainty.detach().ge(self.certainty_target)
+                cortical_halted = (
+                    cortical_halted
+                    | stage_certainty.detach().ge(self.certainty_target)
+                )
             cortical_stages_used = index + 1
 
             if index + 1 >= self.min_cortical_stages:
