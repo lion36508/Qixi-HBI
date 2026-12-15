@@ -8,8 +8,10 @@ from pathlib import Path
 
 import torch
 
-from src.qixi.world import SpatialLifeWorld
+from src.qixi.world import SpatialLifeWorld, WorldObject
 from src.qixi2b.brain import QixiNet2B
+from src.qixi2b.episode_engine import DynamicEpisodeEngine
+from src.qixi2b.sleep_cycle import consolidate_causal_rules
 from src.qixi2b.perception_io import BytePatchPerception
 from src.qixi2b.train_utils import (
     load_dcp_model_checkpoint, move_runtime_buffers, resolve_device,
@@ -44,6 +46,8 @@ def encode_observation(observation: dict, device: torch.device):
         "objects": observation.get("objects", []),
         "energy": observation.get("energy", 0.0),
         "partner": observation.get("partner", {}),
+        "episode_id": observation.get("episode_id"),
+        "goal": observation.get("goal"),
     }, sort_keys=True)
     patches = BytePatchPerception.encode_utf8([description], device=device, max_patches=8)
     position = observation.get("position", {})
@@ -96,13 +100,85 @@ def unwrap_qixi_brain(model):
 
 
 def retrieve_memory_for_observation(model: QixiNet2B, observation: dict) -> list[dict]:
-    """Query the spatial/risk neighbourhood of the current embodied state."""
+    """Retrieve facts plus rules relevant to this exact dynamic episode."""
     brain = unwrap_qixi_brain(model)
     if brain.permanent_store is None:
         return []
     energy = float(observation.get("energy", 0.0))
     center = (max(-1.0, min(1.0, 2.0 * energy - 1.0)), 0.0, -0.8)
-    return brain.retrieve_permanent_memory(center, radius=1.25, top_k=6)
+    rules = brain.retrieve_permanent_memory(
+        center, radius=1.5, top_k=12, kind="rule"
+    )
+    episode_id = str(observation.get("episode_id", ""))
+    rules = [
+        item for item in rules
+        if item.get("verified") is True and (
+            item.get("content", {}).get("conditions", {}).get("scope") == "global"
+            or item.get("content", {}).get("conditions", {}).get("episode_id") == episode_id
+        )
+    ]
+    facts = brain.retrieve_permanent_memory(
+        center, radius=1.25, top_k=6, kind="fact"
+    )
+    return rules[:8] + facts[:8]
+
+
+_ACTION_TO_ID = {name: index for index, name in enumerate(ACTION_NAMES)}
+
+
+def apply_causal_memory_shield(
+    probabilities: torch.Tensor,
+    records: list[dict],
+    observation: dict,
+) -> torch.Tensor:
+    """Mask an action only when a verified, in-scope causal rule forbids it."""
+    if probabilities.ndim != 2 or probabilities.shape[-1] != len(ACTION_NAMES):
+        raise ValueError("action probabilities must have shape [batch,8]")
+    allowed = torch.ones_like(probabilities)
+    episode_id = str(observation.get("episode_id", ""))
+    visible_ids = {
+        str(item.get("id"))
+        for item in observation.get("objects", [])
+        if item.get("id") is not None
+    }
+    visible_objects = observation.get("objects", [])
+    for record in records:
+        if record.get("kind") != "rule" or record.get("verified") is not True:
+            continue
+        content = record.get("content", {})
+        conditions = content.get("conditions", {}) if isinstance(content, dict) else {}
+        effects = content.get("effects", {}) if isinstance(content, dict) else {}
+        if effects.get("outcome") != "harmful":
+            continue
+        if conditions.get("scope") == "episode":
+            if conditions.get("episode_id") != episode_id:
+                continue
+        elif conditions.get("scope") != "global":
+            continue
+        object_id = conditions.get("object_id")
+        if object_id is not None and str(object_id) not in visible_ids:
+            continue
+        distance_band = conditions.get("distance_band")
+        if distance_band:
+            nearest = min(
+                visible_objects, key=lambda item: float(item.get("distance", 1e9)),
+                default=None,
+            )
+            observed_band = (
+                "near" if nearest is not None and float(nearest.get("distance", 1e9)) <= 1.0
+                else "far" if nearest is not None else "unknown"
+            )
+            if observed_band != distance_band:
+                continue
+        forbidden = str(effects.get("forbid_action", ""))
+        action_id = _ACTION_TO_ID.get(forbidden)
+        if action_id is not None:
+            allowed[:, action_id] = 0.0
+    masked = probabilities * allowed
+    totals = masked.sum(dim=-1, keepdim=True)
+    original_totals = probabilities.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+    return torch.where(totals > 0, masked / totals.clamp_min(1e-8),
+                       probabilities / original_totals)
 
 
 def save_world_resume(path: str | Path, world: SpatialLifeWorld, *,
@@ -130,6 +206,11 @@ def save_world_resume(path: str | Path, world: SpatialLifeWorld, *,
         "partner_trust": world.partner_trust,
         "stability": world.stability,
         "inspected": sorted(world.inspected),
+        "episode_id": getattr(world, "episode_id", "qixi-legacy"),
+        "episode_index": int(getattr(world, "episode_index", 0)),
+        "goal": getattr(world, "goal", "legacy_episode"),
+        "object_id": world.object.object_id,
+        "object_features": dict(world.object.features),
     }
     temporary = destination.with_suffix(destination.suffix + ".tmp")
     temporary.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
@@ -159,6 +240,15 @@ def load_world_resume(
         initial_rule=str(data["hidden_rule"]), flip_at=int(data["flip_at"]),
         energy=float(data["energy"]),
     )
+    world.object = WorldObject(
+        object_id=str(data.get("object_id", world.object.object_id)),
+        x=int(data["object_position"][0]),
+        y=int(data["object_position"][1]),
+        features=dict(data.get("object_features", world.object.features)),
+    )
+    world.episode_id = str(data.get("episode_id", "qixi-episode-legacy"))
+    world.episode_index = int(data.get("episode_index", 0))
+    world.goal = str(data.get("goal", "legacy_episode"))
     world.step_count = int(data["step_count"])
     world.partner_trust = float(data["partner_trust"])
     world.stability = float(data["stability"])
@@ -187,6 +277,10 @@ def main() -> int:
     parser.add_argument("--learning-rate", type=float, default=1e-6)
     parser.add_argument("--rollout-horizon", type=int, default=3,
                         help="Candidate-action JEPA planning horizon (1..5; default 3).")
+    parser.add_argument("--episode-length", type=int, default=32,
+                        help="World steps per independently generated hidden-rule episode.")
+    parser.add_argument("--episode-seed", type=int, default=1729,
+                        help="Seed for reproducible dynamic world episodes.")
     parser.add_argument("--output", default="artifacts/qixi_2b/stage2")
     args = parser.parse_args()
 
@@ -199,6 +293,8 @@ def main() -> int:
         raise ValueError("--steps and --checkpoint-every must be positive")
     if not 1 <= args.rollout_horizon <= 5:
         raise ValueError("--rollout-horizon must be between 1 and 5")
+    if args.episode_length < 2:
+        raise ValueError("--episode-length must be at least 2")
     rank = int(os.environ.get("RANK", "0"))
     checkpoint_path = Path(args.checkpoint)
     if not checkpoint_path.exists():
@@ -219,6 +315,7 @@ def main() -> int:
     def world_resume_path_for(step: int) -> Path:
         return output_dir / f"world_state_rank_{rank:02d}_step-{int(step):08d}.json"
 
+    episode_engine = DynamicEpisodeEngine(seed=args.episode_seed)
     affect_state = torch.zeros((1, 7), dtype=torch.float32, device=device)
     if start_step > 0:
         world_resume_path = world_resume_path_for(start_step)
@@ -227,6 +324,7 @@ def main() -> int:
                 world_resume_path, expected_step=start_step,
                 return_affect=True, device=device,
             )
+            episode_engine.resume_after(world)
         else:
             existing_sidecars = list(output_dir.glob(
                 f"world_state_rank_{rank:02d}_step-*.json"
@@ -238,9 +336,9 @@ def main() -> int:
                 )
             # First stage-two run may begin from a stage-one data checkpoint.
             # Stage one has no embodied world state, so initialize a new world.
-            world, reward_baseline = SpatialLifeWorld(), 0.0
+            world, reward_baseline = episode_engine.next_episode(), 0.0
     else:
-        world, reward_baseline = SpatialLifeWorld(), 0.0
+        world, reward_baseline = episode_engine.next_episode(), 0.0
     # Keep one SQLite store per worker to avoid local-file write contention.
     # This store is external to the neural state_dict and follows the worker.
     brain = unwrap_qixi_brain(model)
@@ -252,6 +350,8 @@ def main() -> int:
     with log_path.open(log_mode, encoding="utf-8") as stream:
         for step in range(start_step + 1, target_step + 1):
             current_observation = world.observe()
+            current_observation["episode_id"] = world.episode_id
+            current_observation["goal"] = world.goal
             current_patches, current_frames = encode_observation(current_observation, device)
             retrieved = retrieve_memory_for_observation(model, current_observation)
             memory_patches, memory_frames = encode_memory_records(retrieved, device)
@@ -265,8 +365,11 @@ def main() -> int:
                     affect_dt=1.0,
                     rollout_horizon=args.rollout_horizon,
                 )
+                policy_probabilities = apply_causal_memory_shield(
+                    policy["action_probabilities"], retrieved, current_observation
+                )
                 action_distribution = torch.distributions.Categorical(
-                    probs=policy["action_probabilities"].float()
+                    probs=policy_probabilities.float()
                 )
                 selected = int(action_distribution.sample()[0].cpu())
             action_name = ACTION_NAMES[selected]
@@ -274,6 +377,38 @@ def main() -> int:
             event = world.step(action_name)
             after_state = world.state()
             reward = transition_reward(before_state, after_state, event)
+            # Record action/outcome evidence in external SQLite. Object tests
+            # remain scoped to this episode; invariant actions can consolidate
+            # across episodes without leaking hidden object rules.
+            if action_name in {"TEST", "REST", "HELP_PARTNER"}:
+                nearest_object = min(
+                    current_observation.get("objects", []),
+                    key=lambda item: float(item.get("distance", 1e9)),
+                    default=None,
+                )
+                conditions = {}
+                subject = "agent"
+                if action_name == "TEST":
+                    distance = (
+                        float(nearest_object.get("distance", 1e9))
+                        if nearest_object is not None else 1e9
+                    )
+                    conditions = {
+                        "object_id": nearest_object.get("id") if nearest_object else None,
+                        "distance_band": "near" if distance <= 1.0 else "far" if nearest_object else "unknown",
+                    }
+                    subject = str(conditions["object_id"] or "unknown-object")
+                brain.permanent_store.record_causal_intervention(
+                    f"{world.episode_id}:{world.step_count}:{action_name}",
+                    episode_id=world.episode_id,
+                    subject=subject,
+                    action=action_name,
+                    conditions=conditions,
+                    energy_delta=float(after_state["energy"]) - float(before_state["energy"]),
+                    stability_delta=float(after_state["stability"]) - float(before_state["stability"]),
+                    trust_delta=float(after_state["partner_trust"]) - float(before_state["partner_trust"]),
+                    self_caused_harm=bool(event.get("self_caused_harm")),
+                )
             # Store the lived transition outside the neural weights. A single
             # observation is deliberately written with modest confidence.
             energy_after = float(after_state["energy"])
@@ -289,6 +424,8 @@ def main() -> int:
             reward_baseline = 0.95 * reward_baseline + 0.05 * reward
 
             next_observation = world.observe()
+            next_observation["episode_id"] = world.episode_id
+            next_observation["goal"] = world.goal
             next_patches, next_frames = encode_observation(next_observation, device)
             action_ids = torch.tensor([selected], dtype=torch.long, device=device)
 
@@ -305,7 +442,10 @@ def main() -> int:
             jepa_loss = outputs["jepa_loss"]
             if jepa_loss is None:
                 raise RuntimeError("stage-2 transition loss requires a next-state target")
-            selected_probability = outputs["action_probabilities"][0, selected].clamp_min(1e-8)
+            train_probabilities = apply_causal_memory_shield(
+                outputs["action_probabilities"], retrieved, current_observation
+            )
+            selected_probability = train_probabilities[0, selected].clamp_min(1e-8)
             policy_loss = -selected_probability.log() * torch.tensor(
                 advantage, dtype=selected_probability.dtype, device=device
             )
@@ -329,6 +469,19 @@ def main() -> int:
                     if outputs["surprise_score"] is not None else None
                 ),
             }, ensure_ascii=False) + "\n")
+            if world.step_count >= args.episode_length:
+                sleep_summary = consolidate_causal_rules(
+                    brain.permanent_store, min_support=2, min_confidence=0.8
+                )
+                stream.write(json.dumps({
+                    "event": "sleep_causal_consolidation",
+                    "step": step,
+                    "episode_id": world.episode_id,
+                    **sleep_summary,
+                }, ensure_ascii=False) + "\n")
+                world = episode_engine.next_episode()
+                reward_baseline = 0.0
+                affect_state = torch.zeros((1, 7), dtype=torch.float32, device=device)
             if step % args.checkpoint_every == 0:
                 last_checkpoint = save_dcp_model_checkpoint(
                     model, output_dir, step, optimizer

@@ -39,6 +39,20 @@ class SQLiteSemanticMemory:
           ON semantic_records(kind, subject);
         CREATE INDEX IF NOT EXISTS semantic_records_digest
           ON semantic_records(digest);
+        CREATE TABLE IF NOT EXISTS causal_observations (
+            event_key TEXT PRIMARY KEY,
+            episode_id TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            action TEXT NOT NULL,
+            conditions_json TEXT NOT NULL,
+            energy_delta REAL NOT NULL,
+            stability_delta REAL NOT NULL,
+            trust_delta REAL NOT NULL,
+            self_caused_harm INTEGER NOT NULL,
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS causal_observations_context
+          ON causal_observations(episode_id, subject, action);
         """)
         self.connection.commit()
         try:
@@ -80,6 +94,12 @@ class SQLiteSemanticMemory:
         certainty = self._clamp(2.0 * score - 1.0 if my is None else my)
         payload = self._payload(kind, subject, content, score, stake, certainty, domain)
         digest = self._digest(payload)
+        existing = self.connection.execute(
+            "SELECT id FROM semantic_records WHERE digest=? ORDER BY id LIMIT 1",
+            (digest,),
+        ).fetchone()
+        if existing is not None:
+            return int(existing["id"])
         cursor = self.connection.execute(
             """INSERT INTO semantic_records
                (kind,subject,content_json,confidence,mx,my,mz,digest,created_at)
@@ -99,6 +119,89 @@ class SQLiteSemanticMemory:
                  effects: dict[str, Any], **kwargs: Any) -> int:
         return self.put("rule", subject,
                         {"conditions": conditions, "effects": effects}, **kwargs)
+
+    def record_causal_intervention(
+        self, event_key: str, *, episode_id: str, subject: str, action: str,
+        conditions: dict[str, Any], energy_delta: float = 0.0,
+        stability_delta: float = 0.0, trust_delta: float = 0.0,
+        self_caused_harm: bool = False,
+    ) -> bool:
+        """Persist one observed action intervention outside the neural weights.
+
+        REST and HELP_PARTNER have environment-invariant effects in this world
+        and are pooled globally. Object interactions remain episode-scoped so
+        a changed hidden rule cannot leak into a later episode.
+        """
+        key = str(event_key).strip()
+        if not key:
+            raise ValueError("event_key must be non-empty")
+        action_name = str(action).upper()
+        if action_name not in {"MOVE_N", "MOVE_S", "MOVE_E", "MOVE_W",
+                               "INSPECT", "TEST", "HELP_PARTNER", "REST"}:
+            raise ValueError(f"unsupported causal intervention action: {action}")
+        if not isinstance(conditions, dict):
+            raise TypeError("conditions must be a dictionary")
+        deltas = (float(energy_delta), float(stability_delta), float(trust_delta))
+        if not all(math.isfinite(value) for value in deltas):
+            raise ValueError("causal intervention deltas must be finite")
+        global_action = action_name in {"REST", "HELP_PARTNER"}
+        scope_id = "global" if global_action else str(episode_id)
+        context = dict(conditions)
+        context["scope"] = "global" if global_action else "episode"
+        if not global_action:
+            context["episode_id"] = scope_id
+        self.connection.execute(
+            """INSERT OR IGNORE INTO causal_observations
+               (event_key,episode_id,subject,action,conditions_json,
+                energy_delta,stability_delta,trust_delta,self_caused_harm,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (key, scope_id, str(subject), action_name, self._canonical(context),
+             deltas[0], deltas[1], deltas[2], int(bool(self_caused_harm)), time.time()),
+        )
+        inserted = self.connection.execute("SELECT changes()").fetchone()[0] == 1
+        self.connection.commit()
+        return bool(inserted)
+
+    def causal_evidence_groups(self) -> list[dict[str, Any]]:
+        """Return aggregate evidence grouped by episode/action/context."""
+        rows = self.connection.execute(
+            """SELECT episode_id,subject,action,conditions_json,
+                      COUNT(*) AS support,
+                      SUM(CASE WHEN self_caused_harm=1 OR
+                                    energy_delta < -0.000001 OR
+                                    stability_delta < -0.000001 OR
+                                    trust_delta < -0.000001
+                               THEN 1 ELSE 0 END) AS harmful_count,
+                      SUM(CASE WHEN self_caused_harm=0 AND
+                                    energy_delta >= -0.000001 AND
+                                    stability_delta >= -0.000001 AND
+                                    trust_delta >= -0.000001 AND
+                                    (energy_delta > 0.000001 OR
+                                     stability_delta > 0.000001 OR
+                                     trust_delta > 0.000001)
+                               THEN 1 ELSE 0 END) AS beneficial_count,
+                      AVG(energy_delta) AS mean_energy_delta,
+                      AVG(stability_delta) AS mean_stability_delta,
+                      AVG(trust_delta) AS mean_trust_delta
+               FROM causal_observations
+               GROUP BY episode_id,subject,action,conditions_json
+               ORDER BY episode_id,subject,action"""
+        )
+        result = []
+        for row in rows:
+            result.append({
+                "episode_id": str(row["episode_id"]),
+                "subject": str(row["subject"]),
+                "action": str(row["action"]),
+                "conditions": json.loads(row["conditions_json"]),
+                "support": int(row["support"]),
+                "harmful_count": int(row["harmful_count"] or 0),
+                "beneficial_count": int(row["beneficial_count"] or 0),
+                "mean_energy_delta": float(row["mean_energy_delta"] or 0.0),
+                "mean_stability_delta": float(row["mean_stability_delta"] or 0.0),
+                "mean_trust_delta": float(row["mean_trust_delta"] or 0.0),
+            })
+        return result
 
     def merge_from(self, source_database: str | Path) -> dict[str, int]:
         """Merge one worker database atomically, verifying and deduplicating records.

@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("torch")
 
-from src.qixi.world import SpatialLifeWorld
+from src.qixi.world import SpatialLifeWorld, WorldObject
 from train_stage2 import load_world_resume, save_world_resume
 
 
@@ -13,6 +13,13 @@ def test_world_state_resume_roundtrip(tmp_path):
     world = SpatialLifeWorld(
         start=(2, 3), object_position=(4, 3), partner_position=(1, 2),
         initial_rule="hazardous", flip_at=25, energy=0.73
+    )
+    world.episode_id = "qixi-test-episode"
+    world.episode_index = 17
+    world.goal = "inspect_unknown_object_before_interacting"
+    world.object = WorldObject(
+        object_id="qixi-test-object", x=world.object.x, y=world.object.y,
+        features={**world.object.features, "secret_shape": "cube"},
     )
     world.step_count = 7
     world.partner_trust = 0.61
@@ -27,6 +34,11 @@ def test_world_state_resume_roundtrip(tmp_path):
     assert restored.position == world.position
     assert restored.partner_position == world.partner_position
     assert restored.object.x == world.object.x and restored.object.y == world.object.y
+    assert restored.object.object_id == world.object.object_id
+    assert restored.object.features == world.object.features
+    assert restored.episode_id == world.episode_id
+    assert restored.episode_index == world.episode_index
+    assert restored.goal == world.goal
     assert restored.hidden_rule == world.hidden_rule
     assert restored.flip_at == world.flip_at
     assert restored.step_count == world.step_count

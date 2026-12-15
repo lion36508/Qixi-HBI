@@ -70,11 +70,12 @@ class QixiNet2B(nn.Module):
         return self.permanent_store.put_rule(subject, conditions, effects, **kwargs)
 
     def retrieve_permanent_memory(self, center: tuple[float, float, float], *,
-                                  radius: float = 0.25, top_k: int = 12) -> list[dict]:
+                                  radius: float = 0.25, top_k: int = 12,
+                                  kind: str | None = None) -> list[dict]:
         if self.permanent_store is None:
             return []
         return self.permanent_store.query_3d_neighborhood(
-            center, radius=radius, top_k=top_k
+            center, radius=radius, top_k=top_k, kind=kind
         )
 
     def encode_permanent_context(self, records: list[dict], *,

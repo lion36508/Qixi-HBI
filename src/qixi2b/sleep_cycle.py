@@ -97,3 +97,74 @@ def replay_sleep(model: nn.Module, optimizer: torch.optim.Optimizer,
         total += float(objective.detach().cpu())
         count += 1
     return total / max(1, count)
+
+
+def consolidate_causal_rules(
+    store,
+    *,
+    min_support: int = 2,
+    min_confidence: float = 0.8,
+) -> dict[str, object]:
+    """Consolidate repeated action interventions into external SQLite rules.
+
+    This is empirical intervention evidence, not a claim of formal causal
+    identification. A rule is written only when at least min_support matching
+    observations agree on a non-neutral outcome with min_confidence.
+    """
+    if int(min_support) < 2:
+        raise ValueError("min_support must be at least 2")
+    if not 0.5 <= float(min_confidence) <= 1.0:
+        raise ValueError("min_confidence must be in [0.5,1.0]")
+    if store is None:
+        raise ValueError("a connected permanent SQLite store is required")
+
+    groups = store.causal_evidence_groups()
+    qualified = 0
+    rule_ids: list[int] = []
+    for group in groups:
+        support = int(group["support"])
+        if support < int(min_support):
+            continue
+        harmful = int(group["harmful_count"])
+        beneficial = int(group["beneficial_count"])
+        neutral = max(0, support - harmful - beneficial)
+        outcomes = {
+            "harmful": harmful,
+            "beneficial": beneficial,
+            "neutral": neutral,
+        }
+        outcome, count = max(outcomes.items(), key=lambda item: item[1])
+        confidence = count / support
+        if outcome == "neutral" or count < int(min_support) or confidence < float(min_confidence):
+            continue
+
+        qualified += 1
+        effects = {
+            "outcome": outcome,
+            "support": support,
+            "confidence": round(confidence, 6),
+            "mean_energy_delta": round(float(group["mean_energy_delta"]), 8),
+            "mean_stability_delta": round(float(group["mean_stability_delta"]), 8),
+            "mean_trust_delta": round(float(group["mean_trust_delta"]), 8),
+            "evidence_type": "repeated_observed_intervention",
+        }
+        if outcome == "harmful":
+            effects["forbid_action"] = str(group["action"])
+        subject = (
+            f"causal:{group['episode_id']}:{group['action']}:{group['subject']}"
+        )
+        rule_id = store.put_rule(
+            subject, dict(group["conditions"]), effects,
+            confidence=confidence, mx=0.0,
+            my=2.0 * confidence - 1.0, mz=-0.8,
+        )
+        rule_ids.append(int(rule_id))
+
+    return {
+        "evidence_groups": len(groups),
+        "qualified_groups": qualified,
+        "rules_consolidated": len(rule_ids),
+        "rule_ids": rule_ids,
+        "min_support": int(min_support),
+        "min_confidence": float(min_confidence),
+    }

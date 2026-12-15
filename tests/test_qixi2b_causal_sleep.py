@@ -1,0 +1,86 @@
+"""Causal-intervention persistence and Sleep consolidation tests."""
+from __future__ import annotations
+
+import pytest
+
+pytest.importorskip("torch")
+
+from src.qixi2b.permanent_memory import SQLiteSemanticMemory
+from src.qixi2b.sleep_cycle import consolidate_causal_rules
+
+
+def test_causal_sleep_promotes_repeated_harmful_episode_rule_and_retrieves_it(tmp_path):
+    store = SQLiteSemanticMemory(tmp_path / "causal.sqlite3")
+    try:
+        conditions = {"object_id": "episode-1-object", "distance_band": "near"}
+        for step in (1, 2):
+            assert store.record_causal_intervention(
+                f"episode-1:{step}:TEST", episode_id="episode-1",
+                subject="episode-1-object", action="TEST", conditions=conditions,
+                energy_delta=-0.04, stability_delta=-0.01,
+                self_caused_harm=True,
+            )
+        result = consolidate_causal_rules(store, min_support=2, min_confidence=0.8)
+        assert result["rules_consolidated"] == 1
+        rules = store.query_3d_neighborhood(
+            (0.0, 0.8, -0.8), radius=0.9, kind="rule", top_k=10
+        )
+        assert len(rules) == 1
+        assert rules[0]["content"]["conditions"]["episode_id"] == "episode-1"
+        assert rules[0]["content"]["effects"]["forbid_action"] == "TEST"
+        assert rules[0]["content"]["effects"]["support"] == 2
+        assert store.stats()["records"] == 1
+    finally:
+        store.close()
+
+
+def test_causal_sleep_does_not_promote_single_or_conflicting_evidence(tmp_path):
+    store = SQLiteSemanticMemory(tmp_path / "weak.sqlite3")
+    try:
+        store.record_causal_intervention(
+            "rest-1", episode_id="episode-a", subject="agent", action="REST",
+            conditions={}, energy_delta=0.02, stability_delta=0.005,
+        )
+        single = consolidate_causal_rules(store, min_support=2)
+        assert single["rules_consolidated"] == 0
+        store.record_causal_intervention(
+            "rest-2", episode_id="episode-b", subject="agent", action="REST",
+            conditions={}, energy_delta=-0.02, stability_delta=0.0,
+        )
+        conflict = consolidate_causal_rules(store, min_support=2, min_confidence=0.8)
+        assert conflict["rules_consolidated"] == 0
+        assert store.stats()["records"] == 0
+    finally:
+        store.close()
+
+
+def test_causal_observation_insert_is_idempotent(tmp_path):
+    store = SQLiteSemanticMemory(tmp_path / "dedupe.sqlite3")
+    try:
+        args = dict(
+            episode_id="episode-1", subject="agent", action="REST",
+            conditions={}, energy_delta=0.02,
+        )
+        assert store.record_causal_intervention("unique-event", **args)
+        assert not store.record_causal_intervention("unique-event", **args)
+        assert store.causal_evidence_groups()[0]["support"] == 1
+    finally:
+        store.close()
+
+
+def test_causal_evidence_is_persistent_across_store_reopen(tmp_path):
+    path = tmp_path / "persistent.sqlite3"
+    first = SQLiteSemanticMemory(path)
+    first.record_causal_intervention(
+        "persist-1", episode_id="one", subject="agent", action="HELP_PARTNER",
+        conditions={}, trust_delta=0.08,
+    )
+    first.close()
+    second = SQLiteSemanticMemory(path)
+    try:
+        groups = second.causal_evidence_groups()
+        assert len(groups) == 1
+        assert groups[0]["episode_id"] == "global"
+        assert groups[0]["support"] == 1
+    finally:
+        second.close()

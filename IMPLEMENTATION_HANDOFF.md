@@ -111,3 +111,13 @@ The new CI run must be checked against the latest `main` head before marking the
 - `4a0de6efb152d193d8c42a8a68f551dba651a08e` and `ae16600e4aae417f4e18debb6ffc8c40f5d3e5ec` — carry seven-channel affect through Stage-2 world steps, persist it in the JSON sidecar, restore it on resume, and cover current/legacy sidecar behavior with tests.
 
 Stage-2 still uses an environment-specific loop rather than a reusable root-level `QixiNet2B.step()` API. Cross-channel affect coupling and EFE head calibration remain research/evaluation work.
+
+## 2026-12-15 — Dynamic episodes and causal Sleep consolidation
+
+- Added `src/qixi2b/episode_engine.py`: deterministic per-seed episode generation with changing object IDs, positions, object features, visible task goals and alternating hidden interaction laws. Hidden laws remain inside the world and are not emitted in observations.
+- Stage 2 now cycles through independently generated episodes (`--episode-length 32`, `--episode-seed 1729` by default), persists episode identity/object metadata in world sidecars, and resumes episode numbering.
+- SQLite now stores intervention observations in a separate durable table. Sleep consolidates only repeated, context-matched observations (minimum support 2 and confidence 0.8 by default) into external semantic rules.
+- Rule records are digest-verified before retrieval. Harmful rules can mask only the matching action in their global or episode/object scope; rules from another episode are filtered out.
+- Added tests for deterministic episode generation, sidecar round-trip, rule promotion/retrieval, insufficient/conflicting evidence, persistence, and action shielding.
+
+This is an initial world-learning improvement, not completion of the full target. The generated environment is still a small synthetic 2D grid; repeated observed interventions are empirical evidence rather than formal causal identification. Stage 1 still accepts static JSONL transitions, the two source trees are not yet unified, 15M/50M model budgets are not implemented, and runtime-verified Colab/Kaggle training notebooks are still outstanding.
