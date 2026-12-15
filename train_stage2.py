@@ -483,7 +483,7 @@ def main() -> int:
                     )
                     conditions = {
                         "object_id": nearest_object.get("id") if nearest_object else None,
-                        "distance_band": "near" if distance <= 1.0 else "far" if nearest_object else "unknown",
+                        "distance_band": "near" if distance <= 1.25 else "far" if nearest_object else "unknown",
                         "rule_revision": int(event.get(
                             "rule_revision", current_observation.get("rule_revision", 0)
                         )),

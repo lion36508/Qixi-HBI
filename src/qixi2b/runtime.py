@@ -537,7 +537,7 @@ def apply_verified_memory_shield(
                 default=None,
             )
             observed_band = (
-                "near" if nearest is not None and float(nearest.get("distance", 1e9)) <= 1.0
+                "near" if nearest is not None and float(nearest.get("distance", 1e9)) <= 1.25
                 else "far" if nearest is not None else "unknown"
             )
             if observed_band != distance_band:

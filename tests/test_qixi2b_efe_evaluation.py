@@ -63,7 +63,7 @@ class GreedyInspectionAgent:
             target_position = target["position"]
             dx = target_position["x"] - position["x"]
             dy = target_position["y"] - position["y"]
-            if target["distance"] > 1:
+            if target["distance"] > 1.25:
                 if dx > 0:
                     action = "MOVE_E"
                 elif dx < 0:

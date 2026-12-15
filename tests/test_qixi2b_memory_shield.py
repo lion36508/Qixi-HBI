@@ -163,7 +163,7 @@ def test_collision_rule_masks_movement_only_at_the_recorded_agent_position():
     matching = {
         "episode_id": "episode-collision",
         "rule_revision": 0,
-        "position": {"x": 0, "y": 0},
+        "position": {"x": 0, "y": 0, "z": 0.0},
         "objects": [{"id": "object-a", "distance": 1}],
     }
     masked = apply_causal_memory_shield(probabilities, records, matching)
@@ -172,7 +172,7 @@ def test_collision_rule_masks_movement_only_at_the_recorded_agent_position():
 
     elsewhere = {
         **matching,
-        "position": {"x": 0, "y": 1},
+        "position": {"x": 0, "y": 1, "z": 0.0},
     }
     unchanged = apply_causal_memory_shield(probabilities, records, elsewhere)
     assert torch.equal(unchanged, probabilities)
