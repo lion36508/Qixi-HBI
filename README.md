@@ -249,6 +249,33 @@ See 2b.yaml, MODEL_CARD.md and REFERENCES.md for the declared model
 configuration, limitations and current TPU/PyTorch documentation.
 
 
+### Reusable inference API
+
+After loading a checkpoint into a `QixiNet2B` model, applications can use
+`QixiAgentRuntime` to encode a public world observation, retrieve optional
+verified SQLite memories, apply episode/revision-scoped harmful-rule masks,
+carry seven-channel affect between calls and select an action:
+
+~~~python
+from src.qixi2b import QixiAgentRuntime
+
+# model = QixiNet2B(...); load your trained checkpoint before creating the runtime.
+agent = QixiAgentRuntime(
+    model,
+    rollout_horizon=3,
+    deterministic=True,
+)
+decision = agent.step(world.observe())
+print(decision["action"], decision["action_probabilities"])
+~~~
+
+`step()` returns a suggested action and diagnostics; it does not execute
+`world.step()` or mutate the environment. Call `agent.reset_episode()` to
+clear recurrent affect at an episode boundary. `agent.get_state()` and
+`agent.load_state()` let the host application persist/recover affect state.
+The model must contain trained or otherwise intentionally initialized weights;
+a meta-device audit is not a usable runtime checkpoint.
+
 ### External 3D semantic memory and honest prototype limits
 
 QIXI-2B has a separate SQLite semantic store in src/qixi2b/permanent_memory.py.

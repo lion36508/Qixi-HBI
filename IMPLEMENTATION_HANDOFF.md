@@ -132,3 +132,10 @@ This is an initial world-learning improvement, not completion of the full target
 - Added 15M and 50M parameter-budget profiles with exact declared module totals and a metadata-only audit. These are smaller parameterizations, not quantized versions of the 2B model.
 - Stage-2 accepts `--profile 15m|50m|2b`; new scratch runs can select a compact profile without a Stage-1 corpus. Checkpoint resumes must use the same profile as the checkpoint.
 - Meta checks verify counts and tensor shapes only. No TPU memory-fit, numerical convergence, speed or benchmark-quality claim follows from these profiles.
+
+## Reusable inference runtime (2026-12-15)
+
+- Added `QixiAgentRuntime` and exported it from `src.qixi2b`. The host adapter accepts public observation dictionaries, encodes byte/frame input, retrieves optional verified SQLite context, filters episode/revision-scoped rules, selects an action and carries seven-channel affect state.
+- The runtime returns a decision plus diagnostics. It never calls the environment's `step()` and does not claim a trained checkpoint exists.
+- The host can persist/recover affect with `get_state()` / `load_state()` and reset affect per episode with `reset_episode()`.
+- Runtime tests use a small deterministic stub model to validate the API, memory shielding, allowlists and recurrent state; they do not validate trained task performance.

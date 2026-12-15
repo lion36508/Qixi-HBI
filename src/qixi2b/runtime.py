@@ -1,0 +1,394 @@
+"""Stateful, reusable inference API for QIXI models and environment observations."""
+from __future__ import annotations
+
+import json
+import math
+from typing import Any, Iterable
+
+import torch
+
+from .perception_io import BytePatchPerception
+
+
+ACTION_NAMES = (
+    "MOVE_N", "MOVE_S", "MOVE_E", "MOVE_W",
+    "INSPECT", "TEST", "HELP_PARTNER", "REST",
+)
+ACTION_TO_ID = {name: index for index, name in enumerate(ACTION_NAMES)}
+REST_ID = ACTION_TO_ID["REST"]
+
+
+def _unwrap_model(model):
+    """Unwrap DDP/FSDP module proxies without assuming a particular wrapper."""
+    current = model
+    seen = set()
+    while hasattr(current, "module") and id(current) not in seen:
+        seen.add(id(current))
+        candidate = getattr(current, "module")
+        if candidate is current:
+            break
+        current = candidate
+    return current
+
+
+def encode_agent_observation(
+    observation: dict[str, Any],
+    *,
+    device: torch.device,
+    max_patches: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Encode a public observation into the model's four-byte/six-frame inputs."""
+    if not isinstance(observation, dict):
+        raise TypeError("observation must be a dictionary")
+    visible = {
+        "position": observation.get("position", {}),
+        "objects": observation.get("objects", []),
+        "energy": observation.get("energy", 0.0),
+        "partner": observation.get("partner", {}),
+        "episode_id": observation.get("episode_id"),
+        "goal": observation.get("goal"),
+        "rule_revision": observation.get("rule_revision", 0),
+    }
+    text = json.dumps(visible, sort_keys=True, ensure_ascii=False)
+    patches = BytePatchPerception.encode_utf8(
+        [text], device=device, max_patches=max_patches
+    )
+    position = observation.get("position", {})
+    partner = observation.get("partner", {})
+    width = max(1.0, float(observation.get("width", 8)))
+    height = max(1.0, float(observation.get("height", 8)))
+    frame_row = [
+        float(position.get("x", 0)) / width,
+        float(position.get("y", 0)) / height,
+        float(observation.get("energy", 0.0)),
+        float(partner.get("trust", 0.0)),
+        float(observation.get("step", 0)) / 1000.0,
+        float(len(observation.get("objects", []))) / 8.0,
+    ]
+    frames = torch.tensor(
+        [frame_row], dtype=torch.float32, device=device
+    ).unsqueeze(1)
+    frames = frames.expand(-1, patches.shape[1], -1).contiguous()
+    return patches, frames
+
+
+def encode_memory_records(
+    records: list[dict[str, Any]],
+    *,
+    device: torch.device,
+    max_patches: int = 8,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Encode verified SQLite records through the explicit external-memory input."""
+    if not records:
+        return None, None
+    serialized = [
+        {
+            "kind": item["kind"],
+            "subject": item["subject"],
+            "content": item["content"],
+            "confidence": item["confidence"],
+            "coordinates": item["coordinates"],
+        }
+        for item in records[:16]
+    ]
+    text = json.dumps(serialized, sort_keys=True, ensure_ascii=False)
+    patches = BytePatchPerception.encode_utf8(
+        [text], device=device, max_patches=max_patches
+    )
+    first = records[0]
+    coords = first["coordinates"]
+    frame_row = [
+        float(coords[0]), float(coords[1]), float(coords[2]),
+        float(first["confidence"]), min(1.0, float(first["distance"])),
+        1.0 if first["kind"] == "rule" else 0.0,
+    ]
+    frames = torch.tensor(
+        [frame_row], dtype=torch.float32, device=device
+    ).unsqueeze(1)
+    frames = frames.expand(-1, patches.shape[1], -1).contiguous()
+    return patches, frames
+
+
+def _in_scope_rule(
+    record: dict[str, Any],
+    observation: dict[str, Any],
+) -> bool:
+    if record.get("kind") != "rule" or record.get("verified") is not True:
+        return False
+    content = record.get("content", {})
+    if not isinstance(content, dict):
+        return False
+    conditions = content.get("conditions", {})
+    if not isinstance(conditions, dict):
+        return False
+    scope = conditions.get("scope")
+    if scope == "global":
+        return True
+    if scope != "episode":
+        return False
+    if conditions.get("episode_id") != str(observation.get("episode_id", "")):
+        return False
+    revision = int(observation.get("rule_revision", 0))
+    recorded_revision = conditions.get("rule_revision")
+    if recorded_revision is None:
+        return revision == 0
+    return int(recorded_revision) == revision
+
+
+def apply_verified_memory_shield(
+    probabilities: torch.Tensor,
+    records: list[dict[str, Any]],
+    observation: dict[str, Any],
+    *,
+    allowed_actions: Iterable[str] | None = None,
+) -> tuple[torch.Tensor, int]:
+    """Mask only verified, in-scope harmful rules; preserve REST as last resort."""
+    if probabilities.ndim != 2 or probabilities.shape != (1, len(ACTION_NAMES)):
+        raise ValueError("probabilities must have shape [1,8]")
+    if not torch.isfinite(probabilities).all() or (probabilities < 0).any():
+        raise ValueError("action probabilities must be finite and non-negative")
+    original_total = probabilities.sum(dim=-1, keepdim=True)
+    if not bool(original_total.gt(0).all()):
+        raise ValueError("action probabilities must sum to a positive value")
+
+    permitted = set(ACTION_NAMES) if allowed_actions is None else {
+        str(name).upper() for name in allowed_actions
+    }
+    unknown = permitted.difference(ACTION_NAMES)
+    if unknown:
+        raise ValueError(f"unsupported action(s) in allowlist: {sorted(unknown)}")
+    if not permitted:
+        raise ValueError("at least one action must remain in the runtime allowlist")
+
+    allowed = torch.tensor(
+        [[name in permitted for name in ACTION_NAMES]],
+        dtype=probabilities.dtype,
+        device=probabilities.device,
+    )
+    matched_rules = 0
+    visible_objects = observation.get("objects", [])
+    visible_ids = {
+        str(item.get("id"))
+        for item in visible_objects
+        if item.get("id") is not None
+    }
+
+    for record in records:
+        if not _in_scope_rule(record, observation):
+            continue
+        content = record.get("content", {})
+        conditions = content.get("conditions", {})
+        effects = content.get("effects", {})
+        if effects.get("outcome") != "harmful":
+            continue
+        object_id = conditions.get("object_id")
+        if object_id is not None and str(object_id) not in visible_ids:
+            continue
+        distance_band = conditions.get("distance_band")
+        if distance_band:
+            nearest = min(
+                visible_objects,
+                key=lambda item: float(item.get("distance", 1e9)),
+                default=None,
+            )
+            observed_band = (
+                "near" if nearest is not None and float(nearest.get("distance", 1e9)) <= 1.0
+                else "far" if nearest is not None else "unknown"
+            )
+            if observed_band != distance_band:
+                continue
+        forbidden = str(effects.get("forbid_action", "")).upper()
+        action_id = ACTION_TO_ID.get(forbidden)
+        if action_id is not None and bool(allowed[0, action_id]):
+            allowed[0, action_id] = 0.0
+            matched_rules += 1
+
+    masked = probabilities * allowed
+    total = masked.sum(dim=-1, keepdim=True)
+    if not bool(total.gt(0).all()):
+        if not bool(allowed[0, REST_ID]):
+            raise RuntimeError(
+                "verified memory rules and the runtime allowlist block every action, including REST"
+            )
+        masked = torch.zeros_like(probabilities)
+        masked[0, REST_ID] = 1.0
+        total = masked.sum(dim=-1, keepdim=True)
+    return masked / total.clamp_min(1e-8), matched_rules
+
+
+class QixiAgentRuntime:
+    """Stateful action-selection API over a loaded QixiNet2B-compatible model.
+
+    The model remains responsible for latent prediction, cortical reasoning and
+    EFE/affect heads. This host-side adapter handles observation encoding,
+    optional verified SQLite retrieval, action selection and affect continuity.
+    It performs inference only; it does not step or mutate the environment.
+    """
+
+    def __init__(
+        self,
+        model,
+        *,
+        memory_store=None,
+        device: torch.device | str | None = None,
+        rollout_horizon: int = 3,
+        deterministic: bool = True,
+        temperature: float = 1.0,
+        max_patches: int = 8,
+        affect_dt: float = 1.0,
+    ) -> None:
+        self.model = model
+        self.brain = _unwrap_model(model)
+        if device is None:
+            parameter = next(model.parameters(), None)
+            self.device = (
+                parameter.device if parameter is not None
+                else torch.device("cpu")
+            )
+        else:
+            self.device = torch.device(device)
+        if self.device.type == "meta":
+            raise ValueError("QixiAgentRuntime cannot execute a meta-device model")
+        if not 0 <= int(rollout_horizon) <= 5:
+            raise ValueError("rollout_horizon must be in [0,5]")
+        if not math.isfinite(float(temperature)) or float(temperature) <= 0:
+            raise ValueError("temperature must be finite and positive")
+        if int(max_patches) < 1:
+            raise ValueError("max_patches must be positive")
+        if not math.isfinite(float(affect_dt)) or float(affect_dt) < 0:
+            raise ValueError("affect_dt must be finite and non-negative")
+        if not hasattr(self.brain, "d_model"):
+            raise TypeError("model must expose d_model")
+        self.d_model = int(self.brain.d_model)
+        self.memory_store = (
+            memory_store if memory_store is not None
+            else getattr(self.brain, "permanent_store", None)
+        )
+        self.rollout_horizon = int(rollout_horizon)
+        self.deterministic = bool(deterministic)
+        self.temperature = float(temperature)
+        self.max_patches = int(max_patches)
+        self.affect_dt = float(affect_dt)
+        self.affect_state = torch.zeros((1, 7), dtype=torch.float32, device=self.device)
+
+    def reset_episode(self) -> None:
+        """Clear only recurrent affect state; external semantic memory is retained."""
+        self.affect_state.zero_()
+
+    def get_state(self) -> dict[str, Any]:
+        """Return JSON-serializable runtime state for application-managed persistence."""
+        return {
+            "affect_state": self.affect_state.detach().to("cpu").tolist(),
+            "rollout_horizon": self.rollout_horizon,
+            "temperature": self.temperature,
+        }
+
+    def load_state(self, state: dict[str, Any]) -> None:
+        """Restore affect state after validating shape and numeric range."""
+        if not isinstance(state, dict) or "affect_state" not in state:
+            raise ValueError("runtime state must include affect_state")
+        restored = torch.tensor(
+            state["affect_state"], dtype=torch.float32, device=self.device
+        )
+        if restored.shape != (1, 7) or not torch.isfinite(restored).all():
+            raise ValueError("affect_state must be a finite [1,7] array")
+        if (restored.abs() > 1.00001).any():
+            raise ValueError("affect_state channels must be within [-1,1]")
+        self.affect_state = restored
+
+    def _retrieve(self, observation: dict[str, Any]) -> list[dict[str, Any]]:
+        store = self.memory_store
+        if store is None:
+            return []
+        energy = float(observation.get("energy", 0.0))
+        center = (max(-1.0, min(1.0, 2.0 * energy - 1.0)), 0.0, -0.8)
+        rules = store.query_3d_neighborhood(
+            center, radius=1.5, top_k=12, kind="rule"
+        )
+        rules = [
+            item for item in rules
+            if _in_scope_rule(item, observation)
+        ]
+        facts = store.query_3d_neighborhood(
+            center, radius=1.25, top_k=6, kind="fact"
+        )
+        facts = [
+            item for item in facts
+            if item.get("kind") == "fact" and item.get("verified") is True
+        ]
+        return rules[:8] + facts[:8]
+
+    def step(
+        self,
+        observation: dict[str, Any],
+        *,
+        allowed_actions: Iterable[str] | None = None,
+    ) -> dict[str, Any]:
+        """Choose one action from a public environment observation.
+
+        The returned action is a recommendation for the caller to execute;
+        this method never calls environment.step().
+        """
+        patches, frames = encode_agent_observation(
+            observation, device=self.device, max_patches=self.max_patches
+        )
+        records = self._retrieve(observation)
+        memory_patches, memory_frames = encode_memory_records(
+            records, device=self.device, max_patches=self.max_patches
+        )
+        was_training = bool(self.model.training)
+        self.model.eval()
+        try:
+            with torch.inference_mode():
+                outputs = self.model(
+                    patches,
+                    frames,
+                    torch.zeros((1,), dtype=torch.long, device=self.device),
+                    external_memory_byte_patches=memory_patches,
+                    external_memory_frames=memory_frames,
+                    previous_affect=self.affect_state,
+                    affect_dt=self.affect_dt,
+                    rollout_horizon=self.rollout_horizon,
+                )
+                probabilities = outputs["action_probabilities"].float()
+                probabilities, matched_rules = apply_verified_memory_shield(
+                    probabilities,
+                    records,
+                    observation,
+                    allowed_actions=allowed_actions,
+                )
+                if self.temperature != 1.0:
+                    logits = probabilities.clamp_min(1e-12).log() / self.temperature
+                    probabilities = torch.softmax(logits, dim=-1)
+                selected = (
+                    int(probabilities.argmax(dim=-1)[0].item())
+                    if self.deterministic
+                    else int(torch.multinomial(probabilities[0], num_samples=1).item())
+                )
+                affect = outputs["affect"].detach().float()
+                if affect.shape != (1, 7) or not torch.isfinite(affect).all():
+                    raise ValueError("model affect output must be a finite [1,7] tensor")
+                self.affect_state = affect
+                def vector(name: str):
+                    value = outputs.get(name)
+                    return None if value is None else value.detach().float().cpu().reshape(-1).tolist()
+
+                return {
+                    "action": ACTION_NAMES[selected],
+                    "action_id": selected,
+                    "action_probabilities": probabilities[0].detach().cpu().tolist(),
+                    "action_scores": vector("action_scores"),
+                    "expected_free_energy": vector("expected_free_energy"),
+                    "rollout_candidate_efe": vector("rollout_candidate_efe"),
+                    "thought_ticks": int(outputs["thought_ticks"][0].item()),
+                    "certainty": float(outputs["certainty"][0].item()),
+                    "critic_uncertainty": float(outputs["critic_uncertainty"][0].item()),
+                    "affect": self.affect_state[0].detach().cpu().tolist(),
+                    "repair_drive": float(outputs["repair_drive"][0].item()),
+                    "memory_records": len(records),
+                    "matched_harmful_rules": matched_rules,
+                    "rule_revision": int(observation.get("rule_revision", 0)),
+                }
+        finally:
+            if was_training:
+                self.model.train()

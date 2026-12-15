@@ -131,3 +131,12 @@ launching. Its notebook JSON and command wiring are covered by repository CI,
 but the notebook has not been executed against a live Colab TPU session. Users
 must separately verify accelerator availability, memory, training stability
 and checkpoint persistence in their own runtime.
+
+## Reusable inference adapter
+
+`QixiAgentRuntime` wraps a loaded model for observation-to-action inference.
+It performs host-side byte/frame encoding and optional SQLite retrieval,
+applies verified episode/revision-scoped harmful-rule masks and keeps affect
+state between calls. It returns a proposed action; the caller remains
+responsible for environment execution and external safety. Tests use a stub
+model and do not establish task performance or a trained model deployment.

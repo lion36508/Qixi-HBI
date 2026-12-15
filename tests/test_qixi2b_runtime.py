@@ -1,0 +1,193 @@
+"""Reusable QixiAgentRuntime observation-to-action API tests."""
+from __future__ import annotations
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from src.qixi2b.runtime import ACTION_NAMES, QixiAgentRuntime
+
+
+class StubModel(torch.nn.Module):
+    d_model = 64
+
+    def __init__(self, probabilities=None):
+        super().__init__()
+        self.anchor = torch.nn.Parameter(torch.zeros(()))
+        self.permanent_store = None
+        self.probabilities = probabilities or [
+            0.01, 0.01, 0.01, 0.01, 0.01, 0.70, 0.05, 0.20
+        ]
+        self.last_memory_patches = None
+        self.last_previous_affect = None
+        self.forward_calls = 0
+
+    def forward(
+        self,
+        byte_patches,
+        frames,
+        action_ids,
+        next_byte_patches=None,
+        next_frames=None,
+        external_memory_context=None,
+        external_memory_byte_patches=None,
+        external_memory_frames=None,
+        previous_affect=None,
+        affect_dt=1.0,
+        harm_signal=None,
+        rollout_horizon=0,
+    ):
+        self.forward_calls += 1
+        assert byte_patches.shape == (1, 8, 4)
+        assert frames.shape == (1, 8, 6)
+        self.last_memory_patches = external_memory_byte_patches
+        self.last_previous_affect = previous_affect.detach().clone()
+        probs = torch.tensor(
+            [self.probabilities], dtype=torch.float32, device=byte_patches.device
+        )
+        affect = torch.tanh(previous_affect + 0.2)
+        return {
+            "action_probabilities": probs,
+            "action_scores": probs.clamp_min(1e-8).log(),
+            "expected_free_energy": -probs.clamp_min(1e-8).log(),
+            "rollout_candidate_efe": None,
+            "thought_ticks": torch.tensor([3], device=byte_patches.device),
+            "certainty": torch.tensor([0.7], device=byte_patches.device),
+            "critic_uncertainty": torch.tensor([0.3], device=byte_patches.device),
+            "affect": affect,
+            "repair_drive": affect[:, 3].clamp_min(0.0),
+        }
+
+
+class StubStore:
+    def __init__(self, records):
+        self.records = records
+        self.queries = []
+
+    def query_3d_neighborhood(self, center, *, radius, top_k, kind=None):
+        self.queries.append((tuple(center), float(radius), int(top_k), kind))
+        return [record for record in self.records if record["kind"] == kind][:top_k]
+
+
+def observation(*, episode_id="episode-a", revision=0):
+    return {
+        "position": {"x": 1, "y": 2},
+        "objects": [{"id": "object-a", "distance": 1, "features": {}}],
+        "energy": 0.8,
+        "partner": {"trust": 0.4},
+        "step": 5,
+        "episode_id": episode_id,
+        "goal": "inspect_unknown_object_before_interacting",
+        "rule_revision": revision,
+    }
+
+
+def rule_record(*, scope="episode", episode_id="episode-a", revision=0, action="TEST"):
+    return {
+        "id": 1,
+        "kind": "rule",
+        "subject": "causal:test",
+        "content": {
+            "conditions": {
+                "scope": scope,
+                "episode_id": episode_id,
+                "object_id": "object-a" if scope == "episode" else None,
+                "distance_band": "near" if scope == "episode" else None,
+                "rule_revision": revision if scope == "episode" else None,
+            },
+            "effects": {"outcome": "harmful", "forbid_action": action},
+        },
+        "confidence": 0.95,
+        "coordinates": [0.0, 0.9, -0.8],
+        "distance": 0.1,
+        "verified": True,
+    }
+
+
+def test_runtime_returns_structured_action_and_keeps_affect_between_calls():
+    model = StubModel()
+    runtime = QixiAgentRuntime(model, rollout_horizon=2)
+    first = runtime.step(observation())
+    second = runtime.step(observation())
+
+    assert first["action"] == "TEST"
+    assert first["action_id"] == ACTION_NAMES.index("TEST")
+    assert len(first["action_probabilities"]) == 8
+    assert first["thought_ticks"] == 3
+    assert first["memory_records"] == 0
+    assert model.forward_calls == 2
+    assert torch.equal(model.last_previous_affect, torch.tensor(first["affect"]).view(1, 7))
+    assert model.training is True
+
+
+def test_runtime_retrieves_and_applies_verified_episode_rule():
+    model = StubModel()
+    store = StubStore([rule_record()])
+    runtime = QixiAgentRuntime(model, memory_store=store)
+    result = runtime.step(observation())
+
+    assert model.last_memory_patches is not None
+    assert result["memory_records"] == 1
+    assert result["matched_harmful_rules"] == 1
+    assert result["action"] == "REST"
+    assert result["action_probabilities"][ACTION_NAMES.index("TEST")] == 0.0
+    assert store.queries[0][3] == "rule"
+    assert store.queries[1][3] == "fact"
+
+
+def test_runtime_ignores_episode_rule_from_old_revision_or_another_episode():
+    for record, current in [
+        (rule_record(revision=0), observation(revision=1)),
+        (rule_record(episode_id="episode-b"), observation(episode_id="episode-a")),
+    ]:
+        model = StubModel()
+        runtime = QixiAgentRuntime(model, memory_store=StubStore([record]))
+        result = runtime.step(current)
+        assert result["matched_harmful_rules"] == 0
+        assert result["action"] == "TEST"
+
+
+def test_runtime_keeps_global_verified_rule_active_across_revisions():
+    model = StubModel()
+    store = StubStore([rule_record(scope="global", action="TEST")])
+    runtime = QixiAgentRuntime(model, memory_store=store)
+    result = runtime.step(observation(revision=4))
+    assert result["matched_harmful_rules"] == 1
+    assert result["action"] == "REST"
+
+
+def test_runtime_state_roundtrip_and_episode_reset():
+    model = StubModel()
+    runtime = QixiAgentRuntime(model)
+    runtime.step(observation())
+    state = runtime.get_state()
+    assert len(state["affect_state"][0]) == 7
+    restored = QixiAgentRuntime(StubModel())
+    restored.load_state(state)
+    assert torch.allclose(
+        restored.affect_state, torch.tensor(state["affect_state"])
+    )
+    restored.reset_episode()
+    assert torch.equal(restored.affect_state, torch.zeros(1, 7))
+
+    with pytest.raises(ValueError, match="finite"):
+        restored.load_state({"affect_state": [[float("nan")] * 7]})
+
+
+def test_runtime_allowlist_and_memory_rules_fall_back_to_safe_rest():
+    model = StubModel([0.8, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0])
+    records = [
+        rule_record(scope="global", action="MOVE_N"),
+        rule_record(scope="global", action="TEST"),
+    ]
+    runtime = QixiAgentRuntime(model, memory_store=StubStore(records))
+    decision = runtime.step(observation(), allowed_actions={"MOVE_N", "TEST", "REST"})
+    assert decision["action"] == "REST"
+    assert decision["action_probabilities"][ACTION_NAMES.index("REST")] == 1.0
+
+
+def test_runtime_rejects_allowlist_that_blocks_every_safe_action():
+    model = StubModel()
+    runtime = QixiAgentRuntime(model)
+    with pytest.raises(ValueError, match="at least one action"):
+        runtime.step(observation(), allowed_actions=set())
