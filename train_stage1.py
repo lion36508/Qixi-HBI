@@ -1,0 +1,204 @@
+"""Stage-1 JEPA/byte/memory training entrypoint.
+
+Default operation is a meta-device audit only. Real 2B allocation/training requires
+an explicitly provisioned accelerator and --train. This script does not claim
+that a TPU job has run merely because the model fits on the meta device.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
+
+from src.qixi2b.brain import QixiNet2B
+from src.qixi2b.ops_3d_lowbit import BudgetedMLP
+from src.qixi2b.dataset import JsonlTransitionDataset, collate_transitions
+from src.qixi2b.train_utils import (
+    distributed_rank, load_dcp_model_checkpoint, make_synthetic_batch,
+    move_runtime_buffers, resolve_device, save_dcp_model_checkpoint,
+)
+from verify_2b import verify
+
+
+def _wrap_distributed(model, device: torch.device):
+    """Apply the same FSDP2 module hierarchy for TPU and multi-GPU CUDA."""
+    import os
+
+    rank, world_size = distributed_rank()
+    if world_size <= 1:
+        raise RuntimeError("2B training requires a multi-device process group; launch all devices")
+    if not torch.distributed.is_initialized():
+        if device.type == "tpu":
+            missing = [
+                name for name in ("TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES", "WORLD_SIZE")
+                if not os.environ.get(name)
+            ]
+            if missing:
+                raise RuntimeError(
+                    "TorchTPU topology must be initialized before workers start. "
+                    "Run scripts/launch_tpu_stage1.sh (or set): " + ", ".join(missing)
+                )
+            torch.distributed.init_process_group(backend="tpu_dist")
+        elif device.type == "cuda":
+            torch.distributed.init_process_group(backend="nccl")
+        else:
+            raise RuntimeError(f"FSDP2 backend is not configured for device type {device.type!r}")
+
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+    mesh = init_device_mesh(device.type, (world_size,))
+    mixed_precision = MixedPrecisionPolicy(
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        cast_forward_inputs=True,
+    )
+    # Each inner BudgetedStage is invoked with module(...), including when
+    # CorticalThoughtCore advances the refiner one thought tick at a time.
+    # Sharding these small stages separately avoids all-gathering the full 1.116B
+    # refiner as one giant parameter group.
+    for module in model.modules():
+        if isinstance(module, BudgetedMLP):
+            for stage in module.stages:
+                fully_shard(stage, mesh=mesh, mp_policy=mixed_precision)
+
+    # Cortical voxel blocks are also independent nn.Module calls.
+    for stage in model.thought_core.voxel_stages:
+        fully_shard(stage, mesh=mesh, mp_policy=mixed_precision)
+
+    # Parent groups own remaining parameters (tails, bank/router weights and
+    # parameters in other parts that were not assigned to child stage groups).
+    fully_shard(model.thought_core, mesh=mesh, mp_policy=mixed_precision)
+    fully_shard(model, mesh=mesh, mp_policy=mixed_precision)
+    return model
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--backend", choices=["auto", "tpu", "cuda", "cpu"], default="auto")
+    parser.add_argument("--steps", type=int, default=100)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--sequence-length", type=int, default=2)
+    parser.add_argument("--output", default="artifacts/qixi_2b/stage1")
+    parser.add_argument("--resume", default=None,
+                        help="Optional DCP checkpoint directory to resume model and AdamW state.")
+    parser.add_argument("--checkpoint-every", type=int, default=1000)
+    parser.add_argument("--dataset", default=None,
+                        help="Optional JSONL transition dataset; omit only for synthetic wiring smoke batches.")
+    parser.add_argument("--train", action="store_true",
+                        help="Actually allocate the 2B model and run the optimizer.")
+    parser.add_argument("--learning-rate", type=float, default=1e-5)
+    args = parser.parse_args()
+
+    audit = verify()
+    print(json.dumps({"mode": "meta-audit", **audit}, indent=2))
+    if not args.train:
+        print("Meta audit complete. No model weights or optimizer state were allocated.")
+        return 0
+
+    device = resolve_device(args.backend)
+    if device.type == "cpu":
+        raise RuntimeError("Full QIXI-2B training is disabled on CPU; use TPU v5e-8 or a suitable multi-GPU host.")
+    if device.type == "xla":
+        raise RuntimeError("The legacy PyTorch/XLA training path is not wired in this release; use TorchTPU.")
+    if args.steps < 1 or args.checkpoint_every < 1:
+        raise ValueError("--steps and --checkpoint-every must be positive")
+
+    # The full FP32 master parameters are first created on host memory, then sharded.
+    model = QixiNet2B()
+    move_runtime_buffers(model, device)
+    model = _wrap_distributed(model, device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    start_step = 0
+    if args.resume:
+        start_step = load_dcp_model_checkpoint(model, args.resume, optimizer)
+        for group in optimizer.param_groups:
+            group["lr"] = args.learning_rate
+    if start_step >= args.steps:
+        raise ValueError(f"resume checkpoint step {start_step} must be lower than target --steps {args.steps}")
+    rank, world_size = distributed_rank()
+    model.train()
+    loader = None
+    sampler = None
+    iterator = None
+    epoch = 0
+    if args.dataset:
+        dataset = JsonlTransitionDataset(args.dataset, max_patches=args.sequence_length)
+        sampler = DistributedSampler(
+            dataset, num_replicas=world_size, rank=rank, shuffle=True, drop_last=False
+        )
+        loader = DataLoader(
+            dataset, batch_size=args.batch_size, sampler=sampler,
+            collate_fn=collate_transitions, num_workers=0, drop_last=False
+        )
+        epoch = start_step // max(1, len(loader))
+        sampler.set_epoch(epoch)
+        iterator = iter(loader)
+        # Resume at the matching batch position inside the shuffled epoch.
+        batches_to_skip = start_step % max(1, len(loader))
+        for _ in range(batches_to_skip):
+            try:
+                next(iterator)
+            except StopIteration:
+                epoch += 1
+                sampler.set_epoch(epoch)
+                iterator = iter(loader)
+                break
+        if rank == 0:
+            print(json.dumps({"dataset": str(args.dataset), "records": len(dataset),
+                              "batch_size": args.batch_size, "sequence_length": args.sequence_length}))
+
+    last_saved_step = start_step
+    for step in range(start_step + 1, args.steps + 1):
+        if loader is None:
+            batch = make_synthetic_batch(device, args.batch_size, args.sequence_length)
+        else:
+            try:
+                batch = next(iterator)
+            except StopIteration:
+                epoch += 1
+                sampler.set_epoch(epoch)
+                iterator = iter(loader)
+                batch = next(iterator)
+            batch = tuple(tensor.to(device) for tensor in batch)
+        optimizer.zero_grad(set_to_none=True)
+        outputs = model(*batch)
+        jepa_loss = outputs["jepa_loss"]
+        if jepa_loss is None:
+            raise RuntimeError("stage-1 batch must include next-state targets")
+        loss = jepa_loss + 1e-4 * outputs["action_scores"].float().square().mean()
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"non-finite loss at step {step}")
+        loss.backward()
+        optimizer.step()
+        model.world_model.update_target()
+        if step % args.checkpoint_every == 0:
+            checkpoint_path = save_dcp_model_checkpoint(
+                model, args.output, step, optimizer
+            )
+            last_saved_step = step
+            if rank == 0:
+                print(json.dumps({"checkpoint": str(checkpoint_path), "step": step,
+                                  "format": "pytorch-dcp"}))
+        if rank == 0 and (step == 1 or step % 10 == 0):
+            print(json.dumps({"step": step, "loss": float(loss.detach().cpu()),
+                              "world_size": world_size, "device": str(device)}))
+
+    if last_saved_step != args.steps:
+        checkpoint_path = save_dcp_model_checkpoint(
+            model, args.output, args.steps, optimizer
+        )
+        if rank == 0:
+            print(json.dumps({"checkpoint": str(checkpoint_path), "step": args.steps,
+                              "format": "pytorch-dcp"}))
+    if torch.distributed.is_initialized():
+        torch.distributed.barrier()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

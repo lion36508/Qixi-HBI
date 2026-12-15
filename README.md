@@ -90,3 +90,147 @@ filters only calls routed through this prototype; it is not an OS sandbox or a
 security boundary for external systems.
 
 The benchmark is synthetic and should be read with MODEL_CARD.md.
+
+
+## QIXI-2B — direct model assembly
+
+The optional QIXI-2B package is a separate 2.00B-parameter PyTorch assembly.
+It does not replace the lightweight QIXI-HBI simulator, and no pretrained
+weights or trained checkpoint are included.
+
+### Exact model budget
+
+| Module | Declared parameters |
+|---|---:|
+| Byte / 3D-frame perception | 60,000,000 |
+| Action-conditioned JEPA | 240,000,000 |
+| Three-layer memory | 430,000,000 |
+| 24-stage 3D cortical thought core | 1,150,000,000 |
+| Planner / affect | 120,000,000 |
+| **Total** | **2,000,000,000** |
+
+Install the optional assembly dependencies and verify on PyTorch's meta device:
+
+~~~bash
+pip install -r requirements-2b.txt
+python verify_2b.py
+~~~
+
+The audit writes `artifacts/qixi_2b/meta_audit.json`, including a manifest of every parameter tensor and its shape/device. The meta audit creates parameter metadata and checks every module budget and
+selected tensor shapes. It does not allocate the 2B parameter values, run a
+forward pass, benchmark speed, or train the model.
+
+### Build and training entrypoints
+
+~~~bash
+# Install the CPU PyTorch wheel, YAML and NumPy needed by model assembly/packing.
+pip install -r requirements-2b.txt
+
+# Audit only; no parameter storage is allocated.
+python train_stage1.py
+
+# On a provisioned 8-chip Cloud TPU v5e-8 with TorchTPU installed (or a multi-GPU host with NCCL/FSDP2):
+pip install torch_tpu
+bash scripts/launch_tpu_stage1.sh --dataset datasets/qixi2b_transitions.jsonl --steps 1000 --sequence-length 8
+
+# The included sample is synthetic format data, not a training corpus.
+
+# Stage 1 writes PyTorch DCP checkpoint directories (one shared `step-XXXXXXXX` directory, not per-rank `.pt` files). Pass that directory or its parent to stage 2:
+bash scripts/launch_tpu_stage2.sh artifacts/qixi_2b/stage1 --steps 100
+
+# Export a full CPU-offloaded model state from the sharded DCP checkpoint.
+python scripts/torchrun_tpu.py --nproc_per_node=8 export_full_state.py --backend tpu \
+  --checkpoint artifacts/qixi_2b/stage2 --output artifacts/qixi_2b/qixi2b-full-state.pt
+
+# Pack the exported full state dict into 2-bit ternary symbols and measure error.
+python pack_lowbit.py --checkpoint artifacts/qixi_2b/qixi2b-full-state.pt \
+  --output qixi2b-ternary-2bit.pt --verify-roundtrip
+
+# Reconstruct an approximate FP32 state dict (not the original full-precision weights).
+python unpack_lowbit.py --input qixi2b-ternary-2bit.pt \
+  --output qixi2b-dequantized-state.pt --dtype fp32
+~~~
+
+Stage 1 and stage 2 save sharded weights with PyTorch Distributed Checkpoint (DCP); `export_full_state.py` gathers a CPU-offloaded full state on rank 0 for the current packer. The `train_stage1.py` command without `--train` is an audit-only dry run. Stage 1 `--steps` is the target global optimizer step and `--resume` continues from a DCP checkpoint. Stage 2 `--steps` is the number of additional world steps; it restores model and AdamW state from the DCP checkpoint, and restores the matching versioned world-state/reward-baseline JSON sidecar from the stage-two output directory. Keep the DCP checkpoint and its step-matched sidecar together; older sidecars are retained as earlier recovery points. For stage-1 learning, pass a curated JSONL transition file with --dataset; omit it only for synthetic wiring smoke batches. The streaming-indexed dataset format and a tiny synthetic example are documented under datasets/. The launch scripts call the public torch.tpu.distributed.set_tpu_launch_env() API before invoking torchrun with one process per TPU chip. Real TPU training requires a provisioned eight-chip TPU slice, TorchTPU, a compatible distributed runtime, and shared checkpoint storage. The CUDA path uses NCCL/FSDP2 and also requires one process per GPU. The repository CI verifies meta assembly and CPU component tests only; it does not allocate 2B weights or run TPU training.
+
+For new Cloud TPU work, the current PyTorch documentation recommends the
+PyTorch-native TorchTPU backend (torch_tpu); PyTorch/XLA remains a legacy
+compatibility path. A multi-chip v5e-8 contains eight separate 16 GiB HBM
+devices, not one addressable 128 GiB memory pool, and some physical memory is
+reserved by the runtime. Check the active runtime's usable HBM before launch.
+
+### Memory and packed-size accounting
+
+The current meta audit's FSDP2 storage estimate (decimal GB, summed across shards) is:
+- FP32 parameter shards, including the frozen EMA target: 8.00 GB.
+- FP32 Adam moments for 1.920B trainable parameters: 15.36 GB.
+- FP32 gradient buffers for trainable parameters: 7.68 GB.
+- **Persistent subtotal: 31.04 GB**, before activations, temporary all-gathers,
+  communication, compiler workspaces and allocator overhead.
+
+FSDP2 gathers BF16 parameters for compute while retaining FP32 shards for
+optimizer updates. The earlier 35–50 GB activation allowance is an unverified
+planning assumption, not a measurement for this architecture. Therefore
+roughly 66–81 GB aggregate is only a budgeting scenario, not a fit guarantee.
+Physical HBM on an eight-chip v5e-8 is distributed across eight devices; each
+chip has 16 GiB before runtime reservations, not one shared 128 GiB memory pool.
+
+Two-bit symbol packing uses 500 MB of raw payload for 2B ternary values,
+before scales and container metadata. The theoretical entropy floor for a
+perfectly balanced three-symbol alphabet is about 396.24 MB. The supplied
+packer implements simple 2-bit packing, not entropy coding; it does not claim
+a 620 MB measured mobile runtime or prove that the resulting model can run on
+a phone.
+
+See 2b.yaml, MODEL_CARD.md and REFERENCES.md for the declared model
+configuration, limitations and current TPU/PyTorch documentation.
+
+
+### External 3D semantic memory and honest prototype limits
+
+QIXI-2B has a separate SQLite semantic store in src/qixi2b/permanent_memory.py.
+It stores lossless JSON records, SHA-256 integrity digests and coordinates
+(mx,my,mz) for stakes, certainty and domain. The NetworkX in-memory mirror is
+capped at 4,096 recent nodes by default; SQLite remains the lossless source of
+truth. QixiNet2B exposes connect_permanent_memory, write_permanent_fact,
+write_permanent_rule, retrieve_permanent_memory and encode_permanent_context.
+Stage 2 queries the top local records before each action, converts those records
+into byte patches and reference frames, and passes them into the memory path
+inside the model forward. Each worker has a separate SQLite file to avoid
+concurrent local-file writes. The database is not included in the neural state_dict.
+
+This is a research assembly, not an optimized neuromorphic implementation:
+- The 1.15B thought-core budget includes about 1.116B parameters in a dense
+  residual refiner MLP. The 24 cortical stages also have a small local 3D
+  Conv3d/cross-mask path and 666 white-matter shortcuts per stage; most
+  thought-core parameters are not sparse spatial edges.
+- ternary_ste gives ternary forward weight values, but training still calls
+  dense PyTorch linear/Conv3d operators. There is no custom zero-multiply
+  kernel or measured sparse hardware speedup yet.
+- The packer stores four ternary symbols per byte (2 bits/symbol). The claimed
+  1.585-bit entropy floor is only a theoretical information bound; no
+  entropy-coded runtime has been built. unpack_lowbit.py reconstructs an
+  approximate dequantized FP32/BF16 state dict from this 2-bit archive.
+- The external SQLite store is separate from the weights. Stage 2 performs the
+  database query in host Python before the forward pass and passes the retrieved
+  byte/frame context into the model. The SQLite query itself is not part of a
+  compiled TPU graph.
+- FisherConsolidator uses CPU BF16 anchors and a per-tensor Fisher scalar.
+  This is a memory-bounded EWC approximation, not a full diagonal Fisher matrix.
+
+
+### Explicit 3D functional-zone wiring
+
+Each cortical voxel stage carries non-trainable boolean masks for the sensory
+face (Z=0..1), reasoning core (X=2..5, Z=2..5), planner/affect side lobes
+(X=0..1 and X=6..7), and memory interface face (Z=6..7). The masks overlap
+where the blueprint's side lobes and memory face intersect. Retrieved SQLite
+context is injected through the memory-face mask on the first cortical stage;
+it is not flattened into the ordinary latent working-state pathway.
+
+
+TorchTPU launch note: the repository wrapper at scripts/torchrun_tpu.py calls
+torch.tpu.distributed.set_tpu_launch_env() before delegating to
+torch.distributed.run. Plain torchrun alone does not configure TPU slice
+topology/worker environment. See the current PyTorch TorchTPU and Hugging Face
+TPU launch documentation linked in REFERENCES.md.

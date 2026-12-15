@@ -67,3 +67,43 @@ runtime. Public Space deployers should inspect their own hosting and logging set
 ## Research
 
 See REFERENCES.md. No upstream model weights or source trees are redistributed.
+
+
+## QIXI-2B assembly status
+
+QIXI-2B is a separately budgeted architecture assembly with five declared
+parameter groups summing to 2,000,000,000. Run python verify_2b.py after
+installing requirements-2b.txt to audit the declared shapes and counts on the
+PyTorch meta device.
+
+A successful meta audit is not a materialized checkpoint, functional forward
+benchmark, convergence result or trained model. No 2B training run, accelerator
+smoke test, packed mobile inference test or downstream task evaluation is
+claimed in this repository release.
+
+The stage-1 script accepts a streaming-indexed JSONL transition corpus; synthetic sequence batches are used only when no dataset is supplied. The included sample file is synthetic schema documentation, not a research-quality training corpus. Real training requires a separately curated corpus, a provisioned multi-chip accelerator, validated FSDP2/TorchTPU configuration, checkpoint recovery, and measured memory/throughput experiments. The training memory budget in README.md is arithmetic plus an explicit activation-overhead assumption; it is not measured HBM usage.
+
+The 2-bit packer stores four ternary symbols per byte, and unpack_lowbit.py
+can reconstruct an approximate FP32/BF16 state dict. It is not entropy-coded
+1.585-bit quantization and does not imply a 620 MB deployed runtime.
+
+
+## 3D cortex, ternary math and external memory limitations
+
+The thought-core budget contains a large dense residual refiner MLP in addition
+to the 24 small 3D cortical stages. The lattice's local and long-range edges
+are sparse, but the overall 1.15B thought-core parameter set is not 95% sparse.
+Ternary STE quantization constrains forward weight values to {-1,0,+1}, but
+ordinary dense PyTorch operators are still used in training; no zero-multiply
+hardware speedup or measured battery saving is claimed.
+
+The optional SQLite semantic memory stores external records with SHA-256
+checks and 3D coordinates. Stage 2 queries the database in host Python on each
+world step and injects retrieved records through byte/frame inputs. Each worker
+stores its own SQLite file; records are not automatically merged between
+workers. Retrieval is not part of a compiled TPU graph. The store is decoupled
+from the neural state dict and the in-memory NetworkX mirror is bounded.
+
+The sleep helper uses CPU-offloaded BF16 anchors and one Fisher scalar per
+parameter tensor. It is an approximate, memory-bounded EWC mechanism rather
+than a full per-weight diagonal Fisher implementation.

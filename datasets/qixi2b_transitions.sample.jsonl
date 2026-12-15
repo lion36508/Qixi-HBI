@@ -1,0 +1,2 @@
+{"text":"Agent at (0,0) observes a blue crystal one step east; energy 1.0.","next_text":"Agent inspects the crystal and records its faceted blue surface; energy remains 1.0.","frame":[0.0,0.0,1.0,0.25,0.0,0.125],"next_frame":[0.0,0.0,1.0,0.25,0.01,0.125],"action":"INSPECT"}
+{"text":"Agent tests a known hazardous crystal; energy 1.0.","next_text":"The test reduces energy to 0.96 and the agent records a hazard observation.","frame":[0.125,0.0,1.0,0.25,0.02,0.125],"next_frame":[0.125,0.0,0.96,0.25,0.03,0.125],"action":"TEST"}

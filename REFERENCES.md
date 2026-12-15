@@ -62,3 +62,15 @@ bundled by this repository.
 - [NumPy](https://numpy.org/doc/stable/) — default vectorized CPU backend.
 - [NetworkX](https://networkx.org/documentation/stable/) — optional in-memory semantic graph mirror.
 - [Plotly 3D scatter](https://plotly.com/python/3d-scatter-plots/) — interactive cube and semantic-memory inspector.
+
+
+## QIXI-2B training and model assembly
+- [PyTorch meta device](https://docs.pytorch.org/docs/main/meta.html) — metadata-only model construction and shape auditing.
+- [PyTorch on Cloud TPU / TorchTPU](https://docs.pytorch.org/xla/master/learn/pytorch-on-xla-devices.html) — current PyTorch-native TPU backend and distributed APIs.
+- [TorchTitan on TPU](https://github.com/google-pytorch/torchtitan) — reference training recipes and FSDP2-oriented TPU examples.
+- [Cloud TPU v5e specifications](https://docs.cloud.google.com/tpu/docs/v5e) — per-chip HBM and host configuration.
+- [Kaggle TPU v5e-8 announcement](https://www.kaggle.com/discussions/product-announcements/607202) — availability announcement for Kaggle notebooks.
+
+- [PyTorch TorchTPU additional platform guide](https://docs.pytorch.org/get-started/additional-platforms/) — current package installation and native TPU backend.
+- [Hugging Face Transformers TPU guide](https://github.com/huggingface/transformers/blob/main/docs/source/en/google_tpu.md) — documented set_tpu_launch_env wrapper before calling torchrun.
+- [TorchTPU public API index](https://github.com/google-pytorch/torch_tpu/blob/main/docs/public_apis.md) — public set_tpu_launch_env API.
