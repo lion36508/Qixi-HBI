@@ -8,6 +8,7 @@ torch = pytest.importorskip("torch")
 
 from src.qixi2b.dataset import JsonlTransitionDataset, collate_transitions
 from validate_qixi2b_dataset import validate_dataset
+from train_stage1 import require_training_data_source
 
 
 def test_jsonl_dataset_encodes_byte_patches_and_frames(tmp_path):
@@ -94,3 +95,11 @@ def test_dataset_rejects_non_string_observations_and_non_object_rows(tmp_path):
     path.write_text(json.dumps(["not", "an", "object"]) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="JSON object"):
         JsonlTransitionDataset(path, max_patches=4)[0]
+
+
+
+def test_stage1_requires_dataset_or_explicit_synthetic_opt_in():
+    with pytest.raises(ValueError, match="--dataset"):
+        require_training_data_source(None, allow_synthetic_data=False)
+    require_training_data_source(None, allow_synthetic_data=True)
+    require_training_data_source("curated.jsonl", allow_synthetic_data=False)
