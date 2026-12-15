@@ -46,7 +46,7 @@ def test_dataset_validator_reports_hash_action_coverage_and_schema_only_status(t
         {**base, "action": 6},
     ]
     path.write_text(
-        "".join(json.dumps(record) + "\\n" for record in records),
+        "".join(json.dumps(record) + "\n" for record in records),
         encoding="utf-8",
     )
 
@@ -72,7 +72,7 @@ def test_dataset_rejects_noncanonical_action_values(tmp_path, action):
         "next_frame": [0.1] * 6,
         "action": action,
     }
-    path.write_text(json.dumps(record) + "\\n", encoding="utf-8")
+    path.write_text(json.dumps(record) + "\n", encoding="utf-8")
     dataset = JsonlTransitionDataset(path, max_patches=4)
     with pytest.raises(ValueError, match="action|unsupported"):
         dataset[0]
@@ -87,10 +87,10 @@ def test_dataset_rejects_non_string_observations_and_non_object_rows(tmp_path):
         "next_frame": [0.1] * 6,
         "action": "MOVE_E",
     }
-    path.write_text(json.dumps(record) + "\\n", encoding="utf-8")
+    path.write_text(json.dumps(record) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="must be a string"):
         JsonlTransitionDataset(path, max_patches=4)[0]
 
-    path.write_text(json.dumps(["not", "an", "object"]) + "\\n", encoding="utf-8")
+    path.write_text(json.dumps(["not", "an", "object"]) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="JSON object"):
         JsonlTransitionDataset(path, max_patches=4)[0]
