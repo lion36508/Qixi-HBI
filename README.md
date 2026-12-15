@@ -152,15 +152,19 @@ reserved by the runtime. Check the active runtime's usable HBM before launch.
 
 ### Memory and packed-size accounting
 
-For 2B parameters, the simple decimal storage arithmetic is:
-- BF16 weights: 4 GB.
-- FP32 master weights: 8 GB.
-- Two FP32 Adam moments: 16 GB.
-- BF16 gradients: 4 GB.
-- Persistent training-state subtotal: 32 GB, before activations, temporary
-  buffers, communication and compiler overhead.
+The current meta audit's FSDP2 storage estimate (decimal GB, summed across shards) is:
+- FP32 parameter shards, including the frozen EMA target: 8.00 GB.
+- FP32 Adam moments for 1.920B trainable parameters: 15.36 GB.
+- FP32 gradient buffers for trainable parameters: 7.68 GB.
+- **Persistent subtotal: 31.04 GB**, before activations, temporary all-gathers,
+  communication, compiler workspaces and allocator overhead.
 
-The meta audit estimates about 31.04 GB for FP32 parameter shards plus FP32 Adam moments and gradient buffers, before activation memory; the frozen EMA target encoder has no optimizer/gradient state. The FSDP2 policy uses BF16 gathered parameters during compute but keeps FP32 shards. An extra 35–50 GB for activations is an unverified planning assumption, not a measurement for this architecture. Therefore 67–82 GB is only an initial budgeting scenario, not a fit guarantee.
+FSDP2 gathers BF16 parameters for compute while retaining FP32 shards for
+optimizer updates. The earlier 35–50 GB activation allowance is an unverified
+planning assumption, not a measurement for this architecture. Therefore
+roughly 66–81 GB aggregate is only a budgeting scenario, not a fit guarantee.
+Physical HBM on an eight-chip v5e-8 is distributed across eight devices; each
+chip has 16 GiB before runtime reservations, not one shared 128 GiB memory pool.
 
 Two-bit symbol packing uses 500 MB of raw payload for 2B ternary values,
 before scales and container metadata. The theoretical entropy floor for a
