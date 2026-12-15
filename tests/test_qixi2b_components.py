@@ -204,3 +204,18 @@ def test_stage2_action_names_use_the_same_order_as_planner_allowlist():
 
     assert STAGE2_ACTION_NAMES == ACTION_NAMES
     assert tuple(HardSafetyShield.ACTIONS) == ACTION_NAMES
+
+
+def test_world_jepa_uses_mean_action_embedding_when_action_is_not_selected():
+    from src.qixi2b.actions import ACTION_NAMES
+    from src.qixi2b.world_jepa import WorldJEPA
+    torch.manual_seed(17)
+    model=WorldJEPA(d_model=64,budget=10_000)
+    latent=torch.randn(2,3,64)
+    with torch.no_grad():
+        online=model.online_encoder(latent)
+        neutral=model.action_embedding.weight[:len(ACTION_NAMES)].mean(0)
+        expected=model.predictor(online+neutral.view(1,1,64).expand(2,3,64))
+        actual=model(latent,None)["prediction"]
+    assert torch.allclose(actual,expected)
+    assert torch.isfinite(actual).all()

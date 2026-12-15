@@ -144,7 +144,7 @@ class QixiNet2B(nn.Module):
                 for name, module in modules.items()}
 
     def forward(self, byte_patches: torch.Tensor, frames: torch.Tensor,
-                action_ids: torch.Tensor,
+                action_ids: torch.Tensor | None = None,
                 next_byte_patches: torch.Tensor | None = None,
                 next_frames: torch.Tensor | None = None,
                 external_memory_context: torch.Tensor | None = None,

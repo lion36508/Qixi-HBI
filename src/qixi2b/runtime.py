@@ -11,6 +11,23 @@ from .actions import ACTION_NAMES, ACTION_TO_ID, REST_ID
 from .perception_io import BytePatchPerception
 
 
+def _bounded_integer(value: Any, name: str, *, minimum: int,
+                     maximum: int | None = None) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be an integer >= {minimum}") from exc
+    if (
+        not math.isfinite(numeric) or not numeric.is_integer()
+        or numeric < minimum or (maximum is not None and numeric > maximum)
+    ):
+        upper = f" and <= {maximum}" if maximum is not None else ""
+        raise ValueError(f"{name} must be an integer >= {minimum}{upper}")
+    return int(numeric)
+
+
 def _unwrap_model(model):
     """Unwrap DDP/FSDP module proxies without assuming a particular wrapper."""
     current = model
@@ -269,14 +286,24 @@ class QixiAgentRuntime:
             self.device = torch.device(device)
         if self.device.type == "meta":
             raise ValueError("QixiAgentRuntime cannot execute a meta-device model")
-        if not 0 <= int(rollout_horizon) <= 5:
-            raise ValueError("rollout_horizon must be in [0,5]")
-        if not math.isfinite(float(temperature)) or float(temperature) <= 0:
+        rollout_horizon = _bounded_integer(rollout_horizon,"rollout_horizon",minimum=0,maximum=5)
+        try:
+            if isinstance(temperature,bool): raise ValueError
+            temperature=float(temperature)
+        except (TypeError,ValueError) as exc:
+            raise ValueError("temperature must be finite and positive") from exc
+        if not math.isfinite(temperature) or temperature<=0:
             raise ValueError("temperature must be finite and positive")
-        if int(max_patches) < 1:
-            raise ValueError("max_patches must be positive")
-        if not math.isfinite(float(affect_dt)) or float(affect_dt) < 0:
+        max_patches=_bounded_integer(max_patches,"max_patches",minimum=1,maximum=64)
+        try:
+            if isinstance(affect_dt,bool): raise ValueError
+            affect_dt=float(affect_dt)
+        except (TypeError,ValueError) as exc:
+            raise ValueError("affect_dt must be finite and non-negative") from exc
+        if not math.isfinite(affect_dt) or affect_dt<0:
             raise ValueError("affect_dt must be finite and non-negative")
+        if not isinstance(deterministic,bool):
+            raise ValueError("deterministic must be a boolean")
         if not hasattr(self.brain, "d_model"):
             raise TypeError("model must expose d_model")
         self.d_model = int(self.brain.d_model)
@@ -284,11 +311,11 @@ class QixiAgentRuntime:
             memory_store if memory_store is not None
             else getattr(self.brain, "permanent_store", None)
         )
-        self.rollout_horizon = int(rollout_horizon)
-        self.deterministic = bool(deterministic)
-        self.temperature = float(temperature)
-        self.max_patches = int(max_patches)
-        self.affect_dt = float(affect_dt)
+        self.rollout_horizon = rollout_horizon
+        self.deterministic = deterministic
+        self.temperature = temperature
+        self.max_patches = max_patches
+        self.affect_dt = affect_dt
         self.affect_state = torch.zeros((1, 7), dtype=torch.float32, device=self.device)
 
     def reset_episode(self) -> None:
@@ -296,50 +323,52 @@ class QixiAgentRuntime:
         self.affect_state.zero_()
 
     def get_state(self) -> dict[str, Any]:
-        """Return JSON-serializable runtime state for application-managed persistence."""
+        """Return all mutable runtime policy settings for host persistence."""
         return {
             "affect_state": self.affect_state.detach().to("cpu").tolist(),
             "rollout_horizon": self.rollout_horizon,
             "temperature": self.temperature,
+            "deterministic": self.deterministic,
+            "affect_dt": self.affect_dt,
+            "max_patches": self.max_patches,
         }
 
     def load_state(self, state: dict[str, Any]) -> None:
-        """Restore affect and runtime settings atomically after validation."""
+        """Restore state atomically after validating the complete configuration."""
         if not isinstance(state, dict) or "affect_state" not in state:
             raise ValueError("runtime state must include affect_state")
-        restored = torch.tensor(
-            state["affect_state"], dtype=torch.float32, device=self.device
-        )
-        if restored.shape != (1, 7) or not torch.isfinite(restored).all():
+        affect = torch.tensor(state["affect_state"],dtype=torch.float32,device=self.device)
+        if affect.shape != (1,7) or not torch.isfinite(affect).all():
             raise ValueError("affect_state must be a finite [1,7] array")
-        if (restored.abs() > 1.00001).any():
+        if (affect.abs()>1.00001).any():
             raise ValueError("affect_state channels must be within [-1,1]")
-
-        raw_horizon = state.get("rollout_horizon", self.rollout_horizon)
-        if isinstance(raw_horizon, bool):
-            raise ValueError("rollout_horizon must be an integer in [0,5]")
-        try:
-            horizon_number = float(raw_horizon)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("rollout_horizon must be an integer in [0,5]") from exc
-        if (
-            not math.isfinite(horizon_number)
-            or not horizon_number.is_integer()
-            or not 0 <= int(horizon_number) <= 5
-        ):
-            raise ValueError("rollout_horizon must be an integer in [0,5]")
-
-        try:
-            restored_temperature = float(state.get("temperature", self.temperature))
-        except (TypeError, ValueError) as exc:
+        horizon=_bounded_integer(state.get("rollout_horizon",self.rollout_horizon),
+                                 "rollout_horizon",minimum=0,maximum=5)
+        raw_temp=state.get("temperature",self.temperature)
+        if isinstance(raw_temp,bool): raise ValueError("temperature must be finite and positive")
+        try: temperature=float(raw_temp)
+        except (TypeError,ValueError) as exc:
             raise ValueError("temperature must be finite and positive") from exc
-        if not math.isfinite(restored_temperature) or restored_temperature <= 0:
+        if not math.isfinite(temperature) or temperature<=0:
             raise ValueError("temperature must be finite and positive")
-
-        # Update all fields only after every incoming value has been validated.
-        self.affect_state = restored
-        self.rollout_horizon = int(horizon_number)
-        self.temperature = restored_temperature
+        deterministic=state.get("deterministic",self.deterministic)
+        if not isinstance(deterministic,bool):
+            raise ValueError("deterministic must be a boolean")
+        raw_dt=state.get("affect_dt",self.affect_dt)
+        if isinstance(raw_dt,bool): raise ValueError("affect_dt must be finite and non-negative")
+        try: affect_dt=float(raw_dt)
+        except (TypeError,ValueError) as exc:
+            raise ValueError("affect_dt must be finite and non-negative") from exc
+        if not math.isfinite(affect_dt) or affect_dt<0:
+            raise ValueError("affect_dt must be finite and non-negative")
+        max_patches=_bounded_integer(state.get("max_patches",self.max_patches),
+                                     "max_patches",minimum=1,maximum=64)
+        self.affect_state=affect
+        self.rollout_horizon=horizon
+        self.temperature=temperature
+        self.deterministic=deterministic
+        self.affect_dt=affect_dt
+        self.max_patches=max_patches
 
     def _retrieve(self, observation: dict[str, Any]) -> list[dict[str, Any]]:
         return retrieve_verified_memory(self.memory_store, observation)
@@ -370,7 +399,7 @@ class QixiAgentRuntime:
                 outputs = self.model(
                     patches,
                     frames,
-                    torch.zeros((1,), dtype=torch.long, device=self.device),
+                    None,
                     external_memory_byte_patches=memory_patches,
                     external_memory_frames=memory_frames,
                     previous_affect=self.affect_state,
@@ -384,6 +413,14 @@ class QixiAgentRuntime:
                     rollout_horizon=self.rollout_horizon,
                 )
                 probabilities = outputs["action_probabilities"].float()
+                if (
+                    not torch.isfinite(probabilities).all()
+                    or (probabilities < 0).any()
+                    or not bool(probabilities.sum(dim=-1).gt(0).all())
+                ):
+                    raise ValueError(
+                        "model action probabilities must be finite, non-negative and have positive mass"
+                    )
                 # Temperature precedes hard masks; otherwise clamping masked
                 # zeros before log-softmax would reintroduce forbidden actions.
                 if self.temperature != 1.0:

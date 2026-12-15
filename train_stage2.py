@@ -315,7 +315,7 @@ def main() -> int:
                 last_event = current_observation.get("last_event", {})
                 policy = model(
                     current_patches, current_frames,
-                    torch.zeros((1,), dtype=torch.long, device=device),
+                    None,
                     external_memory_byte_patches=memory_patches,
                     external_memory_frames=memory_frames,
                     previous_affect=affect_state,

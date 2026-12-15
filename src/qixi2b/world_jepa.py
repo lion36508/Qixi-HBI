@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .actions import ACTION_NAMES
 from .ops_3d_lowbit import BudgetedMLP
 
 
@@ -33,12 +34,19 @@ class WorldJEPA(nn.Module):
         for parameter in self.target_encoder.parameters():
             parameter.requires_grad_(False)
 
-    def forward(self, latent: torch.Tensor, action_ids: torch.Tensor,
+    def forward(self, latent: torch.Tensor, action_ids: torch.Tensor | None,
                 next_latent: torch.Tensor | None = None) -> dict[str, torch.Tensor | None]:
         online = self.online_encoder(latent)
-        action = self.action_embedding(action_ids.long().clamp(0, 63))
-        if action.ndim == 2:
-            action = action.unsqueeze(1)
+        if action_ids is None:
+            # Before policy selection, use a neutral expectation across actions.
+            action = self.action_embedding.weight[:len(ACTION_NAMES)].mean(dim=0)
+            action = action.view(1, 1, self.d_model).expand(
+                latent.shape[0], latent.shape[1], -1
+            )
+        else:
+            action = self.action_embedding(action_ids.long().clamp(0, 63))
+            if action.ndim == 2:
+                action = action.unsqueeze(1)
         prediction = self.predictor(online + action)
         target, loss = None, None
         if next_latent is not None:

@@ -19,6 +19,8 @@ class StubModel(torch.nn.Module):
             0.01, 0.01, 0.01, 0.01, 0.01, 0.70, 0.05, 0.20
         ]
         self.last_memory_patches = None
+        self.last_action_ids = "not-called"
+        self.last_patch_shape = None
         self.last_previous_affect = None
         self.last_harm_signal = None
         self.last_prosocial_signal = None
@@ -41,8 +43,11 @@ class StubModel(torch.nn.Module):
         rollout_horizon=0,
     ):
         self.forward_calls += 1
-        assert byte_patches.shape == (1, 8, 4)
-        assert frames.shape == (1, 8, 6)
+        assert byte_patches.ndim == 3 and byte_patches.shape[0] == 1
+        assert byte_patches.shape[-1] == 4
+        assert frames.shape == (*byte_patches.shape[:2],6)
+        self.last_patch_shape = tuple(byte_patches.shape)
+        self.last_action_ids = action_ids
         self.last_memory_patches = external_memory_byte_patches
         self.last_previous_affect = previous_affect.detach().clone()
         self.last_harm_signal = harm_signal
@@ -118,6 +123,7 @@ def test_runtime_returns_structured_action_and_keeps_affect_between_calls():
 
     assert first["action"] == "TEST"
     assert first["action_id"] == ACTION_NAMES.index("TEST")
+    assert model.last_action_ids is None
     assert len(first["action_probabilities"]) == 8
     assert first["thought_ticks"] == 3
     assert first["memory_records"] == 0
@@ -164,19 +170,25 @@ def test_runtime_keeps_global_verified_rule_active_across_revisions():
 
 def test_runtime_state_roundtrip_and_episode_reset():
     model = StubModel()
-    runtime = QixiAgentRuntime(model, rollout_horizon=4, temperature=0.75)
+    runtime = QixiAgentRuntime(model,rollout_horizon=4,temperature=0.75,
+                               deterministic=False,affect_dt=2.5,max_patches=12)
     runtime.step(observation())
     state = runtime.get_state()
     assert len(state["affect_state"][0]) == 7
-    restored = QixiAgentRuntime(
-        StubModel(), rollout_horizon=0, temperature=2.0
-    )
+    restored_model=StubModel()
+    restored=QixiAgentRuntime(restored_model,rollout_horizon=0,temperature=2.0,
+                              deterministic=True,affect_dt=1.0,max_patches=8)
     restored.load_state(state)
     assert torch.allclose(
         restored.affect_state, torch.tensor(state["affect_state"])
     )
     assert restored.rollout_horizon == 4
     assert restored.temperature == pytest.approx(0.75)
+    assert restored.deterministic is False
+    assert restored.affect_dt == pytest.approx(2.5)
+    assert restored.max_patches == 12
+    restored.step(observation())
+    assert restored_model.last_patch_shape == (1,12,4)
     restored.reset_episode()
     assert torch.equal(restored.affect_state, torch.zeros(1, 7))
 
@@ -247,10 +259,15 @@ def test_runtime_load_state_rejects_invalid_settings_without_partial_update():
     )
     before = runtime.get_state()
     invalid_states = [
-        {**before, "rollout_horizon": 6},
-        {**before, "rollout_horizon": 1.5},
-        {**before, "temperature": 0.0},
-        {**before, "temperature": float("nan")},
+        {**before,"rollout_horizon":6},
+        {**before,"rollout_horizon":1.5},
+        {**before,"temperature":0.0},
+        {**before,"temperature":float("nan")},
+        {**before,"deterministic":"false"},
+        {**before,"affect_dt":-1.0},
+        {**before,"affect_dt":float("nan")},
+        {**before,"max_patches":0},
+        {**before,"max_patches":65},
     ]
     for state in invalid_states:
         with pytest.raises(ValueError):
@@ -258,6 +275,9 @@ def test_runtime_load_state_rejects_invalid_settings_without_partial_update():
         after = runtime.get_state()
         assert after["rollout_horizon"] == before["rollout_horizon"]
         assert after["temperature"] == before["temperature"]
+        assert after["deterministic"] == before["deterministic"]
+        assert after["affect_dt"] == before["affect_dt"]
+        assert after["max_patches"] == before["max_patches"]
         assert after["affect_state"] == before["affect_state"]
 
 
@@ -281,3 +301,19 @@ def test_runtime_applies_previous_world_feedback_to_cross_channel_affect():
     assert model.last_harm_signal == 0.0
     assert model.last_prosocial_signal == 1.0
     assert len(result["affect"]) == 7
+
+
+def test_runtime_rejects_fractional_or_oversized_constructor_settings():
+    with pytest.raises(ValueError,match="rollout_horizon"):
+        QixiAgentRuntime(StubModel(),rollout_horizon=1.5)
+    with pytest.raises(ValueError,match="max_patches"):
+        QixiAgentRuntime(StubModel(),max_patches=65)
+    with pytest.raises(ValueError,match="deterministic"):
+        QixiAgentRuntime(StubModel(),deterministic="false")
+
+
+def test_runtime_rejects_zero_policy_mass_before_temperature():
+    model=StubModel([0.0]*8)
+    runtime=QixiAgentRuntime(model,temperature=2.0)
+    with pytest.raises(ValueError,match="positive mass"):
+        runtime.step(observation())
