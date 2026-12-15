@@ -145,10 +145,19 @@ class CorticalVoxelStage(nn.Module):
 
 class CorticalThoughtCore(nn.Module):
     def __init__(self, d_model: int = 2048, budget: int = 1_150_000_000,
-                 stages: int = 24, sparse_banks: int = 8, top_k: int = 2) -> None:
+                 stages: int = 24, sparse_banks: int = 8, top_k: int = 2,
+                 min_thought_ticks: int = 1, max_thought_ticks: int = 16,
+                 certainty_target: float = 0.75) -> None:
         super().__init__()
         self.d_model, self.stages = int(d_model), int(stages)
         self.sparse_banks, self.top_k = int(sparse_banks), int(top_k)
+        self.min_thought_ticks = int(min_thought_ticks)
+        self.max_thought_ticks = int(max_thought_ticks)
+        self.certainty_target = float(certainty_target)
+        if not (1 <= self.min_thought_ticks <= self.max_thought_ticks <= 16):
+            raise ValueError("thought ticks must satisfy 1 <= min <= max <= 16")
+        if not 0.0 <= self.certainty_target <= 1.0:
+            raise ValueError("certainty_target must be in [0,1]")
         self.voxel_stages = nn.ModuleList(CorticalVoxelStage() for _ in range(self.stages))
         self.router = nn.Linear(self.d_model, self.sparse_banks, bias=True)
         self.bank_weights = nn.Parameter(
@@ -171,18 +180,54 @@ class CorticalThoughtCore(nn.Module):
                 x, memory_context if index == 0 else None
             )
             x = self.refiner.forward_stage(index, x)
-        pooled = x.mean(dim=1)
-        scores = self.router(pooled)
-        selected = torch.topk(scores, k=self.top_k, dim=-1).indices
-        selected_weights = self.bank_weights.index_select(0, selected.reshape(-1))
-        selected_weights = selected_weights.reshape(
-            x.shape[0], self.top_k, self.d_model, self.d_model
+        # Recurrent cortical-bank feedback supplies 1..16 adaptive internal
+        # thought ticks after the 24-stage 3D cortical pass. Each batch member
+        # freezes independently once its router certainty reaches the target.
+        halted_at = torch.zeros(x.shape[0], dtype=torch.long, device=x.device)
+        selected = torch.zeros(
+            (x.shape[0], self.top_k), dtype=torch.long, device=x.device
         )
-        ternary_weights = ternary_ste(selected_weights).to(dtype=x.dtype)
-        bank_states = torch.einsum("btd,bkdo->bkto", x, ternary_weights)
-        x = x + bank_states.mean(dim=1) * (1.0 / math.sqrt(self.top_k))
-        probs = torch.softmax(scores.float(), dim=-1).clamp_min(1e-9)
-        entropy = -(probs * probs.log()).sum(dim=-1)
-        certainty = 1.0 - entropy / math.log(self.sparse_banks)
-        return {"thought": x, "bank_scores": scores, "selected_banks": selected,
-                "certainty": certainty}
+        certainty = torch.zeros(x.shape[0], dtype=torch.float32, device=x.device)
+        scores = torch.zeros(
+            (x.shape[0], self.sparse_banks), dtype=x.dtype, device=x.device
+        )
+        for tick in range(self.max_thought_ticks):
+            pooled = x.mean(dim=1)
+            scores = self.router(pooled)
+            selected = torch.topk(scores, k=self.top_k, dim=-1).indices
+            selected_weights = self.bank_weights.index_select(0, selected.reshape(-1))
+            selected_weights = selected_weights.reshape(
+                x.shape[0], self.top_k, self.d_model, self.d_model
+            )
+            ternary_weights = ternary_ste(selected_weights).to(dtype=x.dtype)
+            bank_states = torch.einsum("btd,bkdo->bkto", x, ternary_weights)
+            update = bank_states.mean(dim=1) / math.sqrt(self.top_k * self.d_model)
+            active = halted_at.eq(0)
+            x = x + torch.where(active[:, None, None], update, torch.zeros_like(update))
+
+            scores = self.router(x.mean(dim=1))
+            probs = torch.softmax(scores.float(), dim=-1).clamp_min(1e-9)
+            entropy = -(probs * probs.log()).sum(dim=-1)
+            certainty = (1.0 - entropy / math.log(self.sparse_banks)).clamp(0.0, 1.0)
+            newly_halted = active & certainty.detach().ge(self.certainty_target)
+            if tick + 1 >= self.min_thought_ticks:
+                halted_at = torch.where(
+                    newly_halted, torch.full_like(halted_at, tick + 1), halted_at
+                )
+            if tick + 1 >= self.min_thought_ticks and bool(halted_at.gt(0).all()):
+                break
+
+        thought_ticks = torch.where(
+            halted_at.gt(0), halted_at,
+            torch.full_like(halted_at, self.max_thought_ticks),
+        )
+        critic_uncertainty = 1.0 - certainty
+        return {
+            "thought": x,
+            "bank_scores": scores,
+            "selected_banks": selected,
+            "certainty": certainty,
+            "thought_ticks": thought_ticks,
+            "critic_uncertainty": critic_uncertainty,
+            "halted": halted_at.gt(0),
+        }
