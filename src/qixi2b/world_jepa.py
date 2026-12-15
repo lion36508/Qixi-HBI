@@ -23,6 +23,13 @@ class WorldJEPA(nn.Module):
         self.target_encoder = BudgetedMLP(self.d_model, second, depth=2)
         self.predictor = BudgetedMLP(self.d_model, third, depth=2)
         self.action_embedding = nn.Embedding(64, self.d_model)
+        # EMA target starts as an exact copy of the online encoder. Skip tensor
+        # copies during meta-device shape audits, where no parameter data exists.
+        with torch.no_grad():
+            for online, target in zip(self.online_encoder.parameters(),
+                                      self.target_encoder.parameters()):
+                if online.device.type != "meta" and target.device.type != "meta":
+                    target.copy_(online)
         for parameter in self.target_encoder.parameters():
             parameter.requires_grad_(False)
 

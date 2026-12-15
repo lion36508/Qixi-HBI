@@ -10,6 +10,7 @@ from src.qixi2b.ops_3d_lowbit import BudgetedMLP, lif_spike, ternary_ste
 from src.qixi2b.planner_affect import HardSafetyShield
 from src.qixi2b.thought_core import CorticalVoxelStage, _shortcut_pairs
 from src.qixi2b.train_utils import move_runtime_buffers
+from src.qixi2b.world_jepa import WorldJEPA
 from train_stage2 import encode_observation
 
 
@@ -111,3 +112,11 @@ def test_external_context_is_pooled_into_bounded_memory_slots():
     external = torch.randn(1, 5, 32)
     result = memory(latent, external)
     assert result.shape == latent.shape
+
+
+def test_ema_target_encoder_starts_as_online_copy():
+    model = WorldJEPA(d_model=2048, budget=161_072)
+    for online, target in zip(model.online_encoder.parameters(),
+                              model.target_encoder.parameters()):
+        assert torch.equal(online, target)
+        assert target.requires_grad is False
