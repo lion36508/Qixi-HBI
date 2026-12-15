@@ -145,13 +145,18 @@ pip install -r requirements-2b.txt
 # Audit only; no parameter storage is allocated.
 python train_stage1.py
 
-# On a provisioned 8-chip Cloud TPU v5e-8 with TorchTPU installed (or a multi-GPU host with NCCL/FSDP2):
+# Preferred world-first path: start online learning directly from random weights.
+# No static JSONL text corpus or Stage-1 checkpoint is required.
+# Use a fresh/empty output directory for each independent random-weight run.
 pip install torch_tpu
+bash scripts/launch_tpu_stage2.sh --init-from-scratch --steps 1000 --episode-length 32 \
+  --episode-seed 1729 --output artifacts/qixi_2b/world_first_run_01
+
+# Optional alternative: Stage-1 JEPA warm-up from a curated transition corpus.
+# The included 2-row sample is synthetic format data, not a training corpus.
 bash scripts/launch_tpu_stage1.sh --dataset datasets/qixi2b_transitions.jsonl --steps 1000 --sequence-length 8
 
-# The included sample is synthetic format data, not a training corpus.
-
-# Stage 1 writes PyTorch DCP checkpoint directories (one shared `step-XXXXXXXX` directory, not per-rank `.pt` files). Pass that directory or its parent to stage 2:
+# To continue a saved DCP training run, pass the existing checkpoint directory.
 bash scripts/launch_tpu_stage2.sh artifacts/qixi_2b/stage1 --steps 100
 
 # Export a full CPU-offloaded model state from the sharded DCP checkpoint.
@@ -167,7 +172,7 @@ python unpack_lowbit.py --input qixi2b-ternary-2bit.pt \
   --output qixi2b-dequantized-state.pt --dtype fp32
 ~~~
 
-Stage 1 and stage 2 save sharded weights with PyTorch Distributed Checkpoint (DCP); `export_full_state.py` gathers a CPU-offloaded full state on rank 0 for the current packer. The `train_stage1.py` command without `--train` is an audit-only dry run. Actual Stage-1 optimizer training now requires `--dataset`; synthetic placeholder batches are blocked unless `--allow-synthetic-data` is explicitly supplied for a wiring smoke run. The dataset index and basic argument bounds are checked before allocating the 2B model. Stage 1 `--steps` is the target global optimizer step and `--resume` continues from a DCP checkpoint. Stage 2 `--steps` is the number of additional world steps; it restores model and AdamW state from the DCP checkpoint, and restores the matching versioned world-state/reward-baseline JSON sidecar from the stage-two output directory. Keep the DCP checkpoint and its step-matched sidecar together; older sidecars are retained as earlier recovery points. For stage-1 learning, pass a curated JSONL transition file with --dataset; omit it only for synthetic wiring smoke batches. The streaming-indexed dataset format and a tiny synthetic example are documented under datasets/. The launch scripts call the public torch.tpu.distributed.set_tpu_launch_env() API before invoking torchrun with one process per TPU chip. Real TPU training requires a provisioned eight-chip TPU slice, TorchTPU, a compatible distributed runtime, and shared checkpoint storage. The CUDA path uses NCCL/FSDP2 and also requires one process per GPU. The repository CI verifies meta assembly and CPU component tests only; it does not allocate 2B weights or run TPU training.
+Stage 1 and stage 2 save sharded weights with PyTorch Distributed Checkpoint (DCP); `export_full_state.py` gathers a CPU-offloaded full state on rank 0 for the current packer. The `train_stage1.py` command without `--train` is an audit-only dry run. Stage 1 remains an optional curated-JSONL JEPA warm-up, not the required entrypoint for online learning. Stage 2 now supports `--init-from-scratch`: it allocates random model weights and immediately learns from live generated world transitions, without a static JSONL corpus or Stage-1 checkpoint. A scratch run requires an empty `--output` directory to prevent accidental reuse of an old SQLite archive, sidecar or checkpoint; choose a new output path for each independent experiment. Alternatively, pass `--checkpoint PATH` to resume from a DCP checkpoint and restore its matching versioned world-state/reward-baseline JSON sidecar. Stage 2 `--steps` is the number of additional world steps. Keep the DCP checkpoint and its step-matched sidecar together; older sidecars are retained as earlier recovery points. The streaming-indexed Stage-1 dataset format and a tiny synthetic example are documented under datasets/. The launch scripts call the public torch.tpu.distributed.set_tpu_launch_env() API before invoking torchrun with one process per TPU chip. Real TPU training requires a provisioned eight-chip TPU slice, TorchTPU, a compatible distributed runtime, and shared checkpoint storage. The CUDA path uses NCCL/FSDP2 and also requires one process per GPU. The repository CI verifies meta assembly and CPU component tests only; it does not allocate 2B weights or run TPU training.
 
 For new Cloud TPU work, the current PyTorch documentation recommends the
 PyTorch-native TorchTPU backend (torch_tpu); PyTorch/XLA remains a legacy

@@ -121,3 +121,7 @@ Stage-2 still uses an environment-specific loop rather than a reusable root-leve
 - Added tests for deterministic episode generation, sidecar round-trip, rule promotion/retrieval, insufficient/conflicting evidence, persistence, and action shielding.
 
 This is an initial world-learning improvement, not completion of the full target. The generated environment is still a small synthetic 2D grid; repeated observed interventions are empirical evidence rather than formal causal identification. Stage 1 still accepts static JSONL transitions, the two source trees are not yet unified, 15M/50M model budgets are not implemented, and runtime-verified Colab/Kaggle training notebooks are still outstanding.
+
+
+- Added a direct Stage-2 `--init-from-scratch` path so online world interaction can be the first training objective; no offline JSONL corpus is required for this path. Fresh scratch runs refuse non-empty output directories to avoid inheriting stale memories/checkpoints.
+- Stage-1 static JSONL JEPA warm-up remains optional and separate. This does not yet deliver 15M/50M model profiles or runtime-verified Colab/Kaggle notebooks.

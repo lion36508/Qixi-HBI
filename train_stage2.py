@@ -267,10 +267,30 @@ def load_world_resume(
     return world, baseline, affect
 
 
+def resolve_stage2_checkpoint(
+    checkpoint: str | None,
+    *,
+    init_from_scratch: bool,
+) -> Path | None:
+    """Resolve an exclusive checkpoint-vs-random-initialization choice."""
+    if bool(checkpoint) == bool(init_from_scratch):
+        raise ValueError(
+            "pass exactly one of --checkpoint PATH or --init-from-scratch"
+        )
+    if init_from_scratch:
+        return None
+    path = Path(str(checkpoint))
+    if not path.exists():
+        raise FileNotFoundError(path)
+    return path
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--checkpoint", required=True,
-                        help="Stage-1 PyTorch Distributed Checkpoint directory or its parent output folder.")
+    parser.add_argument("--checkpoint", default=None,
+                        help="Optional Stage-1/Stage-2 PyTorch Distributed Checkpoint directory.")
+    parser.add_argument("--init-from-scratch", action="store_true",
+                        help="Start world-first online learning from random weights without a Stage-1 corpus/checkpoint.")
     parser.add_argument("--backend", choices=["auto", "tpu", "cuda", "cpu"], default="auto")
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--checkpoint-every", type=int, default=1000)
@@ -296,21 +316,33 @@ def main() -> int:
     if args.episode_length < 2:
         raise ValueError("--episode-length must be at least 2")
     rank = int(os.environ.get("RANK", "0"))
-    checkpoint_path = Path(args.checkpoint)
-    if not checkpoint_path.exists():
-        raise FileNotFoundError(checkpoint_path)
+    checkpoint_path = resolve_stage2_checkpoint(
+        args.checkpoint, init_from_scratch=args.init_from_scratch
+    )
+    output_dir = Path(args.output)
+    if checkpoint_path is None:
+        # A random-weight run must never inherit an unrelated SQLite archive,
+        # previous sidecar, or stale DCP checkpoint from an older experiment.
+        output_dir.mkdir(parents=True, exist_ok=True)
+        if any(output_dir.iterdir()):
+            raise FileExistsError(
+                f"fresh --init-from-scratch requires an empty output directory: {output_dir}; "
+                "choose a new --output path"
+            )
 
     model = QixiNet2B()
     move_runtime_buffers(model, device)
     model = _wrap_distributed(model, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
-    start_step = load_dcp_model_checkpoint(model, checkpoint_path, optimizer)
+    start_step = (
+        0 if checkpoint_path is None
+        else load_dcp_model_checkpoint(model, checkpoint_path, optimizer)
+    )
     # Keep the stage-two learning-rate override while restoring Adam moments.
     for group in optimizer.param_groups:
         group["lr"] = args.learning_rate
     target_step = start_step + args.steps
     model.train()
-    output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
     def world_resume_path_for(step: int) -> Path:
         return output_dir / f"world_state_rank_{rank:02d}_step-{int(step):08d}.json"
