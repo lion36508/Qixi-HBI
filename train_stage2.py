@@ -90,13 +90,19 @@ def encode_memory_records(records: list[dict], device: torch.device):
     return patches, frame
 
 
+def unwrap_qixi_brain(model):
+    """Access non-module SQLite controller methods under FSDP1 or FSDP2."""
+    return getattr(model, "module", model)
+
+
 def retrieve_memory_for_observation(model: QixiNet2B, observation: dict) -> list[dict]:
     """Query the spatial/risk neighbourhood of the current embodied state."""
-    if model.permanent_store is None:
+    brain = unwrap_qixi_brain(model)
+    if brain.permanent_store is None:
         return []
     energy = float(observation.get("energy", 0.0))
     center = (max(-1.0, min(1.0, 2.0 * energy - 1.0)), 0.0, -0.8)
-    return model.retrieve_permanent_memory(center, radius=1.25, top_k=6)
+    return brain.retrieve_permanent_memory(center, radius=1.25, top_k=6)
 
 
 def main() -> int:
@@ -132,7 +138,8 @@ def main() -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     # Keep one SQLite store per worker to avoid local-file write contention.
     # This store is external to the neural state_dict and follows the worker.
-    model.connect_permanent_memory(output_dir / f"semantic_memory_rank_{rank:02d}.sqlite3")
+    brain = unwrap_qixi_brain(model)
+    brain.connect_permanent_memory(output_dir / f"semantic_memory_rank_{rank:02d}.sqlite3")
     log_path = output_dir / f"world_episodes_rank_{rank:02d}.jsonl"
 
     last_checkpoint = None
@@ -163,7 +170,7 @@ def main() -> int:
             # observation is deliberately written with modest confidence.
             energy_after = float(after_state["energy"])
             certainty = -0.1 if event.get("self_caused_harm") else 0.0
-            model.write_permanent_fact(
+            brain.write_permanent_fact(
                 f"world-step-{step}-{action_name}",
                 {"before": before_state, "action": action_name,
                  "event": event, "after": after_state},
@@ -212,8 +219,8 @@ def main() -> int:
     final_checkpoint = last_checkpoint
     if final_checkpoint is None or args.steps % 20 != 0:
         final_checkpoint = save_dcp_model_checkpoint(model, output_dir, args.steps)
-    memory_stats = model.permanent_store.stats() if model.permanent_store else {}
-    model.close_permanent_memory()
+    memory_stats = brain.permanent_store.stats() if brain.permanent_store else {}
+    brain.close_permanent_memory()
     print(json.dumps({"rank": rank, "steps": args.steps, "world": world.snapshot(),
                       "checkpoint_directory": str(final_checkpoint),
                       "checkpoint_format": "pytorch-dcp",

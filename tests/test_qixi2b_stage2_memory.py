@@ -22,3 +22,15 @@ def test_encode_memory_records_returns_aligned_patches_and_frames():
     assert frames.shape == (1, 8, 6)
     assert frames[0, 0, :3].tolist() == pytest.approx([-0.8, -0.1, -0.8])
     assert encode_memory_records([], torch.device("cpu")) == (None, None)
+
+
+def test_unwrap_qixi_brain_supports_fsdp1_module_proxy():
+    from train_stage2 import unwrap_qixi_brain
+
+    underlying = object()
+    class Wrapper:
+        module = underlying
+
+    wrapper = Wrapper()
+    assert unwrap_qixi_brain(wrapper) is underlying
+    assert unwrap_qixi_brain(underlying) is underlying
