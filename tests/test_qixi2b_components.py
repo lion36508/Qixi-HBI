@@ -80,3 +80,34 @@ def test_runtime_buffers_move_without_touching_parameter_storage():
     move_runtime_buffers(module, torch.device("cpu"))
     assert module.indices.device.type == "cpu"
     assert module.weight is parameter_before
+
+
+def test_fast_memory_forgets_continuously_and_writes_only_on_surprise():
+    from src.qixi2b.memory_3layer import ThreeLayerMemory
+
+    memory = ThreeLayerMemory(d_model=32, budget=10_000, fast_budget=6_000,
+                              working_slots=2)
+    memory.fast_state.fill_(1.0)
+    zero = torch.zeros(32)
+    written = memory.write_one_shot(zero, zero, surprise=0.1, threshold=0.8,
+                                    forgetting=0.1)
+    assert written is False
+    assert torch.allclose(memory.fast_state, torch.full_like(memory.fast_state, 0.9))
+    key = torch.ones(32)
+    value = torch.ones(32)
+    written = memory.write_one_shot(key, value, surprise=0.95, threshold=0.8,
+                                    forgetting=0.1)
+    assert written is True
+    assert memory.write_cursor == 1
+    assert memory.working_slots[0].sum() > 0
+
+
+def test_external_context_is_pooled_into_bounded_memory_slots():
+    from src.qixi2b.memory_3layer import ThreeLayerMemory
+
+    memory = ThreeLayerMemory(d_model=32, budget=10_000, fast_budget=6_000,
+                              working_slots=2)
+    latent = torch.randn(2, 2, 32)
+    external = torch.randn(1, 5, 32)
+    result = memory(latent, external)
+    assert result.shape == latent.shape
