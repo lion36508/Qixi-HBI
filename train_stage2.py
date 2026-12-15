@@ -163,6 +163,8 @@ def main() -> int:
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--checkpoint-every", type=int, default=1000)
     parser.add_argument("--learning-rate", type=float, default=1e-6)
+    parser.add_argument("--rollout-horizon", type=int, default=3,
+                        help="Candidate-action JEPA planning horizon (1..5; default 3).")
     parser.add_argument("--output", default="artifacts/qixi_2b/stage2")
     args = parser.parse_args()
 
@@ -173,6 +175,8 @@ def main() -> int:
         raise RuntimeError("The legacy PyTorch/XLA training path is not wired in this release; use TorchTPU.")
     if args.steps < 1 or args.checkpoint_every < 1:
         raise ValueError("--steps and --checkpoint-every must be positive")
+    if not 1 <= args.rollout_horizon <= 5:
+        raise ValueError("--rollout-horizon must be between 1 and 5")
     rank = int(os.environ.get("RANK", "0"))
     checkpoint_path = Path(args.checkpoint)
     if not checkpoint_path.exists():
@@ -233,7 +237,7 @@ def main() -> int:
                     torch.zeros((1,), dtype=torch.long, device=device),
                     external_memory_byte_patches=memory_patches,
                     external_memory_frames=memory_frames,
-                    rollout_horizon=3,
+                    rollout_horizon=args.rollout_horizon,
                 )
                 action_distribution = torch.distributions.Categorical(
                     probs=policy["action_probabilities"].float()
