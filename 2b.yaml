@@ -34,6 +34,9 @@ thought_control:
 
 planner:
   action_score: negative_expected_free_energy
+  rollout_horizon: 3
+  max_rollout_horizon: 5
+  candidate_actions: 8
   efe_components: [risk, ambiguity, epistemic_value, preference]
   affect_channels: [stress, fear, anger, guilt_self_repair, sadness, coupled_bond, benign_humor]
   affect_dynamics: deterministic_ou_decay
