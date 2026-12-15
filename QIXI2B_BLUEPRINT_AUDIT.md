@@ -32,7 +32,7 @@
 
 ## Next engineering work (ordered)
 
-1. Evaluate EFE calibration on held-out seeds/rules with reliability curves, per-action risk precision/recall, reward prediction error and information-gain ranking; measure candidate-rollout cost and predictive quality.
+1. Run `evaluate_efe.py` on a trained exported checkpoint with seeds disjoint from training; inspect risk/epistemic Brier/ECE and preference MAE/RMSE, then add multi-seed confidence intervals and counterfactual action coverage.
 2. Extend the bounded computational affect channels with additional validated appraisals and temporal dynamics. Harm/prosocial cross-channel coupling now exists, but this is not a complete OCC/OU model or a claim of felt emotion.
 3. Add a genuinely allocated multi-device compact-profile smoke test, then a hardware-gated full-budget TPU/GPU run with device versions, peak HBM, step time, loss/NaN checks and checkpoint restore.
 4. Run a true allocated small-model distributed smoke test, then a hardware-gated full-budget TPU/GPU smoke job. Report device, versions, peak HBM, step time, loss/NaN checks and checkpoint restore.

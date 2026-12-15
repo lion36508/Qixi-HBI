@@ -238,6 +238,19 @@ def test_temperature_never_reintroduces_actions_outside_runtime_allowlist():
     assert result["action_probabilities"][ACTION_NAMES.index("REST")] == 1.0
 
 
+def test_runtime_returns_all_efe_component_vectors():
+    model = StubModel()
+    runtime = QixiAgentRuntime(model)
+    result = runtime.step(observation())
+    for key in ("preference", "risk", "ambiguity", "epistemic_value"):
+        assert isinstance(result[key], list)
+        assert len(result[key]) == 8
+        assert all(torch.isfinite(torch.tensor(result[key])))
+    assert all(0.0 <= x <= 1.0 for x in result["risk"])
+    assert all(0.0 <= x <= 1.0 for x in result["ambiguity"])
+    assert all(0.0 <= x <= 1.0 for x in result["epistemic_value"])
+
+
 def test_real_15m_model_executes_one_cpu_observation_to_action_smoke():
     from src.qixi2b.brain import QixiNet2B
     from src.qixi2b.profiles import load_profile

@@ -465,6 +465,23 @@ refiner stages only during training; no hardware memory-saving measurement is
 claimed.
 
 
+### Held-out EFE evaluation
+
+After training and exporting a profile checkpoint, evaluate its selected-action
+risk, preference and epistemic outputs on new synthetic episodes:
+
+~~~bash
+python evaluate_efe.py --checkpoint artifacts/qixi_15m/qixi15m-full-state.pt \
+  --profile 15m --episodes 32 --episode-length 32 --seed 90001 \
+  --output artifacts/efe_evaluation_heldout.json
+~~~
+
+The report includes risk/epistemic Brier score and ECE plus preference
+MAE/RMSE. Use episode seeds disjoint from training. These are selected-policy
+synthetic diagnostics, not unbiased counterfactual estimates or real-world
+calibration. The ambiguity head is trained against JEPA surprise and cannot
+be outcome-calibrated by this inference-only evaluator.
+
 ### Public observation input boundary
 
 The inference and Stage-2 encoder use a strict public-observation projection.

@@ -187,3 +187,13 @@ supervises preference, detached JEPA prediction surprise supervises ambiguity,
 and successful inspection supervises epistemic value. This uses observed
 synthetic-world outcomes; it is not evidence that EFE is calibrated on unseen
 environments. Held-out reliability/calibration evaluation remains required.
+
+## EFE evaluation harness
+
+`evaluate_efe.py` loads a consolidated exported checkpoint and scores selected
+policy actions on newly generated synthetic episodes. It reports risk and
+epistemic Brier/ECE reliability diagnostics and preference MAE/RMSE. Samples
+are selected by the policy, not counterfactual action trials. The ambiguity
+head uses JEPA surprise as a training target and is not calibrated by this
+inference-only outcome evaluator. No trained checkpoint or evaluation result
+is bundled in the repository.

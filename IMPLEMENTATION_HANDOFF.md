@@ -192,3 +192,10 @@ This is an initial world-learning improvement, not completion of the full target
 - Stage-2 trains only the selected action's heads from observed synthetic-world outcomes: harm/obstruction risk, clipped transition reward, detached JEPA surprise, and successful inspection.
 - The 15M optimizer smoke includes the same EFE supervision helper; unit tests check each target, selected-action-only gradients and invalid-target rejection.
 - This is grounded supervision, not held-out calibration. Reliability curves, held-out seeds/rules and predictive-quality evaluation are still required.
+
+## EFE evaluation harness (2026-12-15)
+
+- Added runtime return fields for preference, risk, ambiguity and epistemic-value vectors.
+- Added `evaluate_efe.py` to load a consolidated exported checkpoint, run new dynamic synthetic episodes and report risk/epistemic Brier and ECE plus preference MAE/RMSE.
+- The evaluator scores only actions chosen by the policy and documents selection bias. It cannot outcome-calibrate ambiguity without a JEPA surprise target and does not claim real-world calibration.
+- The harness requires an exported checkpoint; it does not evaluate untrained random weights by default.
