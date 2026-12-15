@@ -567,3 +567,21 @@ movement, continuous forces, rotation or general multi-body dynamics. The
 perception path receives normalized z and nearest-object 3D distance in its
 six-float reference frame; raw observations retain the complete public
 coordinates.
+
+
+### Bounded Proposer → Critic → Verifier and exact ALU
+
+QIXI-2B inference keeps the neural action policy as the default. When router
+certainty is below 0.55 or critic uncertainty exceeds 0.45, a host-side bounded
+deliberator proposes at most three actions already present in the eight-action
+vocabulary. Its critic compares model preference, expected free energy, risk,
+ambiguity and epistemic value; the verifier only accepts actions whose
+post-shield probability remains positive. The verified-memory shield and
+caller allowlist are applied first and cannot be bypassed by deliberation.
+High-certainty actions skip the extra loop.
+
+The runtime also exposes `exact_calculation(expression)`. It evaluates a
+bounded numeric AST exactly with SymPy when installed, with a Fraction fallback
+for portable installations. Identifiers, function calls, attribute access,
+oversized expressions and unbounded exponents are rejected. This is a host-side
+arithmetic utility, not an unconstrained code-execution tool.

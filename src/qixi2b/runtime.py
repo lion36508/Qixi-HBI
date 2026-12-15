@@ -9,6 +9,7 @@ import torch
 
 from .actions import ACTION_NAMES, ACTION_TO_ID, REST_ID
 from .perception_io import BytePatchPerception
+from .reasoning import BoundedDeliberator, exact_alu
 
 
 def _bounded_integer(value: Any, name: str, *, minimum: int,
@@ -625,6 +626,7 @@ class QixiAgentRuntime:
         self.max_patches = max_patches
         self.affect_dt = affect_dt
         self.affect_state = torch.zeros((1, 7), dtype=torch.float32, device=self.device)
+        self.deliberator = BoundedDeliberator(max_candidates=3)
 
     def reset_episode(self) -> None:
         """Clear only recurrent affect state; external semantic memory is retained."""
@@ -680,6 +682,11 @@ class QixiAgentRuntime:
 
     def _retrieve(self, observation: dict[str, Any]) -> list[dict[str, Any]]:
         return retrieve_verified_memory(self.memory_store, observation)
+
+    @staticmethod
+    def exact_calculation(expression: str) -> str:
+        """Evaluate a bounded exact numeric expression using SymPy when available."""
+        return str(exact_alu(expression))
 
     def step(
         self,
@@ -737,11 +744,33 @@ class QixiAgentRuntime:
                     public_observation,
                     allowed_actions=allowed_actions,
                 )
-                selected = (
-                    int(probabilities.argmax(dim=-1)[0].item())
-                    if self.deterministic
-                    else int(torch.multinomial(probabilities[0], num_samples=1).item())
+                def vector(name: str):
+                    value = outputs.get(name)
+                    return (
+                        None if value is None
+                        else value.detach().float().cpu().reshape(-1).tolist()
+                    )
+
+                certainty = float(outputs["certainty"][0].item())
+                critic_uncertainty = float(outputs["critic_uncertainty"][0].item())
+                deliberation = self.deliberator.choose(
+                    probabilities[0].detach().cpu().tolist(),
+                    certainty=certainty,
+                    critic_uncertainty=critic_uncertainty,
+                    preference=vector("preference"),
+                    risk=vector("risk"),
+                    ambiguity=vector("ambiguity"),
+                    epistemic_value=vector("epistemic_value"),
+                    expected_free_energy=vector("expected_free_energy"),
                 )
+                if deliberation["engaged"]:
+                    selected = int(deliberation["selected_id"])
+                else:
+                    selected = (
+                        int(probabilities.argmax(dim=-1)[0].item())
+                        if self.deterministic
+                        else int(torch.multinomial(probabilities[0], num_samples=1).item())
+                    )
                 affect = outputs["affect"].detach().float()
                 if affect.shape != (1, 7) or not torch.isfinite(affect).all():
                     raise ValueError("model affect output must be a finite [1,7] tensor")
@@ -749,12 +778,9 @@ class QixiAgentRuntime:
                 # reset or serialize this recurrent state outside inference_mode.
                 with torch.inference_mode(False):
                     self.affect_state = affect.clone()
-                def vector(name: str):
-                    value = outputs.get(name)
-                    return None if value is None else value.detach().float().cpu().reshape(-1).tolist()
-
                 return {
                     "action": ACTION_NAMES[selected],
+                    "deliberation": deliberation,
                     "action_id": selected,
                     "action_probabilities": probabilities[0].detach().cpu().tolist(),
                     "action_scores": vector("action_scores"),

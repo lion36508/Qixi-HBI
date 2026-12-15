@@ -246,3 +246,12 @@ This is an initial world-learning improvement, not completion of the full target
 - Public observation validation and the six-float perception reference frame now include normalized z and nearest-object 3D distance.
 - World-resume sidecars preserve terrain heights and all z coordinates. The legacy grid planner continues to consume the x/y projection.
 - This is explicitly a 3D height-field simulator, not a fully volumetric rigid-body/force simulator; independent vertical movement and general multi-body dynamics remain open work.
+
+
+## 2026-12-15 — Bounded Socratic action deliberation and exact ALU
+
+- Added a host-side Proposer → Critic → Verifier for the QIXI-2B runtime, capped at three candidates.
+- Deliberation only engages below the router-certainty threshold or above the critic-uncertainty threshold; high-certainty actions retain the normal fast path.
+- The critic compares preference, expected free energy, risk, ambiguity and epistemic value. The verifier rejects zero-mass actions; verified SQLite rules and caller allowlists remain applied before deliberation.
+- Added a bounded exact arithmetic utility using SymPy when installed and an exact Fraction fallback. It accepts only numeric AST expressions and rejects code execution, names, attributes, oversized inputs and large exponents.
+- Added runtime integration and regression tests for low-certainty deliberation, high-certainty bypass, safety verification and exact arithmetic.

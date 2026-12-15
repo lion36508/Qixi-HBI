@@ -15,8 +15,15 @@ from src.qixi2b.runtime import (
 class StubModel(torch.nn.Module):
     d_model = 64
 
-    def __init__(self, probabilities=None):
+    def __init__(
+        self, probabilities=None, *, certainty=0.7, critic_uncertainty=0.3,
+        risk_values=None, epistemic_values=None,
+    ):
         super().__init__()
+        self.certainty = float(certainty)
+        self.critic_uncertainty = float(critic_uncertainty)
+        self.risk_values = risk_values
+        self.epistemic_values = epistemic_values
         self.anchor = torch.nn.Parameter(torch.zeros(()))
         self.permanent_store = None
         self.probabilities = probabilities or [
@@ -69,18 +76,24 @@ class StubModel(torch.nn.Module):
             "action_scores": probs.clamp_min(1e-8).log(),
             "expected_free_energy": -probs.clamp_min(1e-8).log(),
             "preference": torch.full_like(probs, 0.1),
-            "risk": torch.full_like(probs, 0.2),
+            "risk": torch.tensor(
+                [self.risk_values], dtype=torch.float32, device=byte_patches.device
+            ) if self.risk_values is not None else torch.full_like(probs, 0.2),
             "risk_logits": torch.full_like(probs, -1.3862944),
             "ambiguity": torch.full_like(probs, 0.3),
             "ambiguity_logits": torch.full_like(probs, -0.8472979),
-            "epistemic_value": torch.full_like(probs, 0.4),
+            "epistemic_value": torch.tensor(
+                [self.epistemic_values], dtype=torch.float32, device=byte_patches.device
+            ) if self.epistemic_values is not None else torch.full_like(probs, 0.4),
             "epistemic_logits": torch.full_like(probs, -0.4054651),
             "rollout_candidate_efe": None,
             "thought_ticks": torch.tensor([3], device=byte_patches.device),
             "cortical_stages_used": torch.tensor([2], device=byte_patches.device),
             "cortical_halted": torch.tensor([True], device=byte_patches.device),
-            "certainty": torch.tensor([0.7], device=byte_patches.device),
-            "critic_uncertainty": torch.tensor([0.3], device=byte_patches.device),
+            "certainty": torch.tensor([self.certainty], device=byte_patches.device),
+            "critic_uncertainty": torch.tensor(
+                [self.critic_uncertainty], device=byte_patches.device
+            ),
             "affect": affect,
             "repair_drive": affect[:, 3].clamp_min(0.0),
         }
@@ -617,3 +630,37 @@ def test_observation_encoder_includes_xyz_and_3d_reference_frame():
     assert patches.shape[-1] == 4
     assert frames.shape[-1] == 6
     assert frames[0, 0, 2].item() == pytest.approx(0.5)
+
+
+
+def test_runtime_uses_proposer_critic_verifier_only_when_uncertain():
+    probabilities = [0.05, 0.05, 0.05, 0.05, 0.20, 0.25, 0.10, 0.25]
+    risks = [0.1, 0.1, 0.1, 0.1, 0.2, 0.95, 0.2, 0.1]
+    epistemic = [0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.2, 0.1]
+    model = StubModel(
+        probabilities, certainty=0.2, critic_uncertainty=0.8,
+        risk_values=risks, epistemic_values=epistemic,
+    )
+    decision = QixiAgentRuntime(model).step(observation())
+    assert decision["deliberation"]["engaged"] is True
+    assert decision["deliberation"]["verified"] is True
+    assert len(decision["deliberation"]["candidate_actions"]) <= 3
+    assert decision["action"] == "INSPECT"
+    assert decision["deliberation"]["selected"] == decision["action"]
+
+
+def test_runtime_skips_socratic_loop_when_model_certainty_is_sufficient():
+    model = StubModel(certainty=0.9, critic_uncertainty=0.1)
+    decision = QixiAgentRuntime(model).step(observation())
+    assert decision["deliberation"]["engaged"] is False
+    assert decision["deliberation"]["reason"] == "model_certainty_sufficient"
+    assert decision["action"] == "TEST"
+    assert decision["action_id"] == ACTION_NAMES.index("TEST")
+
+
+def test_runtime_exact_alu_is_available_without_changing_policy_weights():
+    runtime = QixiAgentRuntime(StubModel())
+    assert runtime.exact_calculation("(1/3) + (1/6)") == "1/2"
+    assert runtime.exact_calculation("2**8 + 7") == "263"
+    with pytest.raises(ValueError, match="Only numeric"):
+        runtime.exact_calculation("__import__('os').system('id')")
