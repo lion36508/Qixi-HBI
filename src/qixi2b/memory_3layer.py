@@ -18,11 +18,12 @@ class ThreeLayerMemory(nn.Module):
         self.fast_weight_net = BudgetedMLP(d_model, fast_budget, depth=4)
         self.permanent_query_net = BudgetedMLP(d_model, controller_budget, depth=3)
         self.register_buffer("working_slots",
-                             torch.zeros(working_slots, d_model), persistent=False)
+                             torch.zeros(working_slots, d_model), persistent=True)
         self.register_buffer("fast_state",
-                             torch.zeros(d_model, d_model), persistent=False)
+                             torch.zeros(d_model, d_model, dtype=torch.float32), persistent=True)
+        self.register_buffer("write_cursor",
+                             torch.zeros((), dtype=torch.long), persistent=True)
         self.working_capacity = int(working_slots)
-        self.write_cursor = 0
 
     def forward(self, latent: torch.Tensor,
                 external_context: torch.Tensor | None = None) -> torch.Tensor:
@@ -63,8 +64,9 @@ class ThreeLayerMemory(nn.Module):
             device=self.fast_state.device, dtype=self.fast_state.dtype
         )
         self.fast_state.add_(torch.outer(key, value), alpha=min(1.0, score))
-        self.working_slots[self.write_cursor % self.working_capacity].copy_(value)
-        self.write_cursor += 1
+        slot = int(self.write_cursor.item()) % self.working_capacity
+        self.working_slots[slot].copy_(value)
+        self.write_cursor.add_(1)
         return True
 
     @torch.no_grad()
