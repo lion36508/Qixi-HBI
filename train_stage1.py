@@ -11,8 +11,11 @@ import json
 from pathlib import Path
 
 import torch
+from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
 
 from src.qixi2b.brain import QixiNet2B
+from src.qixi2b.dataset import JsonlTransitionDataset, collate_transitions
 from src.qixi2b.train_utils import (
     distributed_rank, make_synthetic_batch, move_runtime_buffers, resolve_device, save_rank_checkpoint,
 )
@@ -74,6 +77,8 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--sequence-length", type=int, default=2)
     parser.add_argument("--output", default="artifacts/qixi_2b/stage1")
+    parser.add_argument("--dataset", default=None,
+                        help="Optional JSONL transition dataset; omit only for synthetic wiring smoke batches.")
     parser.add_argument("--train", action="store_true",
                         help="Actually allocate the 2B model and run the optimizer.")
     parser.add_argument("--learning-rate", type=float, default=1e-5)
@@ -98,9 +103,36 @@ def main() -> int:
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     rank, world_size = distributed_rank()
     model.train()
+    loader = None
+    sampler = None
+    iterator = None
+    epoch = 0
+    if args.dataset:
+        dataset = JsonlTransitionDataset(args.dataset, max_patches=args.sequence_length)
+        sampler = DistributedSampler(
+            dataset, num_replicas=world_size, rank=rank, shuffle=True, drop_last=False
+        )
+        loader = DataLoader(
+            dataset, batch_size=args.batch_size, sampler=sampler,
+            collate_fn=collate_transitions, num_workers=0, drop_last=False
+        )
+        iterator = iter(loader)
+        if rank == 0:
+            print(json.dumps({"dataset": str(args.dataset), "records": len(dataset),
+                              "batch_size": args.batch_size, "sequence_length": args.sequence_length}))
 
     for step in range(1, args.steps + 1):
-        batch = make_synthetic_batch(device, args.batch_size, args.sequence_length)
+        if loader is None:
+            batch = make_synthetic_batch(device, args.batch_size, args.sequence_length)
+        else:
+            try:
+                batch = next(iterator)
+            except StopIteration:
+                epoch += 1
+                sampler.set_epoch(epoch)
+                iterator = iter(loader)
+                batch = next(iterator)
+            batch = tuple(tensor.to(device) for tensor in batch)
         optimizer.zero_grad(set_to_none=True)
         outputs = model(*batch)
         jepa_loss = outputs["jepa_loss"]
