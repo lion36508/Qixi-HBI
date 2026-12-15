@@ -183,8 +183,9 @@ class QixiNet2B(nn.Module):
         elif external_memory_frames is not None:
             raise ValueError("external_memory_byte_patches is required with external_memory_frames")
         # Normalize per-sample JEPA prediction error into [0,1]. During training,
-        # only high-surprise transitions write one-shot FP32 fast memory. The
-        # runtime state is a checkpointed buffer, not an optimizer parameter.
+        # only high-surprise transitions write one-shot FP32 fast memory.
+        # These episode-local buffers are not optimizer parameters; Sleep
+        # clears them and the DCP writer serializes a zeroed snapshot.
         surprise_score = None
         if world["target"] is not None:
             prediction_error = (

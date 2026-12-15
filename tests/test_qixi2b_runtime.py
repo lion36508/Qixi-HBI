@@ -139,6 +139,8 @@ def test_model_input_excludes_host_episode_and_object_ids():
     )
     changed_identity = observation(episode_id="different-episode")
     changed_identity["objects"][0]["id"] = "different-object"
+    changed_identity["hidden_rule"] = "hazardous"
+    changed_identity["private_simulator_metadata"] = {"flip_at": 4}
     changed_patches, _ = encode_agent_observation(
         changed_identity, device=torch.device("cpu"), max_patches=8
     )

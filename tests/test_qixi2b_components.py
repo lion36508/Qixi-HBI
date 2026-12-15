@@ -6,6 +6,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from src.qixi.world import SpatialLifeWorld
+from src.qixi2b.perception_io import BytePatchPerception
 from src.qixi2b.ops_3d_lowbit import BudgetedMLP, lif_spike, ternary_ste
 from src.qixi2b.planner_affect import HardSafetyShield
 from src.qixi2b.thought_core import CorticalVoxelStage, _shortcut_pairs

@@ -39,7 +39,7 @@ def test_generator_writes_valid_lazy_jsonl_and_action_coverage(tmp_path):
     assert patches.shape == (8, 4)
     assert frames.shape == (8, 6)
     assert patches[0, 0].item() == 1  # typed world sensor version
-    assert patches[0, 1].item() == 1  # one visible object
+    assert patches[0, 1].item() in (0, 1)  # object may be outside observation radius
     assert next_patches.shape == (8, 4)
     assert next_frames.shape == (8, 6)
     assert 0 <= int(action.item()) < 8
