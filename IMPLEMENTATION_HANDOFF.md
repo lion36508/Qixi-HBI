@@ -56,14 +56,16 @@ The launch flow expects an eight-chip Cloud TPU v5e-8 with TorchTPU and shared c
 
 The last baseline `main` CI run before the follow-on semantic-memory changes was run `49467694579` on commit `840a20878cc3e3541a4eeaf292a4924a14fe9b36`, and it succeeded.
 
-The semantic-memory consolidation change is now directly committed to `main` in these commits:
+The follow-on software work is directly committed to `main` (no additional PR was opened):
 
 - `07653da64e6d1bf93802f0fa33fac00c19d62c68` — verified, idempotent SQLite merge method and digest index.
 - `cf800fed83f27aa53034d95877e326fab6b92ed8` — rank-local merge CLI.
 - `54efad6c27072d76866aebbffb46f6ced0feb491` — regression tests for deduplication, repeatability, corruption rollback and self-merge rejection.
-- `6b6088b00b72ea77194d4084777fd953c8e2274d` — documented workflow.
+- `6b6088b00b72ea77194d4084777fd953c8e2274d` — documented semantic-memory consolidation.
+- `5e480153d1ad98715172d0e8625fb4047fa976da`, `b9c19e70710b26d939961bfc620c803ad4e67b55`, `de91014f042f4fcca0a70a770996e0fb6feaadc3`, `0fd3fe7a1b4ab9ad290595c880c0a5a23277c9ac`, `11f655e782747af7b29175e47e5477b4d785aa80` — strict JSONL validation, SHA-256 corpus report, regression tests and docs.
+- `ea2d11e7c55a45dbda7f8f190c7c9e876f017e5a`, `065fa7851a18714a8a65f659e15e7b075629b6f7`, `e17b6e3778612591a5480d67a1c327b7634a0e5c`, `b82526198f0086e7e4799a0eee20fc11ce24867d` — block implicit synthetic optimizer runs and validate Stage-1 arguments before model allocation.
 
-CI run `49472350553` was triggered by the latest semantic-memory documentation commit. Its result must be checked before treating the new tests as passing.
+The semantic-memory and corpus-validation CI runs `49472350553` and `49472636528` completed successfully. The Stage-1 data-source guard is being checked by CI run `49472760922`; the latest pre-allocation argument-validation commit is checked by run `49472856226`. Verify those latest runs before declaring the current head fully green.
 
 ## Remaining work and boundaries
 
