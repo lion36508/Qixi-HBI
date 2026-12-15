@@ -53,3 +53,8 @@ packing:
   expected_raw_payload_bytes: 500000000
   theoretical_1_585_bit_payload_bytes: 396250000
   note: "2-bit packing is not an entropy-coded 1.585-bit stream; container overhead is additional."
+
+parameter_audit:
+  fixed_cortical_and_bank_parameters: 33645128
+  dense_refiner_parameters: 1116354872
+  note: "The dense residual refiner is a large part of the thought-core budget; sparse connectivity does not describe all thought-core parameters."

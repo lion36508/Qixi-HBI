@@ -81,12 +81,26 @@ benchmark, convergence result or trained model. No 2B training run, accelerator
 smoke test, packed mobile inference test or downstream task evaluation is
 claimed in this repository release.
 
-The stage-1 script includes synthetic sequence batches only as a wiring smoke
-input. Real training requires a separately curated corpus, a provisioned
-multi-chip accelerator, validated FSDP2/TorchTPU configuration, checkpoint
-recovery, and measured memory/throughput experiments. The training memory
-budget in README.md is arithmetic plus an explicit activation-overhead
-assumption; it is not measured HBM usage.
+The stage-1 script accepts a streaming-indexed JSONL transition corpus; synthetic sequence batches are used only when no dataset is supplied. The included sample file is synthetic schema documentation, not a research-quality training corpus. Real training requires a separately curated corpus, a provisioned multi-chip accelerator, validated FSDP2/TorchTPU configuration, checkpoint recovery, and measured memory/throughput experiments. The training memory budget in README.md is arithmetic plus an explicit activation-overhead assumption; it is not measured HBM usage.
 
 The 2-bit packer stores four ternary symbols per byte. It is not entropy-coded
 1.585-bit quantization and does not imply a 620 MB deployed runtime.
+
+
+## 3D cortex, ternary math and external memory limitations
+
+The thought-core budget contains a large dense residual refiner MLP in addition
+to the 24 small 3D cortical stages. The lattice's local and long-range edges
+are sparse, but the overall 1.15B thought-core parameter set is not 95% sparse.
+Ternary STE quantization constrains forward weight values to {-1,0,+1}, but
+ordinary dense PyTorch operators are still used in training; no zero-multiply
+hardware speedup or measured battery saving is claimed.
+
+The optional SQLite semantic memory stores external records with SHA-256
+checks and 3D coordinates. Retrieved context is supplied explicitly to the
+model. It is decoupled from the neural state dict, but it is not yet an
+autonomous differentiable database retrieval layer inside the TPU graph.
+
+The sleep helper uses CPU-offloaded BF16 anchors and one Fisher scalar per
+parameter tensor. It is an approximate, memory-bounded EWC mechanism rather
+than a full per-weight diagonal Fisher implementation.
