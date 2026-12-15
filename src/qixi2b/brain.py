@@ -27,7 +27,10 @@ class QixiNet2B(nn.Module):
     """Unified d_model=2048 recurrent cognitive architecture; no self-attention."""
 
     def __init__(self, d_model: int = 2048,
-                 budgets: dict[str, int] | None = None) -> None:
+                 budgets: dict[str, int] | None = None,
+                 min_thought_ticks: int = 1,
+                 max_thought_ticks: int = 16,
+                 certainty_target: float = 0.75) -> None:
         super().__init__()
         if int(d_model) != 2048:
             raise ValueError("QIXI-2B v0.1 parameter budget is specified for d_model=2048")
@@ -39,7 +42,12 @@ class QixiNet2B(nn.Module):
         self.perception = BytePatchPerception(self.d_model, selected["perception_io"])
         self.world_model = WorldJEPA(self.d_model, selected["world_jepa"])
         self.memory = ThreeLayerMemory(self.d_model, selected["memory_3layer"])
-        self.thought_core = CorticalThoughtCore(self.d_model, selected["thought_core"])
+        self.thought_core = CorticalThoughtCore(
+            self.d_model, selected["thought_core"],
+            min_thought_ticks=min_thought_ticks,
+            max_thought_ticks=max_thought_ticks,
+            certainty_target=certainty_target,
+        )
         self.planner_affect = PlannerAffect(self.d_model, selected["planner_affect"])
         # External data is deliberately not an nn.Module and never enters state_dict().
         self.permanent_store: SQLiteSemanticMemory | None = None
@@ -113,7 +121,10 @@ class QixiNet2B(nn.Module):
                 next_frames: torch.Tensor | None = None,
                 external_memory_context: torch.Tensor | None = None,
                 external_memory_byte_patches: torch.Tensor | None = None,
-                external_memory_frames: torch.Tensor | None = None) -> dict[str, torch.Tensor | None]:
+                external_memory_frames: torch.Tensor | None = None,
+                previous_affect: torch.Tensor | None = None,
+                affect_dt: float = 1.0,
+                harm_signal: torch.Tensor | float | None = None) -> dict[str, torch.Tensor | None]:
         z = self.perception(byte_patches, frames)
         next_z = None
         if next_byte_patches is not None:
@@ -135,6 +146,29 @@ class QixiNet2B(nn.Module):
             )
         elif external_memory_frames is not None:
             raise ValueError("external_memory_byte_patches is required with external_memory_frames")
+        # Normalize per-sample JEPA prediction error into [0,1]. During training,
+        # only high-surprise transitions write one-shot FP32 fast memory. The
+        # runtime state is a checkpointed buffer, not an optimizer parameter.
+        surprise_score = None
+        if world["target"] is not None:
+            prediction_error = (
+                world["prediction"].detach().float() - world["target"].detach().float()
+            ).square().mean(dim=(1, 2))
+            target_energy = world["target"].detach().float().square().mean(
+                dim=(1, 2)
+            ).clamp_min(1e-6)
+            relative_error = prediction_error / target_energy
+            surprise_score = relative_error / (1.0 + relative_error)
+            if self.training:
+                for batch_index in range(z.shape[0]):
+                    self.memory.write_one_shot(
+                        z[batch_index].detach().mean(dim=0),
+                        world["target"][batch_index].detach().mean(dim=0),
+                        float(surprise_score[batch_index].detach().cpu().item()),
+                        threshold=0.8,
+                        forgetting=0.005,
+                    )
+
         # Keep external data out of the generic working-state pathway; it
         # enters the cortical volume through the explicit memory-interface face.
         memory = self.memory(z + world["prediction"])
@@ -153,15 +187,23 @@ class QixiNet2B(nn.Module):
             z + world["prediction"] + memory,
             memory_context=external_memory_context,
         )
-        policy = self.planner_affect(thought["thought"])
+        policy = self.planner_affect(
+            thought["thought"], previous_affect,
+            dt=affect_dt, harm_signal=harm_signal,
+        )
         return {
             "latent": z,
             "predicted_next_latent": world["prediction"],
             "jepa_loss": world["loss"],
             "thought": thought["thought"],
             "certainty": thought["certainty"],
+            "thought_ticks": thought["thought_ticks"],
+            "critic_uncertainty": thought["critic_uncertainty"],
             "selected_banks": thought["selected_banks"],
+            "surprise_score": surprise_score,
             "action_scores": policy["action_scores"],
             "action_probabilities": policy["action_probabilities"],
+            "expected_free_energy": policy["expected_free_energy"],
             "affect": policy["affect"],
+            "repair_drive": policy["repair_drive"],
         }
