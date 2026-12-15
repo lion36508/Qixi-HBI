@@ -17,7 +17,8 @@ from torch.utils.data.distributed import DistributedSampler
 from src.qixi2b.brain import QixiNet2B
 from src.qixi2b.dataset import JsonlTransitionDataset, collate_transitions
 from src.qixi2b.train_utils import (
-    distributed_rank, make_synthetic_batch, move_runtime_buffers, resolve_device, save_rank_checkpoint,
+    distributed_rank, make_synthetic_batch, move_runtime_buffers, resolve_device,
+    save_dcp_model_checkpoint,
 )
 from verify_2b import verify
 
@@ -148,7 +149,9 @@ def main() -> int:
             print(json.dumps({"step": step, "loss": float(loss.detach().cpu()),
                               "world_size": world_size, "device": str(device)}))
 
-    save_rank_checkpoint(model, optimizer, args.output, args.steps, rank)
+    checkpoint_path = save_dcp_model_checkpoint(model, args.output, args.steps)
+    if rank == 0:
+        print(json.dumps({"checkpoint": str(checkpoint_path), "format": "pytorch-dcp"}))
     if torch.distributed.is_initialized():
         torch.distributed.barrier()
     return 0

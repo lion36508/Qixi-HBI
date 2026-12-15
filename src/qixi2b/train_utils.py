@@ -75,3 +75,42 @@ def move_runtime_buffers(model, device: torch.device):
         for name, buffer in module.named_buffers(recurse=False):
             setattr(module, name, buffer.to(device=device))
     return model
+
+
+def save_dcp_model_checkpoint(model, output: str | Path, step: int) -> Path:
+    """Save an FSDP2/DTensor model state across ranks using PyTorch DCP."""
+    import torch.distributed.checkpoint as dcp
+
+    destination = Path(output)
+    destination.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = destination / f"step-{int(step):08d}"
+    state = {
+        "model": model.state_dict(),
+        "step": torch.tensor(int(step), dtype=torch.int64),
+    }
+    dcp.save(state_dict=state, checkpoint_id=str(checkpoint_path))
+    return checkpoint_path
+
+
+def load_dcp_model_checkpoint(model, checkpoint_path: str | Path) -> int:
+    """Load a DCP-sharded model checkpoint into the current rank topology."""
+    import torch.distributed.checkpoint as dcp
+
+    path = Path(checkpoint_path)
+    if path.is_dir() and not (path / ".metadata").exists():
+        candidates = sorted(
+            child for child in path.glob("step-*")
+            if child.is_dir() and (child / ".metadata").exists()
+        )
+        if not candidates:
+            raise FileNotFoundError(f"No DCP step-* checkpoint found under {path}")
+        path = candidates[-1]
+    if not (path / ".metadata").exists():
+        raise FileNotFoundError(f"DCP checkpoint metadata missing under {path}")
+    state = {
+        "model": model.state_dict(),
+        "step": torch.zeros((), dtype=torch.int64),
+    }
+    dcp.load(state_dict=state, checkpoint_id=str(path))
+    model.load_state_dict(state["model"], strict=True)
+    return int(state["step"].item())

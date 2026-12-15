@@ -11,7 +11,10 @@ import torch
 from src.qixi.world import SpatialLifeWorld
 from src.qixi2b.brain import QixiNet2B
 from src.qixi2b.perception_io import BytePatchPerception
-from src.qixi2b.train_utils import move_runtime_buffers, resolve_device, save_rank_checkpoint
+from src.qixi2b.train_utils import (
+    load_dcp_model_checkpoint, move_runtime_buffers, resolve_device,
+    save_dcp_model_checkpoint,
+)
 from train_stage1 import _wrap_distributed
 
 
@@ -75,20 +78,14 @@ def main() -> int:
         raise RuntimeError("Full QIXI-2B stage-2 optimization is not intended for CPU.")
     rank = int(os.environ.get("RANK", "0"))
     checkpoint_path = Path(args.checkpoint)
-    if checkpoint_path.is_dir():
-        candidates = sorted(checkpoint_path.glob(f"stage1-rank-{rank:02d}-step-*.pt"))
-        if not candidates:
-            raise FileNotFoundError(f"No rank-{rank} checkpoint found in {checkpoint_path}")
-        checkpoint_path = candidates[-1]
-    if not checkpoint_path.is_file():
+    if not checkpoint_path.exists():
         raise FileNotFoundError(checkpoint_path)
 
     model = QixiNet2B()
     move_runtime_buffers(model, device)
     model = _wrap_distributed(model, device)
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    state = checkpoint.get("model", checkpoint)
-    model.load_state_dict(state, strict=True)
+    load_dcp_model_checkpoint(model, checkpoint_path)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     model.train()
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     world = SpatialLifeWorld()
@@ -146,12 +143,14 @@ def main() -> int:
                 "loss": float(loss.detach().cpu()),
             }, ensure_ascii=False) + "\n")
             if step % 20 == 0:
-                torch.save({"model": model.state_dict(), "step": step},
-                           output_dir / f"qixi2b-stage2-rank-{rank:02d}-step-{step:08d}.pt")
+                save_dcp_model_checkpoint(
+                    model, output_dir, step
+                )
 
-    save_rank_checkpoint(model, optimizer, output_dir, args.steps, rank)
+    final_checkpoint = save_dcp_model_checkpoint(model, output_dir, args.steps)
     print(json.dumps({"rank": rank, "steps": args.steps, "world": world.snapshot(),
-                      "checkpoint_directory": str(output_dir)}, indent=2))
+                      "checkpoint_directory": str(final_checkpoint),
+                      "checkpoint_format": "pytorch-dcp"}, indent=2))
     return 0
 
 
