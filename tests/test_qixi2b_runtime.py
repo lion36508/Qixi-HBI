@@ -8,6 +8,7 @@ torch = pytest.importorskip("torch")
 
 from src.qixi2b.runtime import (
     ACTION_NAMES, QixiAgentRuntime, encode_agent_observation,
+    encode_memory_records, model_observation_payload,
 )
 
 
@@ -105,6 +106,54 @@ def observation(*, episode_id="episode-a", revision=0):
         "rule_revision": revision,
         "last_event": {},
     }
+
+
+def test_model_input_excludes_host_episode_and_object_ids():
+    current = observation()
+    payload = model_observation_payload(current)
+
+    assert "episode_id" not in payload
+    assert "id" not in payload["objects"][0]
+    assert payload["goal"] == current["goal"]
+    assert payload["objects"][0]["distance"] == 1
+    assert current["episode_id"] == "episode-a"
+    assert current["objects"][0]["id"] == "object-a"
+
+    patches, _ = encode_agent_observation(
+        current, device=torch.device("cpu"), max_patches=64
+    )
+    encoded_text = bytes(patches[0].reshape(-1).tolist()).decode("utf-8")
+    assert "episode-a" not in encoded_text
+    assert "object-a" not in encoded_text
+
+
+def test_external_memory_encoder_strips_identity_but_keeps_rule_semantics():
+    records = [{
+        "kind": "rule",
+        "subject": "causal:episode-a:TEST:object-a",
+        "content": {
+            "conditions": {
+                "scope": "episode",
+                "episode_id": "episode-a",
+                "object_id": "object-a",
+                "distance_band": "near",
+            },
+            "effects": {"outcome": "harmful", "forbid_action": "TEST"},
+        },
+        "confidence": 0.9,
+        "coordinates": [0.1, 0.2, -0.8],
+        "distance": 0.1,
+        "verified": True,
+    }]
+    patches, _ = encode_memory_records(
+        records, device=torch.device("cpu"), max_patches=64
+    )
+    encoded_text = bytes(patches[0].reshape(-1).tolist()).decode("utf-8")
+    assert "episode-a" not in encoded_text
+    assert "object-a" not in encoded_text
+    assert "causal:" not in encoded_text
+    assert "distance_band" in encoded_text
+    assert "forbid_action" in encoded_text
 
 
 def rule_record(*, scope="episode", episode_id="episode-a", revision=0, action="TEST"):

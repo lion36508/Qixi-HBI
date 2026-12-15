@@ -238,6 +238,29 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _model_observation_payload_from_view(visible: dict[str, Any]) -> dict[str, Any]:
+    """Remove host-only identity while preserving observable world state."""
+    payload = {
+        key: value for key, value in visible.items()
+        if key != "episode_id"
+    }
+    payload["objects"] = [
+        {key: value for key, value in item.items() if key != "id"}
+        for item in visible["objects"]
+    ]
+    return payload
+
+
+def model_observation_payload(observation: dict[str, Any]) -> dict[str, Any]:
+    """Return learner-visible state without episode/object identity tokens.
+
+    Episode and object IDs remain available to host-side SQLite retrieval and
+    safety filtering, but are not serialized into the neural byte stream.
+    """
+    visible = _public_observation_view(observation)
+    return _model_observation_payload_from_view(visible)
+
+
 def encode_agent_observation(
     observation: dict[str, Any],
     *,
@@ -251,7 +274,8 @@ def encode_agent_observation(
         raise ValueError("max_patches must be an integer in [1,64]")
     visible = _public_observation_view(observation)
     text = json.dumps(
-        visible, sort_keys=True, ensure_ascii=False, allow_nan=False
+        _model_observation_payload_from_view(visible),
+        sort_keys=True, ensure_ascii=False, allow_nan=False
     )
     patches = BytePatchPerception.encode_utf8(
         [text], device=device, max_patches=max_patches
@@ -277,6 +301,19 @@ def encode_agent_observation(
     frames = frames.expand(-1, patches.shape[1], -1).contiguous()
     return patches, frames
 
+def _without_external_identity(value: Any) -> Any:
+    """Remove identity-bearing keys from records sent into neural inputs."""
+    if isinstance(value, dict):
+        return {
+            key: _without_external_identity(item)
+            for key, item in value.items()
+            if key not in {"id", "episode_id", "object_id", "subject"}
+        }
+    if isinstance(value, (list, tuple)):
+        return [_without_external_identity(item) for item in value]
+    return value
+
+
 def encode_memory_records(
     records: list[dict[str, Any]],
     *,
@@ -289,8 +326,7 @@ def encode_memory_records(
     serialized = [
         {
             "kind": item["kind"],
-            "subject": item["subject"],
-            "content": item["content"],
+            "content": _without_external_identity(item["content"]),
             "confidence": item["confidence"],
             "coordinates": item["coordinates"],
         }

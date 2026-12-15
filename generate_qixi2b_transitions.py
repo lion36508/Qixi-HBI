@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from src.qixi2b.episode_engine import DynamicEpisodeEngine
+from src.qixi2b.runtime import model_observation_payload
 
 
 ACTION_NAMES = (
@@ -54,12 +55,12 @@ def _transition_record(
     # The text intentionally contains only public observations and outcomes.
     # It never serializes SpatialLifeWorld.hidden_rule.
     current_text = json.dumps(
-        {"observation": current},
+        {"observation": model_observation_payload(current)},
         ensure_ascii=False, sort_keys=True, allow_nan=False,
     )
     next_text = json.dumps(
         {
-            "observation": following,
+            "observation": model_observation_payload(following),
             "observed_outcome": {
                 "action": action,
                 "self_caused_harm": bool(event.get("self_caused_harm", False)),

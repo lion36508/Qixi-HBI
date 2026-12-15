@@ -44,6 +44,11 @@ def test_generator_writes_valid_lazy_jsonl_and_action_coverage(tmp_path):
 
     records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     assert all(not _contains_hidden_rule(record) for record in records)
+    for record in records:
+        for field in ("text", "next_text"):
+            learner_observation = json.loads(record[field])["observation"]
+            assert "episode_id" not in learner_observation
+            assert all("id" not in item for item in learner_observation["objects"])
     assert set(summary["action_counts"]) == {
         "MOVE_N", "MOVE_S", "MOVE_E", "MOVE_W",
         "INSPECT", "TEST", "HELP_PARTNER", "REST",
