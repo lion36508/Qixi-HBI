@@ -125,8 +125,8 @@ def test_ema_target_encoder_starts_as_online_copy():
 def test_cortical_functional_zones_and_memory_face_injection():
     stage = CorticalVoxelStage()
     assert stage.sensory_face_mask.shape == (1, 1, 1, 8, 8, 8)
-    assert stage.reasoning_core_mask.sum().item() == 4 * 8 * 8
-    assert stage.planner_lobe_mask.sum().item() == 4 * 8 * 8 * 4
+    assert stage.reasoning_core_mask.sum().item() == 4 * 8 * 4
+    assert stage.planner_lobe_mask.sum().item() == 4 * 8 * 8
     assert stage.memory_face_mask.sum().item() == 8 * 8 * 2
 
     sensory = torch.zeros(1, 1, 2048)

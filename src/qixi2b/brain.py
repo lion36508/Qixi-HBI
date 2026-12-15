@@ -138,6 +138,17 @@ class QixiNet2B(nn.Module):
         # Keep external data out of the generic working-state pathway; it
         # enters the cortical volume through the explicit memory-interface face.
         memory = self.memory(z + world["prediction"])
+        if external_memory_context is not None:
+            if external_memory_context.ndim == 2:
+                external_memory_context = external_memory_context.unsqueeze(1)
+            if external_memory_context.ndim != 3 or external_memory_context.shape[-1] != self.d_model:
+                raise ValueError("external_memory_context must have shape [B,T,d_model] or [B,d_model]")
+            if external_memory_context.shape[0] == 1 and z.shape[0] > 1:
+                external_memory_context = external_memory_context.expand(z.shape[0], -1, -1)
+            if external_memory_context.shape[1] == 1 and z.shape[1] > 1:
+                external_memory_context = external_memory_context.expand(-1, z.shape[1], -1)
+            if external_memory_context.shape != z.shape:
+                raise ValueError("external memory context batch/time dimensions must match the latent")
         thought = self.thought_core(
             z + world["prediction"] + memory,
             memory_context=external_memory_context,
