@@ -80,3 +80,26 @@ def test_affect_rejects_non_finite_external_feedback(signal):
         planner(thought, harm_signal=signal)
     with pytest.raises(ValueError, match="finite"):
         planner(thought, prosocial_signal=signal)
+
+
+def test_prosocial_signal_leaves_unrelated_channels_unchanged():
+    planner = PlannerAffect(d_model=64, budget=10_000)
+    thought = torch.zeros(1, 2, 64)
+    previous = torch.tensor([[0.6, 0.2, 0.1, 0.7, 0.3, 0.1, 0.0]])
+    baseline = planner(thought, previous_affect=previous, dt=0.0)
+    helped = planner(
+        thought, previous_affect=previous, dt=0.0,
+        prosocial_signal=1.0,
+    )
+    assert torch.equal(helped["affect"][:, [1, 2, 4, 6]],
+                       baseline["affect"][:, [1, 2, 4, 6]])
+
+
+def test_harm_signal_leaves_bond_and_humor_channels_unchanged():
+    planner = PlannerAffect(d_model=64, budget=10_000)
+    thought = torch.zeros(1, 2, 64)
+    previous = torch.tensor([[0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]])
+    baseline = planner(thought, previous_affect=previous, dt=0.0)
+    harmed = planner(thought, previous_affect=previous, dt=0.0, harm_signal=1.0)
+    assert torch.equal(harmed["affect"][:, [5, 6]],
+                       baseline["affect"][:, [5, 6]])

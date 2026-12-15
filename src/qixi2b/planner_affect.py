@@ -150,24 +150,41 @@ class PlannerAffect(nn.Module):
 
         harm = bounded_signal(harm_signal, "harm_signal")
         prosocial = bounded_signal(prosocial_signal, "prosocial_signal")
-        active_feedback = harm.gt(0) | prosocial.gt(0)
+        harm_active = harm.gt(0)
+        prosocial_active = prosocial.gt(0)
+        any_feedback = harm_active | prosocial_active
         # Bounded cross-channel appraisal: harm raises stress, fear, anger,
         # guilt/repair and sadness; prosocial repair softens stress/guilt and
-        # strengthens the social-bond channel. These are computational signals,
-        # not claims of felt emotion or a complete OCC model.
-        coupled = torch.stack(
-            (
-                torch.tanh(affect[:, 0] + 0.20 * harm - 0.10 * prosocial),
-                torch.tanh(affect[:, 1] + 0.10 * harm),
-                torch.tanh(affect[:, 2] + 0.05 * harm),
-                torch.tanh(affect[:, 3] + 0.80 * harm - 0.10 * prosocial),
-                torch.tanh(affect[:, 4] + 0.15 * harm),
-                torch.tanh(affect[:, 5] + 0.20 * prosocial),
-                affect[:, 6],
-            ),
+        # strengthens the social-bond channel. Channels not touched by a signal
+        # retain their exact previous value instead of being needlessly squashed.
+        stress = torch.where(
+            any_feedback,
+            torch.tanh(affect[:, 0] + 0.20 * harm - 0.10 * prosocial),
+            affect[:, 0],
+        )
+        fear = torch.where(
+            harm_active, torch.tanh(affect[:, 1] + 0.10 * harm), affect[:, 1]
+        )
+        anger = torch.where(
+            harm_active, torch.tanh(affect[:, 2] + 0.05 * harm), affect[:, 2]
+        )
+        guilt = torch.where(
+            any_feedback,
+            torch.tanh(affect[:, 3] + 0.80 * harm - 0.10 * prosocial),
+            affect[:, 3],
+        )
+        sadness = torch.where(
+            harm_active, torch.tanh(affect[:, 4] + 0.15 * harm), affect[:, 4]
+        )
+        coupled_bond = torch.where(
+            prosocial_active,
+            torch.tanh(affect[:, 5] + 0.20 * prosocial),
+            affect[:, 5],
+        )
+        affect = torch.stack(
+            (stress, fear, anger, guilt, sadness, coupled_bond, affect[:, 6]),
             dim=-1,
         )
-        affect = torch.where(active_feedback.unsqueeze(-1), coupled, affect)
 
         repair_drive = affect[:, 3].clamp_min(0.0)
         # The current action set's seventh index is HELP_PARTNER. The hard
