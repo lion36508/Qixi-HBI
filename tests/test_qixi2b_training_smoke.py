@@ -18,6 +18,22 @@ def test_15m_profile_completes_finite_forward_backward_adamw_step():
     model = QixiNet2B(**kwargs)
     model.train()
 
+    # Force a high JEPA surprise so the real one-shot write path is exercised.
+    def high_surprise_forward(latent, action_ids, next_latent=None):
+        if next_latent is None:
+            raise AssertionError("training smoke must provide the next state")
+        target = torch.full_like(next_latent, 0.1).detach()
+        prediction = latent + 10.0
+        loss = torch.nn.functional.mse_loss(prediction.float(), target.float())
+        return {
+            "latent": latent,
+            "prediction": prediction,
+            "target": target,
+            "loss": loss,
+        }
+
+    model.world_model.forward = high_surprise_forward
+
     current = BytePatchPerception.encode_utf8(
         ["synthetic current state"], max_patches=2
     )
@@ -62,6 +78,9 @@ def test_15m_profile_completes_finite_forward_backward_adamw_step():
         torch.isfinite(parameter).all()
         for parameter in model.parameters()
     )
+    assert outputs["fast_memory_write_count"].item() == 1
+    assert torch.count_nonzero(model.memory.fast_state).item() > 0
+    assert torch.count_nonzero(model.memory.working_slots).item() > 0
     assert torch.isfinite(model.memory.fast_state).all()
 
 
