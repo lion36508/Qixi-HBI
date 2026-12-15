@@ -47,6 +47,51 @@ class WorldJEPA(nn.Module):
             loss = F.mse_loss(prediction.float(), target.float())
         return {"latent": online, "prediction": prediction, "target": target, "loss": loss}
 
+    def imagine_actions(
+        self,
+        latent: torch.Tensor,
+        *,
+        horizon: int = 3,
+        candidate_action_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Roll out all candidate actions in parallel.
+
+        Returns [B,A,H,T,D]. Each candidate action is held fixed for the
+        requested horizon. No environment reward is fabricated here: this is
+        an action-conditioned latent forecast for the planner to evaluate.
+        """
+        if latent.ndim != 3 or latent.shape[-1] != self.d_model:
+            raise ValueError("latent must have shape [B,T,d_model]")
+        if int(horizon) < 1 or int(horizon) > 5:
+            raise ValueError("mental rollout horizon must be in [1,5]")
+        if candidate_action_ids is None:
+            candidate_action_ids = torch.arange(
+                8, device=latent.device, dtype=torch.long
+            )
+        else:
+            candidate_action_ids = torch.as_tensor(
+                candidate_action_ids, device=latent.device, dtype=torch.long
+            ).reshape(-1)
+        if candidate_action_ids.numel() < 1:
+            raise ValueError("at least one candidate action is required")
+        batch, steps, width = latent.shape
+        actions = candidate_action_ids.clamp(0, 63)
+        candidates = actions.numel()
+        state = latent.unsqueeze(1).expand(
+            batch, candidates, steps, width
+        ).reshape(batch * candidates, steps, width)
+        action_context = self.action_embedding(actions).view(
+            1, candidates, 1, width
+        ).expand(batch, candidates, steps, width).reshape(
+            batch * candidates, steps, width
+        )
+        forecasts = []
+        for _ in range(int(horizon)):
+            online = self.online_encoder(state)
+            state = self.predictor(online + action_context)
+            forecasts.append(state.reshape(batch, candidates, steps, width))
+        return torch.stack(forecasts, dim=2)
+
     @torch.no_grad()
     def update_target(self) -> None:
         for online, target in zip(self.online_encoder.parameters(),
