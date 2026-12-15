@@ -585,3 +585,13 @@ bounded numeric AST exactly with SymPy when installed, with a Fraction fallback
 for portable installations. Identifiers, function calls, attribute access,
 oversized expressions and unbounded exponents are rejected. This is a host-side
 arithmetic utility, not an unconstrained code-execution tool.
+
+
+## Accelerator notebooks
+
+The repository includes two hardware-specific launch notebooks:
+
+- `notebooks/QIXI_Colab_T4_15M_50M.ipynb` — single NVIDIA T4 training for the compact 15M or 50M profile. It writes DCP checkpoints, world sidecars, SQLite memory and episode logs directly to mounted Google Drive, with optional private Hugging Face upload.
+- `notebooks/kaggle/QIXI_Kaggle_TPUv5e8_2B.ipynb` — eight-worker 2B Stage-2 FSDP2 training on Kaggle TPU v5e-8. It checks the TorchTPU public launch API and all eight devices before starting, and supports optional private Hugging Face backup. `notebooks/kaggle/kernel-metadata.json` is a Kaggle CLI metadata template; replace the placeholder Kaggle username before pushing.
+
+Both notebooks require a private-repository read-only `GITHUB_TOKEN` secret. The Colab notebook uses `HF_TOKEN` optionally; the Kaggle notebook uses Kaggle Secrets for both tokens. The notebook JSON and embedded Python cells are checked by CI. CI does not provision or run a live T4 or TPU v5e-8 session, so accelerator fit, training stability, convergence and checkpoint-upload behavior still require validation in the user's allocated hardware session.

@@ -255,3 +255,12 @@ This is an initial world-learning improvement, not completion of the full target
 - The critic compares preference, expected free energy, risk, ambiguity and epistemic value. The verifier rejects zero-mass actions; verified SQLite rules and caller allowlists remain applied before deliberation.
 - Added a bounded exact arithmetic utility using SymPy when installed and an exact Fraction fallback. It accepts only numeric AST expressions and rejects code execution, names, attributes, oversized inputs and large exponents.
 - Added runtime integration and regression tests for low-certainty deliberation, high-certainty bypass, safety verification and exact arithmetic.
+
+
+## 2026-12-15 — Compact single-GPU path and accelerator notebooks
+
+- Allowed single-process CUDA training only when the assembled profile budget is exactly 15M or 50M parameters. The 2B profile remains blocked on one device and still requires multi-device FSDP2.
+- Added regression tests for the compact CUDA allowance, the single-device 2B rejection and CPU training rejection.
+- Added a Colab T4 notebook for 15M/50M online Stage-2 training with Drive-backed output and optional private Hugging Face backup.
+- Added a Kaggle TPU v5e-8 notebook for eight-worker 2B FSDP2 training with TorchTPU device/API preflight and optional private Hugging Face backup, plus a Kaggle kernel metadata template.
+- Added CI validation that parses notebook JSON and Python code cells. No live Colab T4 or Kaggle TPU session has been provisioned or executed from this repository task.

@@ -125,14 +125,16 @@ or suitability for mobile deployment. Stage-2 checkpoints must be resumed with
 the same profile used to create them.
 
 
-## Colab notebook boundary
+## Accelerator notebook boundary
 
-The guarded Colab notebook uses a user-supplied read-only GitHub secret for the
-private source tree and checks for an eight-device TorchTPU runtime before
-launching. Its notebook JSON and command wiring are covered by repository CI,
-but the notebook has not been executed against a live Colab TPU session. Users
-must separately verify accelerator availability, memory, training stability
-and checkpoint persistence in their own runtime.
+The Colab T4 notebook is configured for single-GPU Stage-2 training with the
+15M/50M profiles only. The Kaggle notebook is configured for 2B Stage-2 FSDP2
+training with eight TorchTPU devices on TPU v5e-8. Both require the user to
+provide private-repository and optional Hugging Face secrets. Notebook JSON
+and embedded Python cells are checked by CI, but neither notebook has been
+executed against a live T4 or Kaggle TPU v5e-8 session. Hardware fit, FSDP2
+collective compatibility, training stability, convergence and backup uploads
+remain unverified until users run them on their allocated accelerators.
 
 ## Reusable inference adapter
 

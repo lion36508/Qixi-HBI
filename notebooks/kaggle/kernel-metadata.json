@@ -1,0 +1,12 @@
+{
+  "id": "YOUR_KAGGLE_USERNAME/qixi-hbi-2b-tpu-v5e8",
+  "title": "QIXI-HBI 2B World-First Training (TPU v5e-8)",
+  "code_file": "QIXI_Kaggle_TPUv5e8_2B.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": "true",
+  "enable_gpu": "false",
+  "enable_tpu": "true",
+  "machine_shape": "TpuV5E8",
+  "docker_image_pinning_type": "latest"
+}
