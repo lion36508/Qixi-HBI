@@ -1,0 +1,3 @@
+# Runtime dependency for the Hugging Face Gradio UI.
+# The cognitive engine, simulation and benchmark use Python standard library only.
+gradio>=5.0,<7.0

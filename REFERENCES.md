@@ -1,0 +1,57 @@
+# QIXI-HBI research references
+
+These are research citations and upstream inspiration. They are not runtime
+dependencies, and QIXI-HBI does not claim to reproduce their published results.
+
+## Part 1 — Sensorimotor perception
+- [Thousand Brains Project — Monty](https://github.com/thousandbrainsproject/tbp.monty)
+- [Thousand Brains Project](https://thousandbrains.org/)
+
+## Part 2 — Predictive world models
+- [V-JEPA 2 official code](https://github.com/facebookresearch/vjepa2)
+- [V-JEPA 2 paper, arXiv:2506.09985](https://arxiv.org/abs/2506.09985)
+
+## Part 3 — Efficient computation and spiking networks
+- [Microsoft T-MAC](https://github.com/microsoft/T-MAC)
+- [Microsoft BitNet](https://github.com/microsoft/BitNet)
+- [SpikingJelly](https://github.com/fangwei123456/spikingjelly)
+- [Spiking neural networks survey](https://arxiv.org/abs/1904.09934)
+
+## Parts 4 and 8 — Belief states and active inference
+- [pymdp](https://github.com/infer-actively/pymdp)
+- [Active Inference Institute](https://www.activeinference.org/)
+- [OpenSpiel](https://github.com/google-deepmind/open_spiel)
+
+## Part 5 — Fast and long-term memory
+- [Titans: Learning to Memorize at Test Time, arXiv:2501.00663](https://arxiv.org/abs/2501.00663)
+- [lucidrains/titans-pytorch](https://github.com/lucidrains/titans-pytorch)
+- [pafos-ai/titans-trainer](https://github.com/pafos-ai/titans-trainer) — independent community project, not Google's official code.
+
+## Part 6 — External knowledge and retrieval
+- [SQLite](https://www.sqlite.org/)
+- [FAISS](https://github.com/facebookresearch/faiss)
+- [NetworkX](https://github.com/networkx/networkx)
+- [SimHash reference](https://github.com/1e0ng/simhash)
+
+## Part 7 — Continuous thought and symbolic reasoning
+- [Sakana AI — Continuous Thought Machines](https://github.com/SakanaAI/continuous-thought-machines)
+- [CTM technical report, arXiv:2505.05522](https://arxiv.org/abs/2505.05522)
+- [SymPy](https://github.com/sympy/sympy)
+
+## Part 9 — Computational affect and safety
+- [OCC model of emotion — Ortony, Clore and Collins](https://doi.org/10.1017/CBO9780511571299)
+- [Ornstein–Uhlenbeck process](https://en.wikipedia.org/wiki/Ornstein%E2%80%93Uhlenbeck_process)
+
+## Part 10 — Complementary learning systems
+- [Complementary learning systems within the hippocampus, Philosophical Transactions B (2026)](https://doi.org/10.1098/rstb.2025.0243)
+- [meta-CLS implementation](https://github.com/schapirolab/meta-CLS) — related 2025 meta-learning work, not an implementation of the separate 2026 review.
+- [La-MAML](https://github.com/montrealrobotics/La-MAML)
+
+## Implementation boundary
+
+The current portable core uses small original Python mechanisms inspired by
+these concepts. It does not import or reproduce Monty, V-JEPA, Titans,
+SpikingJelly, pymdp, FAISS, NetworkX, SymPy or Continuous Thought Machines.
+The exploratory emotionist-ai and viva_emotion repositories are omitted from
+this research reference list. No third-party source code or model weights are
+bundled by this repository.

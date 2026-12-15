@@ -1,83 +1,92 @@
-# QIXI-HBI
+---
+title: QIXI-HBI
+emoji: 🧠
+colorFrom: blue
+colorTo: purple
+sdk: gradio
+app_file: app.py
+pinned: false
+---
 
-Brain-first cognitive architecture research prototype.
+# QIXI-HBI — Unified Brain-First Prototype
 
-## Current code
+QIXI-HBI is an experimental non-transformer cognitive-architecture prototype.
+It connects spatial perception, online state-transition prediction, ternary and
+event-driven primitives, bounded memory, external SQLite knowledge, deliberation,
+2D planning, computational affect, hard action filtering and a wake/idle/sleep loop.
 
-The ten original integration modules are in the repository root:
+This is **not AGI**, not a biological brain model and not evidence of consciousness.
+Its world is synthetic and its predictor is a small online EMA, not V-JEPA 2.
 
-1. `01_perception_frames.py` — sensorimotor/reference-frame perception
-2. `02_world_predictor.py` — abstract transition predictor
-3. `03_low_power_ops.py` — ternary arithmetic and LIF primitives
-4. `04_working_buffer.py` — bounded working memory
-5. `05_episodic_forgetting.py` — surprise-gated episodic memory
-6. `06_permanent_graph.py` — SQLite facts and causal-rule store
-7. `07_fluid_thought_core.py` — bounded deliberation and exact arithmetic
-8. `08_active_planner.py` — grid navigation/planning
-9. `09_drives_affect_safety.py` — drives, affect and hard action allowlist
-10. `10_life_loop_and_lang.py` — wake/idle/sleep orchestration and grounded retrieval
+## One-command runs
 
-This is a research prototype, not a claim of AGI, consciousness, biological equivalence,
-or a proven ultra-low-power system. The upstream repositories below are research
-sources; they are not all wired into the ten runtime modules yet.
+Use Python 3.10 or newer.
 
-## Download the upstream source repositories
+### Full integrated simulation
+~~~bash
+python run_full_brain.py
+~~~
+Writes a snapshot, experience log and SQLite store under artifacts/qixi_brain_v1/.
 
-The upstream projects are tracked as Git submodules pinned to exact commit SHAs.
-This preserves each project's own history, licence and attribution rather than
-copying source files into QIXI-HBI and losing provenance.
+### All seven benchmarks
+~~~bash
+python benchmark_qixi.py
+~~~
+Writes artifacts/BENCHMARK_REPORT.md and artifacts/benchmark_results.json.
 
-For a fresh clone (private-repository authentication may be required):
+### Same A–G suite through pytest
+~~~bash
+pip install -r requirements-dev.txt
+pytest -q
+~~~
 
-```bash
-git clone --recurse-submodules https://github.com/lion36508/Qixi-HBI.git
-cd Qixi-HBI
-```
+The cognitive core and CLI/benchmark use only the Python standard library.
+requirements.txt installs Gradio for the Hugging Face demo. Optional Torch,
+NumPy, NetworkX and SymPy integrations are listed in requirements-research.txt
+and are not needed for the portable core.
 
-For an existing checkout:
+## Supported setup profile
 
-```bash
-bash scripts/bootstrap_oss.sh
-```
+- **PC / Colab:** Python 3.10+, requirements-dev.txt for tests.
+- **Termux:** Python 3.10+; no PyTorch/native graph stack is required for core.
+- **Hugging Face Spaces:** Gradio SDK, requirements.txt, app_file app.py.
 
-To inspect the exact pinned revisions:
+The demo uses a synthetic simulator. It does not access a camera, microphone,
+robot, external service or physical device.
 
-```bash
-git submodule status --recursive
-```
+## Ten connected parts
 
-See [THIRD_PARTY.md](THIRD_PARTY.md) and [THIRD_PARTY.json](THIRD_PARTY.json)
-for the source map, commit pins, licences and integration notes.
+| Part | Runtime component | Function |
+|---|---|---|
+| 1 | SensorimotorPerception | 2D positions and object reference frames |
+| 2 | AbstractWorldModel | Online action-conditioned state-delta predictor |
+| 3 | LowPowerEngine | Ternary accumulation and LIF event activity |
+| 4 | WorkingMemory | Fixed seven-slot scratchpad |
+| 5 | EpisodicMemory | Surprise-gated bounded events and decay |
+| 6 | MemoryController | SQLite facts/rules with SHA-256 integrity |
+| 7 | FluidThoughtCore | Bounded proposal/critic/verifier and exact ALU |
+| 8 | ActivePlanner | Grid navigation, subgoals, lookahead and EFE-inspired score |
+| 9 | DriveAffectSystem + HardSafetyShield | Numeric affect, repair lock and immutable allowlist |
+| 10 | LifeCycle + QixiBrain | Wake/idle/sleep, consolidation and grounded answers |
 
-## Important setup notes
+All parts are orchestrated by src/qixi/brain.py. The environment lives in
+src/qixi/world.py.
 
-- The full source checkout is large (the upstream GitHub size metadata totals about
-  986 MiB-equivalent before nested submodules, Git metadata, datasets or model weights).
-  Download only the submodules you need on constrained devices.
-- T-MAC and BitNet have their own nested submodules. The bootstrap script initializes
-  recursively.
-- Model checkpoints, training datasets and Git-LFS assets are not downloaded by this
-  source-only setup.
-- V-JEPA 2, FAISS, OpenSpiel, SpikingJelly and Titans have substantial native,
-  accelerator or platform-specific requirements. A source checkout does not mean
-  they can run on every Android/ARM CPU.
-- Do not install every research dependency into one environment blindly. Follow each
-  upstream project's own installation instructions and choose only the components
-  needed for the target device.
-- Python's `sqlite3` module already exposes SQLite in the standard library. The
-  separate SQLite engine source tree is therefore not vendored here.
-- The zero-BPE/byte bridge, OU equations and some appraisal/causal logic are research
-  concepts to integrate in QIXI-HBI; there is no single upstream repository for each
-  of those ideas.
+## Research
 
-## Quick smoke demo
+See REFERENCES.md. Those projects are inspiration and citations, not integrated
+dependencies. No upstream code, datasets or model checkpoints are bundled.
 
-The ten-module prototype uses the Python standard library:
+## Limits and safety
 
-```bash
-python 10_life_loop_and_lang.py
-```
+Configured working, episodic and SQLite record capacities are bounded; total
+process RAM, output artifacts and disk usage are not mathematically constant.
+The benchmark reports traced Python allocations, not total RSS.
 
-Optional upstream projects have their own licences. QIXI-HBI has not relicensed
-any of them. No project-level licence is asserted for the original QIXI-HBI code
-in this README.
+Low-power metrics count simulated neuron activity and operations. No watts,
+battery drain, accelerator utilization or physical latency measurements are
+claimed. Affect variables are software state, not felt emotions. HardSafetyShield
+filters only calls routed through this prototype; it is not an OS sandbox or a
+security boundary for external systems.
+
+The benchmark is synthetic and should be read with MODEL_CARD.md.
