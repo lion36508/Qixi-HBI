@@ -54,16 +54,6 @@ def make_synthetic_batch(device: torch.device, batch_size: int = 1,
     return patches, frames, action_ids, next_patches, next_frames
 
 
-def save_rank_checkpoint(model, optimizer, output: str | Path,
-                         step: int, rank: int) -> Path:
-    path = Path(output)
-    path.mkdir(parents=True, exist_ok=True)
-    destination = path / f"stage1-rank-{rank:02d}-step-{step:08d}.pt"
-    torch.save({"step": int(step), "model": model.state_dict(),
-                "optimizer": optimizer.state_dict()}, destination)
-    return destination
-
-
 def move_runtime_buffers(model, device: torch.device):
     """Move registered runtime buffers without materializing or moving FP32 parameters.
 

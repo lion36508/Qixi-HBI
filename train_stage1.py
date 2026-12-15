@@ -73,7 +73,7 @@ def _wrap_distributed(model, device: torch.device):
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--backend", choices=["auto", "tpu", "cuda", "xla", "cpu"], default="auto")
+    parser.add_argument("--backend", choices=["auto", "tpu", "cuda", "cpu"], default="auto")
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--sequence-length", type=int, default=2)
@@ -94,6 +94,8 @@ def main() -> int:
     device = resolve_device(args.backend)
     if device.type == "cpu":
         raise RuntimeError("Full QIXI-2B training is disabled on CPU; use TPU v5e-8 or a suitable multi-GPU host.")
+    if device.type == "xla":
+        raise RuntimeError("The legacy PyTorch/XLA training path is not wired in this release; use TorchTPU.")
     if args.steps < 1:
         raise ValueError("--steps must be positive")
 

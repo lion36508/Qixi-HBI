@@ -66,8 +66,8 @@ def encode_observation(observation: dict, device: torch.device):
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", required=True,
-                        help="Rank-local stage-1 checkpoint file or a directory of rank checkpoint files.")
-    parser.add_argument("--backend", choices=["auto", "tpu", "cuda", "xla", "cpu"], default="auto")
+                        help="Stage-1 PyTorch Distributed Checkpoint directory or its parent output folder.")
+    parser.add_argument("--backend", choices=["auto", "tpu", "cuda", "cpu"], default="auto")
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--learning-rate", type=float, default=1e-6)
     parser.add_argument("--output", default="artifacts/qixi_2b/stage2")
@@ -76,6 +76,10 @@ def main() -> int:
     device = resolve_device(args.backend)
     if device.type == "cpu":
         raise RuntimeError("Full QIXI-2B stage-2 optimization is not intended for CPU.")
+    if device.type == "xla":
+        raise RuntimeError("The legacy PyTorch/XLA training path is not wired in this release; use TorchTPU.")
+    if args.steps < 1:
+        raise ValueError("--steps must be positive")
     rank = int(os.environ.get("RANK", "0"))
     checkpoint_path = Path(args.checkpoint)
     if not checkpoint_path.exists():
@@ -87,12 +91,12 @@ def main() -> int:
     load_dcp_model_checkpoint(model, checkpoint_path)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     model.train()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     world = SpatialLifeWorld()
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
     log_path = output_dir / f"world_episodes_rank_{rank:02d}.jsonl"
 
+    last_checkpoint = None
     with log_path.open("w", encoding="utf-8") as stream:
         reward_baseline = 0.0
         for step in range(1, args.steps + 1):
@@ -143,11 +147,13 @@ def main() -> int:
                 "loss": float(loss.detach().cpu()),
             }, ensure_ascii=False) + "\n")
             if step % 20 == 0:
-                save_dcp_model_checkpoint(
+                last_checkpoint = save_dcp_model_checkpoint(
                     model, output_dir, step
                 )
 
-    final_checkpoint = save_dcp_model_checkpoint(model, output_dir, args.steps)
+    final_checkpoint = last_checkpoint
+    if final_checkpoint is None or args.steps % 20 != 0:
+        final_checkpoint = save_dcp_model_checkpoint(model, output_dir, args.steps)
     print(json.dumps({"rank": rank, "steps": args.steps, "world": world.snapshot(),
                       "checkpoint_directory": str(final_checkpoint),
                       "checkpoint_format": "pytorch-dcp"}, indent=2))
