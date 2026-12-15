@@ -217,3 +217,13 @@ This is a research assembly, not an optimized neuromorphic implementation:
   compiled TPU graph.
 - FisherConsolidator uses CPU BF16 anchors and a per-tensor Fisher scalar.
   This is a memory-bounded EWC approximation, not a full diagonal Fisher matrix.
+
+
+### Explicit 3D functional-zone wiring
+
+Each cortical voxel stage carries non-trainable boolean masks for the sensory
+face (Z=0..1), reasoning core (X=2..5, Z=2..5), planner/affect side lobes
+(X=0..1 and X=6..7), and memory interface face (Z=6..7). The masks overlap
+where the blueprint's side lobes and memory face intersect. Retrieved SQLite
+context is injected through the memory-face mask on the first cortical stage;
+it is not flattened into the ordinary latent working-state pathway.

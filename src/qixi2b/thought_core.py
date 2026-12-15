@@ -75,6 +75,18 @@ class CorticalVoxelStage(nn.Module):
         mask[0, 0, 1, 0, 1] = mask[0, 0, 1, 2, 1] = 1
         mask[0, 0, 1, 1, 0] = mask[0, 0, 1, 1, 2] = 1
         self.register_buffer("cross_mask", mask, persistent=False)
+        # Functional zones intentionally overlap at the side-lobe/memory-face edges.
+        x_coords = torch.arange(shape[0]).view(shape[0], 1, 1)
+        z_coords = torch.arange(shape[2]).view(1, 1, shape[2])
+        sensory = (z_coords <= 1).expand(shape)
+        reasoning = ((x_coords >= 2) & (x_coords <= 5)
+                     & (z_coords >= 2) & (z_coords <= 5)).expand(shape)
+        planner = ((x_coords <= 1) | (x_coords >= 6)).expand(shape)
+        memory_face = (z_coords >= 6).expand(shape)
+        self.register_buffer("sensory_face_mask", sensory.view(1, 1, 1, *shape), persistent=False)
+        self.register_buffer("reasoning_core_mask", reasoning.view(1, 1, 1, *shape), persistent=False)
+        self.register_buffer("planner_lobe_mask", planner.view(1, 1, 1, *shape), persistent=False)
+        self.register_buffer("memory_face_mask", memory_face.view(1, 1, 1, *shape), persistent=False)
         src, dst = _shortcut_pairs(shape, white_matter_fraction)
         self.register_buffer("src_idx", torch.tensor(src, dtype=torch.long, device="cpu"), persistent=False)
         self.register_buffer("dst_idx", torch.tensor(dst, dtype=torch.long, device="cpu"), persistent=False)
@@ -83,19 +95,29 @@ class CorticalVoxelStage(nn.Module):
         nn.init.normal_(self.white_matter_weights, mean=0.0, std=0.02)
         self.white_matter_count = len(src)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor,
+                memory_context: torch.Tensor | None = None) -> torch.Tensor:
         batch, steps, width = x.shape
         if width != self.columns * self.channels:
             raise ValueError("thought latent width must equal 512 columns × cortical channels")
         sequence = x.reshape(batch, steps, self.channels, *self.shape)
+        memory_sequence = None
+        if memory_context is not None:
+            if memory_context.shape != x.shape:
+                raise ValueError("memory_context must match the cortical latent shape [B,T,2048]")
+            memory_grid = memory_context.reshape(batch, steps, self.channels, *self.shape)
+            memory_sequence = memory_grid * self.memory_face_mask.to(
+                device=memory_grid.device, dtype=memory_grid.dtype
+            )
+
         kernel = ternary_ste(self.conv_weight) * self.cross_mask.to(self.conv_weight.device)
         edge_weight = ternary_ste(self.white_matter_weights).transpose(0, 1)
         voltage = torch.zeros_like(sequence[:, 0])
         previous_spikes = torch.zeros_like(voltage)
         outputs = []
 
-        # The recurrence is over sequence ticks only; spatial communication is
-        # vectorized with Conv3d and gather/scatter over the sparse edge list.
+        # The input latent occupies the full 3D cortical lattice. Retrieved
+        # permanent-memory context is separately injected only through Z=6..7.
         for tick in range(steps):
             local = F.conv3d(previous_spikes, kernel.to(dtype=previous_spikes.dtype),
                              padding=1)
@@ -109,6 +131,8 @@ class CorticalVoxelStage(nn.Module):
             white_matter = white_matter.reshape(batch, self.channels, *self.shape)
 
             current = sequence[:, tick] + local + white_matter
+            if memory_sequence is not None:
+                current = current + memory_sequence[:, tick]
             voltage = 0.85 * voltage + current
             spikes = lif_spike(voltage - 1.0)
             voltage = voltage - spikes.detach()
@@ -139,10 +163,13 @@ class CorticalThoughtCore(nn.Module):
         self.fixed_parameter_count = fixed
         self.refiner = BudgetedMLP(self.d_model, int(budget) - fixed, depth=self.stages)
 
-    def forward(self, latent: torch.Tensor) -> dict[str, torch.Tensor]:
+    def forward(self, latent: torch.Tensor,
+                memory_context: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         x = latent
         for index in range(self.stages):
-            x = self.voxel_stages[index](x)
+            x = self.voxel_stages[index](
+                x, memory_context if index == 0 else None
+            )
             x = self.refiner.forward_stage(index, x)
         pooled = x.mean(dim=1)
         scores = self.router(pooled)

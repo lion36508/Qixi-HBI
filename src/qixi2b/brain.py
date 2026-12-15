@@ -135,8 +135,13 @@ class QixiNet2B(nn.Module):
             )
         elif external_memory_frames is not None:
             raise ValueError("external_memory_byte_patches is required with external_memory_frames")
-        memory = self.memory(z + world["prediction"], external_memory_context)
-        thought = self.thought_core(z + world["prediction"] + memory)
+        # Keep external data out of the generic working-state pathway; it
+        # enters the cortical volume through the explicit memory-interface face.
+        memory = self.memory(z + world["prediction"])
+        thought = self.thought_core(
+            z + world["prediction"] + memory,
+            memory_context=external_memory_context,
+        )
         policy = self.planner_affect(thought["thought"])
         return {
             "latent": z,
