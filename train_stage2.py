@@ -190,16 +190,19 @@ def main() -> int:
     model.train()
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
-    world_resume_path = output_dir / f"world_state_rank_{rank:02d}.json"
-    if start_step > 0 and world_resume_path.exists():
+    def world_resume_path_for(step: int) -> Path:
+        return output_dir / f"world_state_rank_{rank:02d}_step-{int(step):08d}.json"
+
+    if start_step > 0:
+        world_resume_path = world_resume_path_for(start_step)
+        if not world_resume_path.exists():
+            raise FileNotFoundError(
+                f"missing simulator-state sidecar for DCP step {start_step}: {world_resume_path}"
+            )
         world, reward_baseline = load_world_resume(
             world_resume_path, expected_step=start_step
         )
     else:
-        if start_step > 0:
-            raise FileNotFoundError(
-                f"missing simulator-state sidecar for DCP step {start_step}: {world_resume_path}"
-            )
         world, reward_baseline = SpatialLifeWorld(), 0.0
     # Keep one SQLite store per worker to avoid local-file write contention.
     # This store is external to the neural state_dict and follows the worker.
@@ -281,7 +284,7 @@ def main() -> int:
                     model, output_dir, step, optimizer
                 )
                 save_world_resume(
-                    world_resume_path, world, step=step,
+                    world_resume_path_for(step), world, step=step,
                     reward_baseline=reward_baseline,
                 )
 
@@ -289,7 +292,7 @@ def main() -> int:
     if final_checkpoint is None or target_step % args.checkpoint_every != 0:
         final_checkpoint = save_dcp_model_checkpoint(model, output_dir, target_step, optimizer)
     save_world_resume(
-        world_resume_path, world, step=target_step,
+        world_resume_path_for(target_step), world, step=target_step,
         reward_baseline=reward_baseline,
     )
     memory_stats = brain.permanent_store.stats() if brain.permanent_store else {}
