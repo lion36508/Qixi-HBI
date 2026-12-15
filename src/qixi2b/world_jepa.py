@@ -44,7 +44,7 @@ class WorldJEPA(nn.Module):
         if next_latent is not None:
             with torch.no_grad():
                 target = self.target_encoder(next_latent)
-            loss = F.mse_loss(prediction, target)
+            loss = F.mse_loss(prediction.float(), target.float())
         return {"latent": online, "prediction": prediction, "target": target, "loss": loss}
 
     @torch.no_grad()

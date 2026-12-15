@@ -135,14 +135,19 @@ bash scripts/launch_tpu_stage1.sh --dataset datasets/qixi2b_transitions.jsonl --
 
 # The included sample is synthetic format data, not a training corpus.
 
-# After stage 1 produces per-rank checkpoint shards:
+# Stage 1 writes PyTorch DCP checkpoint directories (one shared `step-XXXXXXXX` directory, not per-rank `.pt` files). Pass that directory or its parent to stage 2:
 bash scripts/launch_tpu_stage2.sh artifacts/qixi_2b/stage1 --steps 100
 
-# Pack a consolidated/merged trained state dict for a separate inference runtime.
-python pack_lowbit.py --checkpoint <trained-checkpoint> --output qixi2b-ternary-2bit.pt
+# Export a full CPU-offloaded model state from the sharded DCP checkpoint.
+torchrun --nproc_per_node=8 export_full_state.py --backend tpu \
+  --checkpoint artifacts/qixi_2b/stage2 --output artifacts/qixi_2b/qixi2b-full-state.pt
+
+# Pack the exported full state dict into 2-bit ternary symbols.
+python pack_lowbit.py --checkpoint artifacts/qixi_2b/qixi2b-full-state.pt \
+  --output qixi2b-ternary-2bit.pt
 ~~~
 
-The `train_stage1.py` command without `--train` is an audit-only dry run. For stage-1 learning, pass a curated JSONL transition file with --dataset; omit it only for synthetic wiring smoke batches. The streaming-indexed dataset format and a tiny synthetic example are documented under datasets/. The launch scripts use TorchTPU's documented topology-discovery helper and one process per device. Real training requires a provisioned eight-chip TPU slice, TorchTPU, a compatible distributed runtime, and checkpoint storage. The repository CI verifies meta assembly and CPU component tests only; it does not allocate 2B weights or run TPU training.
+Stage 1 and stage 2 save sharded weights with PyTorch Distributed Checkpoint (DCP); `export_full_state.py` gathers a CPU-offloaded full state on rank 0 for the current packer. The `train_stage1.py` command without `--train` is an audit-only dry run. For stage-1 learning, pass a curated JSONL transition file with --dataset; omit it only for synthetic wiring smoke batches. The streaming-indexed dataset format and a tiny synthetic example are documented under datasets/. The launch scripts use TorchTPU's documented topology-discovery helper and one process per device. Real training requires a provisioned eight-chip TPU slice, TorchTPU, a compatible distributed runtime, and checkpoint storage. The repository CI verifies meta assembly and CPU component tests only; it does not allocate 2B weights or run TPU training.
 
 For new Cloud TPU work, the current PyTorch documentation recommends the
 PyTorch-native TorchTPU backend (torch_tpu); PyTorch/XLA remains a legacy

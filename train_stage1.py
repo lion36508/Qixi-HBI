@@ -55,7 +55,10 @@ def _wrap_distributed(model, device: torch.device):
         )
         # FSDP2 wraps from leaves towards the root and moves managed tensors
         # to the mesh device during wrapping.
-        fully_shard(model.thought_core.refiner, mesh=mesh, mp_policy=mixed_precision)
+        # Do not independently wrap the refiner: CorticalThoughtCore invokes
+        # refiner.forward_stage() for each internal tick, which is a direct method
+        # call rather than refiner(...). The parent thought_core FSDP group must
+        # own/refetch those weights for the entire core forward.
         for stage in model.thought_core.voxel_stages:
             fully_shard(stage, mesh=mesh, mp_policy=mixed_precision)
         fully_shard(model.thought_core, mesh=mesh, mp_policy=mixed_precision)
