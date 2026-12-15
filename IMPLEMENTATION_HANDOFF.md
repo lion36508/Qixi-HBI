@@ -98,3 +98,11 @@ The following follow-up changes were committed directly to `main`; no additional
 These additions keep the declared trainable parameter budget at exactly 2,000,000,000; runtime memory tensors are buffers rather than added trainable parameters. The thought-tick loop is a recurrent sparse-bank feedback loop following the 24-stage cortical pass, not 1–16 extra full 24-stage passes. EFE components remain learned latent estimates, not calibrated risk or preference probabilities, and multi-step candidate-action world rollouts are still pending.
 
 The new CI run must be checked against the latest `main` head before marking these changes green. This CI is CPU/meta validation only; it does not start TPU training or measure accelerator HBM.
+
+
+- `1f4a408729949920a4e527f3697391d8a1c08f4d` — add parallel action-conditioned JEPA latent rollouts (1–5 steps).
+- `e839476d23694bfaedb82c5d69a66a32a7423417`, `63b6c61029e058b2045c3fe416b5d799d7172d99` — evaluate terminal imagined states with EFE-style candidate scoring and expose optional root forward rollouts.
+- `6081c36a555615b7b4217204fa692560555bd768`, `5cf75208a2886090dfdb0b9cc8ebe75111da112f`, `f88aee2b6d0c697bfd55eb97d7e1683bebf1b73e` — Stage-2 defaults to a three-step planner rollout with a configurable 1–5 horizon; config records the default.
+- `f8bdc1489821bda4bad823a6d655a105a984133c`, `06f92567f530971ee0d330775e985e0542e26663` — test EFE scoring over candidate trajectories and JEPA rollout shapes.
+- `6e6e76a2ab5a6d632fec3b57c4130f55a68cb6f7` — refresh blueprint audit for candidate-action rollouts.
+
