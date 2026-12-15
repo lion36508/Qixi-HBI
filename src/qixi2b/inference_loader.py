@@ -57,25 +57,35 @@ def load_exported_qixi_model(
     if not source.is_file():
         raise FileNotFoundError(source)
 
+    target = torch.device(device)
+    if target.type == "meta":
+        raise ValueError("inference model cannot be loaded onto the meta device")
+
     selected_profile = load_profile(profile)
     payload = torch.load(source, map_location="cpu", weights_only=True)
     if isinstance(payload, Mapping):
         declared_profile = payload.get("profile")
-        if (
-            declared_profile is not None
-            and str(declared_profile).lower() != selected_profile["name"]
+        if declared_profile is not None:
+            if not isinstance(declared_profile, str):
+                raise ValueError("checkpoint profile metadata must be a string")
+            if declared_profile.lower() != selected_profile["name"]:
+                raise ValueError(
+                    f"checkpoint profile {declared_profile!r} does not match "
+                    f"requested profile {selected_profile['name']!r}"
+                )
+        format_version = payload.get("format_version")
+        if format_version is not None and (
+            isinstance(format_version, bool)
+            or not isinstance(format_version, int)
+            or format_version != 1
         ):
             raise ValueError(
-                f"checkpoint profile {declared_profile!r} does not match "
-                f"requested profile {selected_profile['name']!r}"
+                f"unsupported exported checkpoint format_version {format_version!r}; expected 1"
             )
     state = _extract_tensor_state(payload)
 
     model = QixiNet2B(**selected_profile["model_kwargs"])
     model.load_state_dict(state, strict=True)
-    target = torch.device(device)
-    if target.type == "meta":
-        raise ValueError("inference model cannot be moved to the meta device")
     model.to(target)
     model.eval()
     return model
