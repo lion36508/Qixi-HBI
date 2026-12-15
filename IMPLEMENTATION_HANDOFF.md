@@ -272,3 +272,13 @@ This is an initial world-learning improvement, not completion of the full target
 - Added QixiAgentRuntime.answer_from_experience(question): it returns only records whose SHA-256 digest verifies and formats the stored fact/rule content without generative completion.
 - Unknown queries, disconnected memory and matching records with failed integrity checks return explicit abstention.
 - Added tests for a grounded stored answer, unknown-question abstention and corrupted-digest abstention.
+
+
+## 2026-12-15 — Fixed-width structured 3D sensor input
+
+- Replaced the live observation JSON-prefix byte encoding with an eight-patch, 32-byte typed world-sensor record.
+- The record carries agent pose/energy, partner pose/trust, world dimensions/depth/step, goal/rule revision, nearest-object xyz/distance, shape/brightness/color/mass class and last-action/outcome/collision/risk signals.
+- Added aligned six-float per-patch reference frames for agent, partner and object xyz plus relative 3D offsets.
+- Added raw-byte patch packing for structured sensors; UTF-8 encoding remains available for secondary language and external-memory payloads.
+- Made eight patches the minimum valid world sensor budget, preventing silent truncation of core observation fields.
+- Added regression coverage for complete field preservation, xyz reference-frame alignment and episode/object identity independence.

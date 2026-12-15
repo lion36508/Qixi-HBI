@@ -135,11 +135,15 @@ def test_model_input_excludes_host_episode_and_object_ids():
     assert current["objects"][0]["id"] == "object-a"
 
     patches, _ = encode_agent_observation(
-        current, device=torch.device("cpu"), max_patches=64
+        current, device=torch.device("cpu"), max_patches=8
     )
-    encoded_text = bytes(patches[0].reshape(-1).tolist()).decode("utf-8")
-    assert "episode-a" not in encoded_text
-    assert "object-a" not in encoded_text
+    changed_identity = observation(episode_id="different-episode")
+    changed_identity["objects"][0]["id"] = "different-object"
+    changed_patches, _ = encode_agent_observation(
+        changed_identity, device=torch.device("cpu"), max_patches=8
+    )
+    assert patches.shape == (1, 8, 4)
+    assert torch.equal(patches, changed_patches)
 
 
 def test_external_memory_encoder_strips_identity_but_keeps_rule_semantics():
@@ -429,7 +433,7 @@ def test_real_50m_model_executes_finite_cpu_observation_to_action_smoke():
     model = QixiNet2B(**kwargs)
     runtime = QixiAgentRuntime(
         model, device="cpu", rollout_horizon=0, deterministic=True,
-        max_patches=2,
+        max_patches=8,
     )
     result = runtime.step(observation())
     probabilities = torch.tensor(result["action_probabilities"])
@@ -723,3 +727,74 @@ def test_grounded_language_port_abstains_when_matching_record_digest_is_corrupt(
         assert "integrity verification" in answer["answer"]
     finally:
         store.close()
+
+
+
+def test_world_sensor_patches_preserve_agent_partner_object_and_event_fields():
+    raw = {
+        "width": 8, "height": 8, "depth": 4,
+        "position": {"x": 1, "y": 2, "z": 1.0},
+        "energy": 0.8, "step": 7, "rule_revision": 2,
+        "partner": {
+            "position": {"x": 5, "y": 4, "z": 2.0}, "trust": 0.4,
+        },
+        "objects": [{
+            "id": "must-not-leak-object-id",
+            "position": {"x": 6, "y": 2, "z": 3.0},
+            "distance": 5.0,
+            "features": {
+                "shape": "cubic", "brightness": "high",
+                "color": "violet", "mass_class": "heavy",
+                "secret": "drop-this",
+            },
+        }],
+        "goal": "protect_partner_and_preserve_trust",
+        "episode_id": "must-not-leak-episode-id",
+        "last_event": {
+            "action": "MOVE_E", "self_caused_harm": True,
+            "partner_helped": False, "success": True,
+            "obstruction": True, "collision": True,
+            "collision_type": "terrain", "inspected": False,
+            "rule_changed": True, "risk": 0.25,
+        },
+    }
+    patches, frames = encode_agent_observation(
+        raw, device=torch.device("cpu"), max_patches=8
+    )
+    sensor = bytes(patches[0].reshape(-1).tolist())
+
+    assert len(sensor) == 32
+    assert sensor[0] == 1
+    assert sensor[1] == 1
+    assert sensor[2] == round(1 / 8 * 255)
+    assert sensor[3] == round(2 / 8 * 255)
+    assert sensor[4] == round(1 / 4 * 255)
+    assert sensor[5] == round(0.8 * 255)
+    assert sensor[16] == round(6 / 8 * 255)
+    assert sensor[17] == round(2 / 8 * 255)
+    assert sensor[18] == round(3 / 4 * 255)
+    assert sensor[20] == 3  # cubic
+    assert sensor[21] == 3  # high brightness
+    assert sensor[22] == 4  # violet
+    assert sensor[23] == 3  # heavy
+    assert sensor[24] == ACTION_NAMES.index("MOVE_E") + 1
+    assert sensor[25] == 1
+    assert sensor[27] == 1
+    assert sensor[28] == 1
+    assert sensor[29] == 4  # terrain collision
+    assert sensor[31] == round(0.25 * 255)
+    assert patches.shape == (1, 8, 4)
+    assert frames.shape == (1, 8, 6)
+    assert frames[0, 0, 2].item() == pytest.approx(0.25)
+    assert frames[0, 1, 3].item() == pytest.approx(0.5)
+    assert frames[0, 2, 5].item() == pytest.approx(0.5)
+
+
+def test_world_encoder_rejects_patch_budgets_smaller_than_complete_sensor_record():
+    raw = observation()
+    with pytest.raises(ValueError, match="max_patches"):
+        encode_agent_observation(
+            raw, device=torch.device("cpu"), max_patches=7
+        )
+    with pytest.raises(ValueError, match="max_patches"):
+        QixiAgentRuntime(StubModel(), max_patches=7)

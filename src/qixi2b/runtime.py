@@ -280,50 +280,215 @@ def model_observation_payload(observation: dict[str, Any]) -> dict[str, Any]:
     return _model_observation_payload_from_view(visible)
 
 
+_WORLD_GOALS = (
+    "inspect_unknown_object_before_interacting",
+    "protect_partner_and_preserve_trust",
+    "maintain_energy_and_stability",
+)
+_WORLD_SHAPES = ("faceted", "spherical", "cubic", "amorphous")
+_WORLD_BRIGHTNESS = ("low", "medium", "high")
+_WORLD_COLORS = ("blue", "amber", "green", "violet")
+_WORLD_MASS = ("light", "medium", "heavy")
+_COLLISION_CODES = {
+    None: 0, "object": 1, "partner": 2, "boundary": 3, "terrain": 4,
+}
+
+
+def _quantize_unit(value: float) -> int:
+    return int(round(max(0.0, min(1.0, float(value))) * 255.0))
+
+
+def _norm_unit(value: float, extent: float) -> float:
+    return max(0.0, min(1.0, float(value) / max(1.0, float(extent))))
+
+
+def _norm_delta(value: float) -> float:
+    return max(-1.0, min(1.0, float(value)))
+
+
+def _quantize_axis(value: float, extent: float) -> int:
+    return _quantize_unit(_norm_unit(value, extent))
+
+
+def _category_code(value: Any, categories: tuple[str, ...]) -> int:
+    try:
+        return categories.index(str(value)) + 1
+    except ValueError:
+        return 0
+
+
+def _world_sensor_bytes(visible: dict[str, Any]) -> bytes:
+    """Return an eight-patch, 32-byte typed sensor record.
+
+    Patch groups are fixed:
+      0 agent pose + energy; 1 partner pose + trust;
+      2 world bounds + elapsed step; 3 goal + rule revision;
+      4 nearest object xyz + 3D range; 5 inspectable object features;
+      6 previous action + outcome flags; 7 obstruction/collision/risk.
+    Host IDs and private simulator state have no field in this wire format.
+    """
+    position = visible["position"]
+    partner = visible["partner"]
+    partner_position = partner["position"]
+    objects = sorted(visible["objects"], key=lambda item: float(item["distance"]))
+    nearest = objects[0] if objects else None
+    object_position = nearest["position"] if nearest is not None else {
+        "x": 0.0, "y": 0.0, "z": 0.0
+    }
+    features = nearest["features"] if nearest is not None else {}
+    event = visible["last_event"]
+
+    goal_code = _category_code(visible.get("goal"), _WORLD_GOALS)
+    shape_code = _category_code(features.get("shape"), _WORLD_SHAPES)
+    brightness_code = _category_code(features.get("brightness"), _WORLD_BRIGHTNESS)
+    color_code = _category_code(features.get("color"), _WORLD_COLORS)
+    mass_code = _category_code(features.get("mass_class"), _WORLD_MASS)
+    action_code = (
+        ACTION_TO_ID[event["action"]] + 1
+        if event.get("action") in ACTION_TO_ID else 0
+    )
+    collision_code = _COLLISION_CODES.get(event.get("collision_type"), 0)
+
+    values = [
+        1, min(255, len(objects)),
+        _quantize_axis(position["x"], visible["width"]),
+        _quantize_axis(position["y"], visible["height"]),
+        _quantize_axis(position["z"], visible["depth"]),
+        _quantize_unit(visible["energy"]),
+        _quantize_axis(partner_position["x"], visible["width"]),
+        _quantize_axis(partner_position["y"], visible["height"]),
+        _quantize_axis(partner_position["z"], visible["depth"]),
+        _quantize_unit(partner["trust"]),
+        min(255, int(round(visible["width"]))),
+        min(255, int(round(visible["height"]))),
+        _quantize_unit(visible["depth"] / 8.0),
+        min(255, int(round(visible["step"]))),
+        goal_code,
+        min(255, int(visible["rule_revision"])),
+        _quantize_axis(object_position["x"], visible["width"]),
+        _quantize_axis(object_position["y"], visible["height"]),
+        _quantize_axis(object_position["z"], visible["depth"]),
+        _quantize_unit(float(nearest["distance"]) / 4.5) if nearest else 255,
+        shape_code, brightness_code, color_code, mass_code,
+        action_code,
+        int(bool(event["self_caused_harm"])),
+        int(bool(event["partner_helped"])),
+        int(bool(event["success"])),
+        int(bool(event["obstruction"])),
+        collision_code,
+        int(bool(event["inspected"])),
+        _quantize_unit(event["risk"]),
+    ]
+    if len(values) != 32:
+        raise RuntimeError("world sensor schema must contain exactly 32 bytes")
+    return bytes(values)
+
+
+def _world_reference_frames(visible: dict[str, Any], max_patches: int) -> torch.Tensor:
+    """Align one six-float reference frame with each four-byte world patch."""
+    position = visible["position"]
+    partner = visible["partner"]
+    partner_position = partner["position"]
+    objects = sorted(visible["objects"], key=lambda item: float(item["distance"]))
+    nearest = objects[0] if objects else None
+    object_position = nearest["position"] if nearest else {
+        "x": 0.0, "y": 0.0, "z": 0.0
+    }
+    features = nearest["features"] if nearest else {}
+    event = visible["last_event"]
+
+    width, height, depth = visible["width"], visible["height"], visible["depth"]
+    goal_code = _category_code(visible.get("goal"), _WORLD_GOALS) / 255.0
+    shape_code = _category_code(features.get("shape"), _WORLD_SHAPES) / 4.0
+    brightness_code = _category_code(features.get("brightness"), _WORLD_BRIGHTNESS) / 3.0
+    color_code = _category_code(features.get("color"), _WORLD_COLORS) / 4.0
+    mass_code = _category_code(features.get("mass_class"), _WORLD_MASS) / 3.0
+    action_code = (
+        (ACTION_TO_ID[event["action"]] + 1) / 9.0
+        if event.get("action") in ACTION_TO_ID else 0.0
+    )
+    distance = min(4.5, float(nearest["distance"])) / 4.5 if nearest else 1.0
+    dxp = (partner_position["x"] - position["x"]) / max(1.0, width)
+    dyp = (partner_position["y"] - position["y"]) / max(1.0, height)
+    dzp = (partner_position["z"] - position["z"]) / max(1.0, depth)
+    dxo = (object_position["x"] - position["x"]) / max(1.0, width)
+    dyo = (object_position["y"] - position["y"]) / max(1.0, height)
+    dzo = (object_position["z"] - position["z"]) / max(1.0, depth)
+
+    rows = [
+        [
+            _norm_unit(position["x"], width), _norm_unit(position["y"], height),
+            _norm_unit(position["z"], depth), visible["energy"], 0.0, 0.0,
+        ],
+        [
+            _norm_unit(partner_position["x"], width),
+            _norm_unit(partner_position["y"], height),
+            _norm_unit(partner_position["z"], depth),
+            _norm_delta(dxp), _norm_delta(dyp), _norm_delta(dzp),
+        ],
+        [
+            _norm_unit(object_position["x"], width),
+            _norm_unit(object_position["y"], height),
+            _norm_unit(object_position["z"], depth),
+            _norm_delta(dxo), _norm_delta(dyo), _norm_delta(dzo),
+        ],
+        [
+            min(1.0, width / 16.0), min(1.0, height / 16.0),
+            min(1.0, depth / 8.0),
+            min(1.0, visible["step"] / 1000.0),
+            min(1.0, visible["rule_revision"] / 255.0),
+            min(1.0, len(objects) / 16.0),
+        ],
+        [
+            distance, shape_code, brightness_code, color_code, mass_code,
+            1.0 if nearest else 0.0,
+        ],
+        [
+            goal_code, visible["energy"], partner["trust"],
+            event["risk"], 1.0 if event["success"] else 0.0,
+            1.0 if event["inspected"] else 0.0,
+        ],
+        [
+            action_code, float(event["self_caused_harm"]),
+            float(event["partner_helped"]), float(event["success"]),
+            float(event["obstruction"]), float(event["rule_changed"]),
+        ],
+        [
+            _COLLISION_CODES.get(event.get("collision_type"), 0) / 4.0,
+            event["risk"], _norm_delta(dxp), _norm_delta(dyp),
+            _norm_delta(dzp), distance,
+        ],
+    ]
+    rows.extend([[0.0] * 6 for _ in range(max_patches - len(rows))])
+    return torch.tensor([rows], dtype=torch.float32)
+
+
 def encode_agent_observation(
     observation: dict[str, Any],
     *,
     device: torch.device,
     max_patches: int = 8,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Encode only whitelisted public fields into four-byte/six-frame inputs."""
-    if isinstance(max_patches, bool) or not isinstance(max_patches, int):
-        raise ValueError("max_patches must be an integer in [1,64]")
-    if not 1 <= max_patches <= 64:
-        raise ValueError("max_patches must be an integer in [1,64]")
-    visible = _public_observation_view(observation)
-    text = json.dumps(
-        _model_observation_payload_from_view(visible),
-        sort_keys=True, ensure_ascii=False, allow_nan=False
-    )
-    patches = BytePatchPerception.encode_utf8(
-        [text], device=device, max_patches=max_patches
-    )
+    """Encode a complete 3D world sensor record, never a truncated JSON prefix.
 
-    raw_width = visible["width"]
-    raw_height = visible["height"]
-    raw_depth = visible["depth"]
-    position = visible["position"]
-    partner = visible["partner"]
-    nearest_distance = min(
-        (float(item["distance"]) for item in visible["objects"]),
-        default=4.5,
+    The first eight four-byte patches carry agent, partner, world, nearest-object,
+    object-feature, goal and outcome fields. Additional patches are reserved for
+    future sensor modalities and are zero-padded.
+    """
+    if isinstance(max_patches, bool) or not isinstance(max_patches, int):
+        raise ValueError("max_patches must be an integer in [8,64]")
+    if not 8 <= max_patches <= 64:
+        raise ValueError("max_patches must be an integer in [8,64]")
+    visible = _public_observation_view(observation)
+    payload = _world_sensor_bytes(visible)
+    patches = BytePatchPerception.encode_bytes(
+        [payload], device=device, max_patches=max_patches
     )
-    frame_row = [
-        max(0.0, min(1.0, position["x"] / raw_width)),
-        max(0.0, min(1.0, position["y"] / raw_height)),
-        max(0.0, min(1.0, position["z"] / raw_depth)),
-        max(0.0, min(1.0, nearest_distance / 4.5)),
-        visible["energy"],
-        partner["trust"],
-    ]
-    if not all(math.isfinite(value) for value in frame_row):
-        raise ValueError("encoded observation frame contains a non-finite value")
-    frames = torch.tensor(
-        [frame_row], dtype=torch.float32, device=device
-    ).unsqueeze(1)
-    frames = frames.expand(-1, patches.shape[1], -1).contiguous()
+    frames = _world_reference_frames(visible, max_patches).to(device=device)
+    if not torch.isfinite(frames).all():
+        raise ValueError("encoded world reference frames must be finite")
     return patches, frames
+
 
 def _without_external_identity(value: Any) -> Any:
     """Remove identity-bearing keys from records sent into neural inputs."""
@@ -603,7 +768,7 @@ class QixiAgentRuntime:
             raise ValueError("temperature must be finite and positive") from exc
         if not math.isfinite(temperature) or temperature<=0:
             raise ValueError("temperature must be finite and positive")
-        max_patches=_bounded_integer(max_patches,"max_patches",minimum=1,maximum=64)
+        max_patches=_bounded_integer(max_patches,"max_patches",minimum=8,maximum=64)
         try:
             if isinstance(affect_dt,bool): raise ValueError
             affect_dt=float(affect_dt)
@@ -672,7 +837,7 @@ class QixiAgentRuntime:
         if not math.isfinite(affect_dt) or affect_dt<0:
             raise ValueError("affect_dt must be finite and non-negative")
         max_patches=_bounded_integer(state.get("max_patches",self.max_patches),
-                                     "max_patches",minimum=1,maximum=64)
+                                     "max_patches",minimum=8,maximum=64)
         self.affect_state=affect
         self.rollout_horizon=horizon
         self.temperature=temperature

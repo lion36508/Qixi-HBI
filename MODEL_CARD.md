@@ -169,7 +169,10 @@ the repository; the loader's stub tests do not prove 2B checkpoint deployment.
 The inference adapter serializes a whitelist of public observation fields only.
 Unknown nested object/partner/event keys are omitted before byte-patch encoding,
 and non-finite numeric observations are rejected. Current object-feature
-whitelist is shape, brightness and color.
+whitelist is shape, brightness, color and mass class. The live action-policy
+observation uses a fixed 32-byte typed 3D sensor record rather than truncating
+a serialized JSON string; UTF-8 patches remain for secondary memory/language
+inputs.
 
 
 ## Activation checkpointing

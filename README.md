@@ -619,3 +619,17 @@ one canonical simulator module at `src/spatial_world.py`. The older
 episode generator and Stage-2 trainer import the canonical module directly.
 This removes a package-level dependency from the new training path without
 breaking the existing app, benchmark and older simulator API.
+
+
+### Structured world-sensor input (no JSON-prefix truncation)
+
+The live world/inference path uses a fixed 32-byte typed sensor record packed
+into eight four-byte patches. Its fields cover agent x/y/z and energy, partner
+x/y/z and trust, world dimensions/depth/step, visible goal and rule revision,
+nearest-object x/y/z and 3D range, inspectable shape/brightness/color/mass,
+and previous action/outcome/collision/risk signals. Eight six-float reference
+frames align with the same patch groups and carry agent, partner and object
+coordinates plus relative 3D offsets. Host episode/object IDs and private
+simulator fields have no slot in this record. Extra patches are zero-reserved
+for later sensor modalities. UTF-8 encoding remains available for the secondary
+grounded language and external-memory interfaces.

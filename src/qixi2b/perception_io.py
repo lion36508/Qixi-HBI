@@ -1,4 +1,4 @@
-"""Zero-BPE UTF-8 byte patches and 3D reference-frame encoder."""
+"""Structured world-sensor bytes, secondary UTF-8 byte patches and 3D frames."""
 from __future__ import annotations
 
 import torch
@@ -8,7 +8,7 @@ from .ops_3d_lowbit import BudgetedMLP
 
 
 class BytePatchPerception(nn.Module):
-    """Map groups of four raw UTF-8 bytes and (x,y,z,dx,dy,dz) frames to d_model."""
+    """Map four-byte world/language patches and aligned 3D reference frames to d_model."""
 
     def __init__(self, d_model: int = 2048, budget: int = 60_000_000) -> None:
         super().__init__()
