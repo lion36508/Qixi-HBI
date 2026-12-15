@@ -37,7 +37,7 @@ def test_regression_metrics_report_preference_mae_and_rmse():
 def test_calibration_metrics_reject_invalid_or_empty_inputs():
     with pytest.raises(ValueError, match="non-zero length"):
         binary_calibration_metrics([], [])
-    with pytest.raises(ValueError, match="\[0,1\]"):
+    with pytest.raises(ValueError, match=r"\[0,1\]"):
         binary_calibration_metrics([1.2], [1.0])
     with pytest.raises(ValueError, match="exactly zero or one"):
         binary_calibration_metrics([0.2], [0.5])
