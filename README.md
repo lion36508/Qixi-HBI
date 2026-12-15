@@ -142,9 +142,13 @@ bash scripts/launch_tpu_stage2.sh artifacts/qixi_2b/stage1 --steps 100
 torchrun --nproc_per_node=8 export_full_state.py --backend tpu \
   --checkpoint artifacts/qixi_2b/stage2 --output artifacts/qixi_2b/qixi2b-full-state.pt
 
-# Pack the exported full state dict into 2-bit ternary symbols.
+# Pack the exported full state dict into 2-bit ternary symbols and measure error.
 python pack_lowbit.py --checkpoint artifacts/qixi_2b/qixi2b-full-state.pt \
-  --output qixi2b-ternary-2bit.pt
+  --output qixi2b-ternary-2bit.pt --verify-roundtrip
+
+# Reconstruct an approximate FP32 state dict (not the original full-precision weights).
+python unpack_lowbit.py --input qixi2b-ternary-2bit.pt \
+  --output qixi2b-dequantized-state.pt --dtype fp32
 ~~~
 
 Stage 1 and stage 2 save sharded weights with PyTorch Distributed Checkpoint (DCP); `export_full_state.py` gathers a CPU-offloaded full state on rank 0 for the current packer. The `train_stage1.py` command without `--train` is an audit-only dry run. For stage-1 learning, pass a curated JSONL transition file with --dataset; omit it only for synthetic wiring smoke batches. The streaming-indexed dataset format and a tiny synthetic example are documented under datasets/. The launch scripts use TorchTPU's documented topology-discovery helper and one process per device. Real TPU training requires a provisioned eight-chip TPU slice, TorchTPU, a compatible distributed runtime, and shared checkpoint storage. The CUDA path uses NCCL/FSDP2 and also requires one process per GPU. The repository CI verifies meta assembly and CPU component tests only; it does not allocate 2B weights or run TPU training.
@@ -186,11 +190,14 @@ configuration, limitations and current TPU/PyTorch documentation.
 
 QIXI-2B has a separate SQLite semantic store in src/qixi2b/permanent_memory.py.
 It stores lossless JSON records, SHA-256 integrity digests and coordinates
-(mx,my,mz) for stakes, certainty and domain. QixiNet2B exposes
-connect_permanent_memory, write_permanent_fact, write_permanent_rule,
-retrieve_permanent_memory and encode_permanent_context. Retrieved context
-can be passed explicitly to forward(..., external_memory_context=...); the
-database is not included in the neural state_dict.
+(mx,my,mz) for stakes, certainty and domain. The NetworkX in-memory mirror is
+capped at 4,096 recent nodes by default; SQLite remains the lossless source of
+truth. QixiNet2B exposes connect_permanent_memory, write_permanent_fact,
+write_permanent_rule, retrieve_permanent_memory and encode_permanent_context.
+Stage 2 queries the top local records before each action, converts those records
+into byte patches and reference frames, and passes them into the memory path
+inside the model forward. Each worker has a separate SQLite file to avoid
+concurrent local-file writes. The database is not included in the neural state_dict.
 
 This is a research assembly, not an optimized neuromorphic implementation:
 - The 1.15B thought-core budget includes about 1.116B parameters in a dense
@@ -202,9 +209,11 @@ This is a research assembly, not an optimized neuromorphic implementation:
   kernel or measured sparse hardware speedup yet.
 - The packer stores four ternary symbols per byte (2 bits/symbol). The claimed
   1.585-bit entropy floor is only a theoretical information bound; no
-  entropy-coded runtime has been built.
-- The external SQLite store is separate from the weights. Applications must
-  retrieve and pass its context explicitly; no database is automatically
-  queried inside a compiled TPU forward pass.
+  entropy-coded runtime has been built. unpack_lowbit.py reconstructs an
+  approximate dequantized FP32/BF16 state dict from this 2-bit archive.
+- The external SQLite store is separate from the weights. Stage 2 performs the
+  database query in host Python before the forward pass and passes the retrieved
+  byte/frame context into the model. The SQLite query itself is not part of a
+  compiled TPU graph.
 - FisherConsolidator uses CPU BF16 anchors and a per-tensor Fisher scalar.
   This is a memory-bounded EWC approximation, not a full diagonal Fisher matrix.

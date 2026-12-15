@@ -83,7 +83,8 @@ claimed in this repository release.
 
 The stage-1 script accepts a streaming-indexed JSONL transition corpus; synthetic sequence batches are used only when no dataset is supplied. The included sample file is synthetic schema documentation, not a research-quality training corpus. Real training requires a separately curated corpus, a provisioned multi-chip accelerator, validated FSDP2/TorchTPU configuration, checkpoint recovery, and measured memory/throughput experiments. The training memory budget in README.md is arithmetic plus an explicit activation-overhead assumption; it is not measured HBM usage.
 
-The 2-bit packer stores four ternary symbols per byte. It is not entropy-coded
+The 2-bit packer stores four ternary symbols per byte, and unpack_lowbit.py
+can reconstruct an approximate FP32/BF16 state dict. It is not entropy-coded
 1.585-bit quantization and does not imply a 620 MB deployed runtime.
 
 
@@ -97,9 +98,11 @@ ordinary dense PyTorch operators are still used in training; no zero-multiply
 hardware speedup or measured battery saving is claimed.
 
 The optional SQLite semantic memory stores external records with SHA-256
-checks and 3D coordinates. Retrieved context is supplied explicitly to the
-model. It is decoupled from the neural state dict, but it is not yet an
-autonomous differentiable database retrieval layer inside the TPU graph.
+checks and 3D coordinates. Stage 2 queries the database in host Python on each
+world step and injects retrieved records through byte/frame inputs. Each worker
+stores its own SQLite file; records are not automatically merged between
+workers. Retrieval is not part of a compiled TPU graph. The store is decoupled
+from the neural state dict and the in-memory NetworkX mirror is bounded.
 
 The sleep helper uses CPU-offloaded BF16 anchors and one Fisher scalar per
 parameter tensor. It is an approximate, memory-bounded EWC mechanism rather
