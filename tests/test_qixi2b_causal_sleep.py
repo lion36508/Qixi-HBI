@@ -5,6 +5,7 @@ import pytest
 
 pytest.importorskip("torch")
 
+from src.qixi2b.episode_engine import DynamicEpisodeEngine
 from src.qixi2b.permanent_memory import SQLiteSemanticMemory
 from src.qixi2b.sleep_cycle import consolidate_causal_rules
 
@@ -84,3 +85,50 @@ def test_causal_evidence_is_persistent_across_store_reopen(tmp_path):
         assert groups[0]["support"] == 1
     finally:
         second.close()
+
+
+def test_live_world_rest_interventions_consolidate_and_persist_a_rule(tmp_path):
+    """Exercise observed world deltas through SQLite and the actual Sleep promoter."""
+    world = DynamicEpisodeEngine(seed=20261215).next_episode()
+    database = tmp_path / "live-world-sleep.sqlite3"
+    store = SQLiteSemanticMemory(database)
+    try:
+        for step in (1, 2):
+            before = world.state()
+            event = world.step("REST")
+            after = world.state()
+            assert event["action"] == "REST"
+            assert store.record_causal_intervention(
+                f"{world.episode_id}:{step}:REST",
+                episode_id=world.episode_id,
+                subject="agent",
+                action="REST",
+                conditions={},
+                energy_delta=after["energy"] - before["energy"],
+                stability_delta=after["stability"] - before["stability"],
+                trust_delta=after["partner_trust"] - before["partner_trust"],
+                self_caused_harm=bool(event.get("self_caused_harm", False)),
+            )
+
+        summary = consolidate_causal_rules(
+            store, min_support=2, min_confidence=0.8
+        )
+        assert summary["rules_consolidated"] == 1
+        rules = store.query_3d_neighborhood(
+            (0.0, 0.8, -0.8), radius=1.0, kind="rule", top_k=10
+        )
+        assert len(rules) == 1
+        assert rules[0]["verified"] is True
+        assert rules[0]["content"]["effects"]["outcome"] == "beneficial"
+    finally:
+        store.close()
+
+    reopened = SQLiteSemanticMemory(database)
+    try:
+        rules = reopened.query_3d_neighborhood(
+            (0.0, 0.8, -0.8), radius=1.0, kind="rule", top_k=10
+        )
+        assert len(rules) == 1
+        assert reopened.stats()["records"] == 1
+    finally:
+        reopened.close()

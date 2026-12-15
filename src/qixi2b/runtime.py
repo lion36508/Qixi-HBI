@@ -314,6 +314,19 @@ def _without_external_identity(value: Any) -> Any:
     return value
 
 
+def model_memory_payload(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build identity-scrubbed semantic content for neural memory inputs."""
+    return [
+        {
+            "kind": item["kind"],
+            "content": _without_external_identity(item["content"]),
+            "confidence": item["confidence"],
+            "coordinates": item["coordinates"],
+        }
+        for item in records
+    ]
+
+
 def encode_memory_records(
     records: list[dict[str, Any]],
     *,
@@ -323,15 +336,7 @@ def encode_memory_records(
     """Encode verified SQLite records through the explicit external-memory input."""
     if not records:
         return None, None
-    serialized = [
-        {
-            "kind": item["kind"],
-            "content": _without_external_identity(item["content"]),
-            "confidence": item["confidence"],
-            "coordinates": item["coordinates"],
-        }
-        for item in records[:16]
-    ]
+    serialized = model_memory_payload(records[:16])
     text = json.dumps(serialized, sort_keys=True, ensure_ascii=False)
     patches = BytePatchPerception.encode_utf8(
         [text], device=device, max_patches=max_patches

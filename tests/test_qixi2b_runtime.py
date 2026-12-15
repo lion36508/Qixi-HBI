@@ -8,7 +8,7 @@ torch = pytest.importorskip("torch")
 
 from src.qixi2b.runtime import (
     ACTION_NAMES, QixiAgentRuntime, encode_agent_observation,
-    encode_memory_records, model_observation_payload,
+    encode_memory_records, model_memory_payload, model_observation_payload,
 )
 
 
@@ -145,6 +145,12 @@ def test_external_memory_encoder_strips_identity_but_keeps_rule_semantics():
         "distance": 0.1,
         "verified": True,
     }]
+    memory_payload = model_memory_payload(records)
+    serialized_payload = json.dumps(memory_payload, sort_keys=True)
+    assert "episode-a" not in serialized_payload
+    assert "object-a" not in serialized_payload
+    assert "causal:" not in serialized_payload
+
     patches, _ = encode_memory_records(
         records, device=torch.device("cpu"), max_patches=64
     )

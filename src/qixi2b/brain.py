@@ -13,6 +13,7 @@ from .perception_io import BytePatchPerception
 from .planner_affect import PlannerAffect
 from .thought_core import CorticalThoughtCore
 from .world_jepa import WorldJEPA
+from .runtime import model_memory_payload
 
 
 DEFAULT_BUDGETS = {
@@ -112,13 +113,7 @@ class QixiNet2B(nn.Module):
                                  max_patches: int = 8) -> torch.Tensor:
         if not records:
             raise ValueError("at least one retrieved memory record is required")
-        serialized = [
-            {
-                "kind": item["kind"], "subject": item["subject"],
-                "content": item["content"], "confidence": item["confidence"],
-                "coordinates": item["coordinates"],
-            } for item in records[:64]
-        ]
+        serialized = model_memory_payload(records[:64])
         text = json.dumps(serialized, ensure_ascii=False, sort_keys=True)
         patches = self.perception.encode_utf8([text], device=device, max_patches=max_patches)
         coords = records[0]["coordinates"]

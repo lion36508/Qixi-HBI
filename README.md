@@ -286,9 +286,11 @@ It stores lossless JSON records, SHA-256 integrity digests and coordinates
 capped at 4,096 recent nodes by default; SQLite remains the lossless source of
 truth. QixiNet2B exposes connect_permanent_memory, write_permanent_fact,
 write_permanent_rule, retrieve_permanent_memory and encode_permanent_context.
-Stage 2 queries the top local records before each action, converts those records
-into byte patches and reference frames, and passes them into the memory path
-inside the model forward. Each worker has a separate SQLite file to avoid
+Stage 2 queries the top local records before each action, removes episode/object
+identifiers and record subjects from the neural-memory payload, then converts
+the remaining semantic content into byte patches and reference frames. IDs stay
+on the host for SQLite lookup and action shielding; they are not learner tokens.
+Each worker has a separate SQLite file to avoid
 concurrent local-file writes. The database is not included in the neural state_dict.
 
 After all Stage-2 workers have stopped, merge their rank-local semantic stores
