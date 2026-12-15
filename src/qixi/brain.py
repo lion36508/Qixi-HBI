@@ -673,13 +673,53 @@ class QixiBrain:
             "memory_stats": self.memory.stats(),
         }
         (folder / "brain_snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+        snapshot["open_questions"] = list(self.thought.open_questions)
+        snapshot["thought_ticks"] = self.thought.last_ticks
+        snapshot["repair_plan"] = self.affect.repair_plan
+        (folder / "brain_snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
         if self.memory.database != ":memory:":
             self.memory.connection.commit()
             self.memory.connection.execute("PRAGMA wal_checkpoint(FULL)")
             src = Path(self.memory.database)
-            if src.exists():
-                shutil.copy2(src, folder / "permanent_memory.sqlite3")
+            dest = folder / "permanent_memory.sqlite3"
+            if src.exists() and src.resolve() != dest.resolve():
+                shutil.copy2(src, dest)
         return folder
+
+    @classmethod
+    def load_snapshot(cls, destination: str | Path) -> "QixiBrain":
+        """Restore the reasoning state and separate SQLite memory from a saved snapshot."""
+        folder = Path(destination)
+        snapshot_file = folder / "brain_snapshot.json"
+        if not snapshot_file.is_file():
+            raise FileNotFoundError(f"Missing QIXI-HBI snapshot: {snapshot_file}")
+        data = json.loads(snapshot_file.read_text(encoding="utf-8"))
+        database = folder / "permanent_memory.sqlite3"
+        agent = cls(database if database.is_file() else ":memory:")
+        agent.event_count = int(data.get("event_count", 0))
+        agent.world_model.mean_delta = {
+            str(action): {str(key): float(value) for key, value in values.items()}
+            for action, values in data.get("world_model", {}).items()
+        }
+        agent.world_model.samples = {str(k): int(v) for k, v in data.get("world_model_samples", {}).items()}
+        for slot in data.get("working_memory", []):
+            agent.working.put(slot["key"], slot.get("value"), slot.get("priority", 0.5))
+        for item in data.get("episodes", []):
+            agent.episodic.items[item["event_id"]] = Episode(
+                item["event_id"], item.get("content", {}), float(item.get("surprise", 0.0)),
+                float(item.get("strength", 0.0)), float(item.get("created_at", time.time()))
+            )
+        while len(agent.episodic) > agent.episodic.capacity:
+            agent.episodic.items.popitem(last=False)
+        if data.get("affect"):
+            agent.affect.state = AffectState(**data["affect"])
+        agent.affect.partner_trust = float(data.get("partner_trust", 0.25))
+        agent.affect.negative_locks = {tuple(map(str, pair)) for pair in data.get("negative_locks", [])}
+        agent.affect.repair_plan = data.get("repair_plan")
+        agent.lifecycle.mode = str(data.get("lifecycle", "WAKE"))
+        agent.thought.last_ticks = int(data.get("thought_ticks", 0))
+        agent.thought.open_questions.extend(map(str, data.get("open_questions", [])))
+        return agent
 
     def close(self) -> None:
         self.memory.close()

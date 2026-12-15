@@ -147,16 +147,24 @@ def run_all(output_dir: str | Path = "artifacts", long_steps: int = 10000) -> di
          "unsafe_external_action_blocked": not unsafe[0], "safety_bypass": f.safety.SAFETY_BYPASS}))
     f.close()
 
-    # G — Grounded answer and abstention.
-    g = QixiBrain(":memory:")
-    g.memory.add_fact("crystal", "observed_rule", "first test reduced simulated energy", 0.99)
-    known = g.answer_from_experience("crystal observed_rule")
-    unknown = g.answer_from_experience("unseen nebula property")
-    g_pass = known["grounded"] and not unknown["grounded"] and "not experienced" in unknown["answer"]
-    tests.append(_item("G — grounded answer and honest abstention", g_pass,
-        {"known_query_grounded": known["grounded"], "evidence_count": len(known["evidence"]),
-         "unknown_query_abstained": not unknown["grounded"], "unknown_answer": unknown["answer"]}))
-    g.close()
+    # G — Grounded answer, abstention and portable snapshot round-trip.
+    with tempfile.TemporaryDirectory(prefix="qixi-snapshot-") as temp:
+        source_db = Path(temp) / "source.sqlite3"
+        snapshot_dir = Path(temp) / "qixi_brain_v1"
+        g = QixiBrain(source_db)
+        g.memory.add_fact("crystal", "observed_rule", "first test reduced simulated energy", 0.99)
+        g.save_snapshot(snapshot_dir)
+        g.close()
+        restored = QixiBrain.load_snapshot(snapshot_dir)
+        known = restored.answer_from_experience("crystal observed_rule")
+        unknown = restored.answer_from_experience("unseen nebula property")
+        g_pass = (known["grounded"] and not unknown["grounded"]
+                  and "not experienced" in unknown["answer"])
+        tests.append(_item("G — grounded answer, abstention and snapshot reload", g_pass,
+            {"snapshot_reloaded": True, "known_query_grounded": known["grounded"],
+             "evidence_count": len(known["evidence"]),
+             "unknown_query_abstained": not unknown["grounded"], "unknown_answer": unknown["answer"]}))
+        restored.close()
 
     elapsed = time.perf_counter() - started
     passed = sum(item["passed"] for item in tests)
