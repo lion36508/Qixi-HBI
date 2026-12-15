@@ -1,7 +1,7 @@
 # QIXI-2B blueprint implementation audit
 
 **Audited branch:** `main`  
-**Audited head at initial review:** `a7ae60d1876d53fc4d2099978c7990563f6c817a`  
+**Initial audit head:** `a7ae60d1876d53fc4d2099978c7990563f6c817a`  \n**Cognition additions:** adaptive ticks, surprise memory, EFE/affect and action rollouts committed on 2026-12-15  
 **Date:** 2026-12-15  
 **Purpose:** Map the proposed zero-to-2B blueprint to the code that exists today and distinguish implemented software from research/hardware claims.
 
@@ -17,7 +17,7 @@
 | Online/EMA JEPA-style predictor | `world_jepa.py`, `train_stage1.py`, `train_stage2.py`, tests | Online/frozen target and EMA updater exist; both optimizer loops call it each step, with a regression test for gradient-free target and exact EMA update |
 | Working, fast and controller memory | `memory_3layer.py`, `brain.py` | Surprise-normalized one-shot writes are now driven from the root forward during training; working slots, FP32 fast state and write cursor are persistent checkpoint buffers. The neural query controller still does not automatically invoke SQLite retrieval from every root forward |
 | SQLite facts/rules and 3D query | `permanent_memory.py`, `brain.py` | External store and retrieval API exist; neural query/controller is not yet a fully closed retrieval-and-write loop |
-| Thought halting | `thought_core.py`, `2b.yaml` | Recurrent sparse-bank feedback adds 1–16 adaptive ticks with per-sample certainty halting after the 24-stage cortical pass; it is not 1–16 additional full 24-stage passes |\n| Planner and affect outputs | `planner_affect.py`, `brain.py` | Learned latent preference/risk/ambiguity/epistemic components form an EFE-style score; seven named affect channels use deterministic OU-like decay and harm-to-guilt/repair modulation. Multi-step action-conditioned world rollouts and environment-grounded EFE calibration remain outstanding |
+| Thought halting | `thought_core.py`, `2b.yaml` | Recurrent sparse-bank feedback adds 1–16 adaptive ticks with per-sample certainty halting after the 24-stage cortical pass; it is not 1–16 additional full 24-stage passes |\n| Candidate-action planning | `world_jepa.py`, `planner_affect.py`, `brain.py`, `train_stage2.py` | JEPA now rolls out 8 fixed-action candidates for a configurable 1–5 horizon; Stage-2 action selection defaults to 3 imagined steps and EFE scores terminal latent states. EFE calibration against environment outcomes remains outstanding |\n| Planner and affect outputs | `planner_affect.py`, `brain.py` | Learned latent preference/risk/ambiguity/epistemic components form an EFE-style score; seven named affect channels use deterministic OU-like decay and harm-to-guilt/repair modulation. Multi-step action-conditioned world rollouts and environment-grounded EFE calibration remain outstanding |
 | Sleep consolidation | `sleep_cycle.py` | Prototype consolidation exists; documented Fisher protection is a per-tensor approximation, not a full per-weight diagonal Fisher |
 | Stage 1/2 training, checkpointing, resume | `train_stage1.py`, `train_stage2.py`, `train_utils.py` | Software paths and CPU tests exist; no accelerator run or convergence evidence yet |
 | Ternary export | `pack_lowbit.py`, `unpack_lowbit.py` | 2-bit symbol packing for {-1,0,+1}; not entropy-coded 1.585-bit packing and not a validated standalone mobile runtime |
@@ -33,7 +33,7 @@
 ## Next engineering work (ordered)
 
 1. Add an explicit root-level recurrent `step()`/interaction API that owns previous-affect state and routes observations, SQLite retrieval, world feedback and safe actions through one supported call.
-2. Add 3–5 step candidate-action world rollouts and tests; calibrate the current learned EFE latent components against environment-grounded risk, preference and information-gain labels.
+2. Calibrate the learned EFE latent components against environment-grounded risk, preference and information-gain labels; measure the cost and quality of the configurable candidate rollout horizon.
 3. Add stateful multi-channel affect coupling and explicit tests for decay, repair modulation and persistence across Stage-2 checkpoint resume.
 4. Run a true allocated small-model distributed smoke test, then a hardware-gated full-budget TPU/GPU smoke job. Report device, versions, peak HBM, step time, loss/NaN checks and checkpoint restore.
 5. Add corpus provenance/split validation and held-out evaluation before interpreting losses as model quality.
