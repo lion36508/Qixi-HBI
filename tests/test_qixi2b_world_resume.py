@@ -66,3 +66,29 @@ def test_resume_requires_matching_sidecar_after_stage2_has_started(tmp_path):
             tmp_path / "world_state_rank_00_step-00000021.json",
             expected_step=21
         )
+
+
+def test_affect_state_roundtrips_with_world_resume_sidecar(tmp_path):
+    import torch
+
+    world = SpatialLifeWorld()
+    affect = torch.tensor([[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]])
+    path = tmp_path / "world_affect_state.json"
+    save_world_resume(
+        path, world, step=9, reward_baseline=0.2, affect_state=affect
+    )
+    _, baseline, restored_affect = load_world_resume(
+        path, expected_step=9, return_affect=True
+    )
+    assert baseline == pytest.approx(0.2)
+    assert torch.equal(restored_affect, affect)
+
+
+def test_legacy_world_sidecar_defaults_affect_to_zero(tmp_path):
+    import torch
+
+    world = SpatialLifeWorld()
+    path = tmp_path / "legacy_world_state.json"
+    save_world_resume(path, world, step=4, reward_baseline=0.0)
+    _, _, affect = load_world_resume(path, expected_step=4, return_affect=True)
+    assert torch.equal(affect, torch.zeros(1, 7))
