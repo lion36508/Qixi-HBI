@@ -54,9 +54,10 @@ def grounded_efe_supervision_loss(
 ) -> dict[str, torch.Tensor]:
     """Supervise the selected action's EFE heads from observed transition data.
 
-    Targets: observed utility for preference, harm/obstruction for risk,
-    detached JEPA prediction surprise for ambiguity, and successful inspection
-    for epistemic value. This does not establish held-out probability calibration.
+    Targets: observed utility for preference, binary adverse-event occurrence
+    for risk, detached JEPA prediction surprise for ambiguity, and successful
+    inspection for epistemic value. Fractional event risk remains severity
+    metadata, not a fractional binary-classifier target.
     """
     if not isinstance(event, dict):
         raise TypeError("event must be a dictionary")
@@ -82,12 +83,16 @@ def grounded_efe_supervision_loss(
         raise ValueError("event risk target must be finite and in [0,1]") from exc
     if not math.isfinite(observed_risk) or not 0.0 <= observed_risk <= 1.0:
         raise ValueError("event risk target must be finite and in [0,1]")
-    if event.get("self_caused_harm") is True:
-        risk_target_value = 1.0
-    elif event.get("obstruction") is True:
-        risk_target_value = max(observed_risk, 0.25)
-    else:
-        risk_target_value = observed_risk
+    # The risk head predicts the probability of any adverse event. Keep the
+    # environment's fractional risk value as severity in the raw event/log,
+    # but train the classifier and its calibration metrics on binary outcomes.
+    risk_occurred = (
+        event.get("self_caused_harm") is True
+        or event.get("obstruction") is True
+        or event.get("collision") is True
+        or observed_risk > 0.0
+    )
+    risk_target_value = 1.0 if risk_occurred else 0.0
     information_gain = (
         1.0 if event.get("inspected") not in (None, False, "") else 0.0
     )

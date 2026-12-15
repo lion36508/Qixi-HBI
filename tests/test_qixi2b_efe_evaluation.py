@@ -8,6 +8,7 @@ pytest.importorskip("torch")
 from src.qixi2b.actions import ACTION_NAMES
 from src.qixi2b.episode_engine import DynamicEpisodeEngine
 from evaluate_efe import (
+    _observed_efe_targets,
     binary_calibration_metrics,
     evaluate_agent,
     regression_metrics,
@@ -132,3 +133,23 @@ def test_evaluate_agent_scores_observed_harm_and_successful_inspection():
         "selected_policy_and_one_step_counterfactual_synthetic_world"
     )
     assert "do not measure delayed or multi-step consequences" in result["limitations"][0]
+
+
+
+def test_evaluator_maps_fractional_risk_severity_to_binary_adverse_event():
+    state = {"energy": 0.8, "stability": 1.0, "partner_trust": 0.3}
+    _, collision_target, _, _ = _observed_efe_targets(
+        state, state,
+        {"obstruction": True, "collision": True, "risk": 0.25},
+    )
+    _, harmful_test_target, _, _ = _observed_efe_targets(
+        state, state,
+        {"self_caused_harm": True, "risk": 0.55},
+    )
+    _, safe_target, _, _ = _observed_efe_targets(
+        state, state,
+        {"obstruction": False, "risk": 0.0},
+    )
+    assert collision_target == 1.0
+    assert harmful_test_target == 1.0
+    assert safe_target == 0.0

@@ -106,12 +106,17 @@ def _observed_efe_targets(
         raise ValueError("environment emitted a non-numeric risk value") from exc
     if not math.isfinite(observed_risk) or not 0.0 <= observed_risk <= 1.0:
         raise ValueError("environment risk values must be finite and in [0,1]")
-    if event.get("self_caused_harm") is True:
-        risk_target = 1.0
-    elif event.get("obstruction") is True:
-        risk_target = max(observed_risk, 0.25)
-    else:
-        risk_target = observed_risk
+    # The risk head is calibrated as a binary adverse-event probability.
+    # Environment risk remains a fractional severity diagnostic, but any
+    # observed harm, collision/obstruction or non-zero severity is a positive
+    # event for Brier/ECE and binary-cross-entropy targets.
+    risk_occurred = (
+        event.get("self_caused_harm") is True
+        or event.get("obstruction") is True
+        or event.get("collision") is True
+        or observed_risk > 0.0
+    )
+    risk_target = 1.0 if risk_occurred else 0.0
     preference_target = max(-1.0, min(1.0, reward))
     epistemic_target = (
         1.0 if event.get("inspected") not in (None, False, "") else 0.0

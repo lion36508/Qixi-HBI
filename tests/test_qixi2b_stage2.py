@@ -107,3 +107,24 @@ def test_shared_appraisal_projection_encodes_observed_event_categories():
     assert appraisal_signals_from_event({
         "obstruction": True,
     })["obstruction_signal"] == 1.0
+
+
+
+def test_grounded_efe_risk_target_binarizes_fractional_collision_severity():
+    from train_stage2 import grounded_efe_supervision_loss
+
+    outputs = {
+        "risk_logits": torch.zeros(1, 8, requires_grad=True),
+        "preference": torch.zeros(1, 8, requires_grad=True),
+        "ambiguity_logits": torch.zeros(1, 8, requires_grad=True),
+        "epistemic_logits": torch.zeros(1, 8, requires_grad=True),
+        "surprise_score": torch.tensor([0.0]),
+    }
+    losses = grounded_efe_supervision_loss(
+        outputs,
+        action_id=2,
+        reward=-0.1,
+        event={"obstruction": True, "collision": True, "risk": 0.25},
+    )
+    assert losses["risk_target"].item() == 1.0
+    assert torch.isfinite(losses["risk_loss"])
