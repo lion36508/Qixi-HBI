@@ -7,6 +7,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from src.qixi2b.dataset import JsonlTransitionDataset, collate_transitions
+from validate_qixi2b_dataset import validate_dataset
 
 
 def test_jsonl_dataset_encodes_byte_patches_and_frames(tmp_path):
@@ -29,3 +30,67 @@ def test_jsonl_dataset_encodes_byte_patches_and_frames(tmp_path):
     batch = collate_transitions([item, item])
     assert batch[0].shape == (2, 4, 4)
     assert batch[2].shape == (2,)
+
+
+
+def test_dataset_validator_reports_hash_action_coverage_and_schema_only_status(tmp_path):
+    path = tmp_path / "corpus.jsonl"
+    base = {
+        "text": "state",
+        "next_text": "next state",
+        "frame": [0.0] * 6,
+        "next_frame": [0.1] * 6,
+    }
+    records = [
+        {**base, "action": "MOVE_E"},
+        {**base, "action": 6},
+    ]
+    path.write_text(
+        "".join(json.dumps(record) + "\\n" for record in records),
+        encoding="utf-8",
+    )
+
+    import hashlib
+
+    report = validate_dataset(path, max_patches=4)
+    assert report["records"] == 2
+    assert report["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert report["action_counts"]["MOVE_E"] == 1
+    assert report["action_counts"]["HELP_PARTNER"] == 1
+    assert len(report["missing_actions"]) == 6
+    assert report["schema_valid"] is True
+    assert report["research_quality_certified"] is False
+
+
+@pytest.mark.parametrize("action", [1.5, True, "UNKNOWN"])
+def test_dataset_rejects_noncanonical_action_values(tmp_path, action):
+    path = tmp_path / "invalid-action.jsonl"
+    record = {
+        "text": "state",
+        "next_text": "next state",
+        "frame": [0.0] * 6,
+        "next_frame": [0.1] * 6,
+        "action": action,
+    }
+    path.write_text(json.dumps(record) + "\\n", encoding="utf-8")
+    dataset = JsonlTransitionDataset(path, max_patches=4)
+    with pytest.raises(ValueError, match="action|unsupported"):
+        dataset[0]
+
+
+def test_dataset_rejects_non_string_observations_and_non_object_rows(tmp_path):
+    path = tmp_path / "invalid-text.jsonl"
+    record = {
+        "text": 123,
+        "next_text": "next state",
+        "frame": [0.0] * 6,
+        "next_frame": [0.1] * 6,
+        "action": "MOVE_E",
+    }
+    path.write_text(json.dumps(record) + "\\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a string"):
+        JsonlTransitionDataset(path, max_patches=4)[0]
+
+    path.write_text(json.dumps(["not", "an", "object"]) + "\\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON object"):
+        JsonlTransitionDataset(path, max_patches=4)[0]
