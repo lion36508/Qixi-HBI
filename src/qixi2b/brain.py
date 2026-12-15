@@ -111,7 +111,9 @@ class QixiNet2B(nn.Module):
                 action_ids: torch.Tensor,
                 next_byte_patches: torch.Tensor | None = None,
                 next_frames: torch.Tensor | None = None,
-                external_memory_context: torch.Tensor | None = None) -> dict[str, torch.Tensor | None]:
+                external_memory_context: torch.Tensor | None = None,
+                external_memory_byte_patches: torch.Tensor | None = None,
+                external_memory_frames: torch.Tensor | None = None) -> dict[str, torch.Tensor | None]:
         z = self.perception(byte_patches, frames)
         next_z = None
         if next_byte_patches is not None:
@@ -119,6 +121,20 @@ class QixiNet2B(nn.Module):
                 raise ValueError("next_frames is required with next_byte_patches")
             next_z = self.perception(next_byte_patches, next_frames).detach()
         world = self.world_model(z, action_ids, next_z)
+        if external_memory_byte_patches is not None:
+            if external_memory_frames is None:
+                raise ValueError("external_memory_frames is required with external_memory_byte_patches")
+            # Encode retrieved SQLite text inside the root model forward so
+            # FSDP pre-forward hooks gather perception parameters correctly.
+            encoded_context = self.perception(
+                external_memory_byte_patches, external_memory_frames
+            )
+            external_memory_context = (
+                encoded_context if external_memory_context is None
+                else external_memory_context + encoded_context
+            )
+        elif external_memory_frames is not None:
+            raise ValueError("external_memory_byte_patches is required with external_memory_frames")
         memory = self.memory(z + world["prediction"], external_memory_context)
         thought = self.thought_core(z + world["prediction"] + memory)
         policy = self.planner_affect(thought["thought"])

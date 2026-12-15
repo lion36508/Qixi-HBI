@@ -63,6 +63,42 @@ def encode_observation(observation: dict, device: torch.device):
 
 
 
+def encode_memory_records(records: list[dict], device: torch.device):
+    """Turn retrieved 3D SQLite records into raw byte/frame inputs for the model."""
+    if not records:
+        return None, None
+    serialized = [
+        {
+            "kind": item["kind"], "subject": item["subject"],
+            "content": item["content"], "confidence": item["confidence"],
+            "coordinates": item["coordinates"],
+        }
+        for item in records[:16]
+    ]
+    description = json.dumps(serialized, sort_keys=True, ensure_ascii=False)
+    patches = BytePatchPerception.encode_utf8(
+        [description], device=device, max_patches=8
+    )
+    first = records[0]
+    coords = first["coordinates"]
+    frame = torch.tensor([[
+        float(coords[0]), float(coords[1]), float(coords[2]),
+        float(first["confidence"]), min(1.0, float(first["distance"])),
+        1.0 if first["kind"] == "rule" else 0.0,
+    ]], dtype=torch.float32, device=device).unsqueeze(1)
+    frame = frame.expand(-1, patches.shape[1], -1).contiguous()
+    return patches, frame
+
+
+def retrieve_memory_for_observation(model: QixiNet2B, observation: dict) -> list[dict]:
+    """Query the spatial/risk neighbourhood of the current embodied state."""
+    if model.permanent_store is None:
+        return []
+    energy = float(observation.get("energy", 0.0))
+    center = (max(-1.0, min(1.0, 2.0 * energy - 1.0)), 0.0, -0.8)
+    return model.retrieve_permanent_memory(center, radius=1.25, top_k=6)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", required=True,
@@ -94,6 +130,9 @@ def main() -> int:
     world = SpatialLifeWorld()
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
+    # Keep one SQLite store per worker to avoid local-file write contention.
+    # This store is external to the neural state_dict and follows the worker.
+    model.connect_permanent_memory(output_dir / f"semantic_memory_rank_{rank:02d}.sqlite3")
     log_path = output_dir / f"world_episodes_rank_{rank:02d}.jsonl"
 
     last_checkpoint = None
@@ -102,10 +141,14 @@ def main() -> int:
         for step in range(1, args.steps + 1):
             current_observation = world.observe()
             current_patches, current_frames = encode_observation(current_observation, device)
+            retrieved = retrieve_memory_for_observation(model, current_observation)
+            memory_patches, memory_frames = encode_memory_records(retrieved, device)
             with torch.no_grad():
                 policy = model(
                     current_patches, current_frames,
-                    torch.zeros((1,), dtype=torch.long, device=device)
+                    torch.zeros((1,), dtype=torch.long, device=device),
+                    external_memory_byte_patches=memory_patches,
+                    external_memory_frames=memory_frames,
                 )
                 action_distribution = torch.distributions.Categorical(
                     probs=policy["action_probabilities"].float()
@@ -116,6 +159,17 @@ def main() -> int:
             event = world.step(action_name)
             after_state = world.state()
             reward = transition_reward(before_state, after_state, event)
+            # Store the lived transition outside the neural weights. A single
+            # observation is deliberately written with modest confidence.
+            energy_after = float(after_state["energy"])
+            certainty = -0.1 if event.get("self_caused_harm") else 0.0
+            model.write_permanent_fact(
+                f"world-step-{step}-{action_name}",
+                {"before": before_state, "action": action_name,
+                 "event": event, "after": after_state},
+                confidence=0.55, mx=2.0 * energy_after - 1.0,
+                my=certainty, mz=-0.8,
+            )
             advantage = reward - reward_baseline
             reward_baseline = 0.95 * reward_baseline + 0.05 * reward
 
@@ -124,8 +178,12 @@ def main() -> int:
             action_ids = torch.tensor([selected], dtype=torch.long, device=device)
 
             optimizer.zero_grad(set_to_none=True)
-            outputs = model(current_patches, current_frames, action_ids,
-                            next_patches, next_frames)
+            outputs = model(
+                current_patches, current_frames, action_ids,
+                next_patches, next_frames,
+                external_memory_byte_patches=memory_patches,
+                external_memory_frames=memory_frames,
+            )
             jepa_loss = outputs["jepa_loss"]
             if jepa_loss is None:
                 raise RuntimeError("stage-2 transition loss requires a next-state target")
@@ -154,9 +212,12 @@ def main() -> int:
     final_checkpoint = last_checkpoint
     if final_checkpoint is None or args.steps % 20 != 0:
         final_checkpoint = save_dcp_model_checkpoint(model, output_dir, args.steps)
+    memory_stats = model.permanent_store.stats() if model.permanent_store else {}
+    model.close_permanent_memory()
     print(json.dumps({"rank": rank, "steps": args.steps, "world": world.snapshot(),
                       "checkpoint_directory": str(final_checkpoint),
-                      "checkpoint_format": "pytorch-dcp"}, indent=2))
+                      "checkpoint_format": "pytorch-dcp",
+                      "external_memory": memory_stats}, indent=2))
     return 0
 
 

@@ -1,0 +1,24 @@
+"""Stage-2 external semantic-memory adapter tests."""
+from __future__ import annotations
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from train_stage2 import encode_memory_records
+
+
+def test_encode_memory_records_returns_aligned_patches_and_frames():
+    records = [{
+        "kind": "fact",
+        "subject": "test hazard",
+        "content": {"energy_delta": -0.04},
+        "confidence": 0.55,
+        "coordinates": [-0.8, -0.1, -0.8],
+        "distance": 0.12,
+    }]
+    patches, frames = encode_memory_records(records, torch.device("cpu"))
+    assert patches.shape == (1, 8, 4)
+    assert frames.shape == (1, 8, 6)
+    assert frames[0, 0, :3].tolist() == pytest.approx([-0.8, -0.1, -0.8])
+    assert encode_memory_records([], torch.device("cpu")) == (None, None)
