@@ -1,10 +1,25 @@
-"""Active-inference-inspired planner, affect head and parameter-free safety shield."""
+"""Learned expected-free-energy action scorer and deterministic affect dynamics."""
 from __future__ import annotations
+
+import math
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from .ops_3d_lowbit import BudgetedMLP
+
+
+def expected_free_energy(
+    preference: torch.Tensor,
+    risk: torch.Tensor,
+    ambiguity: torch.Tensor,
+    epistemic_value: torch.Tensor,
+) -> torch.Tensor:
+    """G(pi) = risk + ambiguity - epistemic value - preferred-outcome value."""
+    if not (preference.shape == risk.shape == ambiguity.shape == epistemic_value.shape):
+        raise ValueError("all expected-free-energy components must have matching shapes")
+    return risk + ambiguity - epistemic_value - preference
 
 
 class HardSafetyShield:
@@ -19,6 +34,8 @@ class HardSafetyShield:
 
     def mask_scores(self, scores: torch.Tensor,
                     allowed: set[str] | None = None) -> torch.Tensor:
+        if scores.ndim != 2 or scores.shape[-1] != len(self.ACTIONS):
+            raise ValueError(f"scores must have shape [B,{len(self.ACTIONS)}]")
         permitted = set(self.ACTIONS) if allowed is None else set(allowed).intersection(self.ACTIONS)
         mask = torch.tensor([name in permitted for name in self.ACTIONS],
                             device=scores.device, dtype=torch.bool)
@@ -26,17 +43,90 @@ class HardSafetyShield:
 
 
 class PlannerAffect(nn.Module):
-    def __init__(self, d_model: int = 2048, budget: int = 120_000_000) -> None:
+    """An EFE-style learned decomposition with bounded seven-channel affect.
+
+    The four EFE components are learned latent heads, not calibrated world-model
+    probabilities. Grounding them in held-out preference, risk and epistemic
+    labels remains a training/evaluation milestone.
+    """
+
+    AFFECT_NAMES = (
+        "stress", "fear", "anger", "guilt_self_repair",
+        "sadness", "coupled_bond", "benign_humor",
+    )
+
+    def __init__(self, d_model: int = 2048, budget: int = 120_000_000,
+                 affect_tau: float = 5.0) -> None:
         super().__init__()
+        if int(d_model) < 39:
+            raise ValueError("planner d_model must be at least 39")
+        if not math.isfinite(float(affect_tau)) or float(affect_tau) <= 0:
+            raise ValueError("affect_tau must be finite and positive")
         self.policy = BudgetedMLP(d_model, int(budget), depth=4)
         self.shield = HardSafetyShield()
+        self.affect_tau = float(affect_tau)
 
-    def forward(self, thought: torch.Tensor) -> dict[str, torch.Tensor]:
+    def forward(
+        self,
+        thought: torch.Tensor,
+        previous_affect: torch.Tensor | None = None,
+        *,
+        dt: float = 1.0,
+        harm_signal: torch.Tensor | float | None = None,
+    ) -> dict[str, torch.Tensor]:
+        if not math.isfinite(float(dt)) or float(dt) < 0:
+            raise ValueError("affect dt must be finite and non-negative")
         features = self.policy(thought)
         pooled = features.mean(dim=1)
-        raw_scores = pooled[:, :8]
-        action_scores = self.shield.mask_scores(raw_scores)
-        affect = torch.tanh(pooled[:, 8:15])
+
+        preference = pooled[:, 0:8]
+        risk = F.softplus(pooled[:, 8:16])
+        ambiguity = F.softplus(pooled[:, 16:24])
+        epistemic_value = F.softplus(pooled[:, 24:32])
+        efe = expected_free_energy(preference, risk, ambiguity, epistemic_value)
+
+        affect_target = torch.tanh(pooled[:, 32:39])
+        if previous_affect is None:
+            previous = torch.zeros_like(affect_target)
+        else:
+            previous = previous_affect.to(
+                device=affect_target.device, dtype=affect_target.dtype
+            )
+            if previous.shape != affect_target.shape:
+                raise ValueError("previous_affect must have shape [B,7]")
+        decay = math.exp(-float(dt) / self.affect_tau)
+        affect = decay * previous + (1.0 - decay) * affect_target
+
+        harm = torch.zeros(affect.shape[0], device=affect.device, dtype=affect.dtype)
+        if harm_signal is not None:
+            harm = torch.as_tensor(harm_signal, device=affect.device,
+                                   dtype=affect.dtype).reshape(-1)
+            if harm.numel() == 1:
+                harm = harm.expand(affect.shape[0])
+            if harm.numel() != affect.shape[0]:
+                raise ValueError("harm_signal must be scalar or have one value per batch item")
+            harm = harm.clamp(0.0, 1.0)
+            guilt = torch.tanh(affect[:, 3] + 0.8 * harm)
+            affect = torch.cat(
+                (affect[:, :3], guilt.unsqueeze(-1), affect[:, 4:]), dim=-1
+            )
+
+        repair_drive = affect[:, 3].clamp_min(0.0)
+        # The current action set's seventh index is HELP_PARTNER. The hard
+        # allowlist remains a separate final masking layer.
+        repair_bias = F.pad(repair_drive.unsqueeze(-1), (6, 1))
+        efe = efe - repair_bias
+        action_scores = self.shield.mask_scores(-efe)
         probabilities = torch.softmax(action_scores, dim=-1)
-        return {"action_scores": action_scores, "action_probabilities": probabilities,
-                "affect": affect, "policy_features": features}
+        return {
+            "action_scores": action_scores,
+            "action_probabilities": probabilities,
+            "expected_free_energy": efe,
+            "preference": preference,
+            "risk": risk,
+            "ambiguity": ambiguity,
+            "epistemic_value": epistemic_value,
+            "affect": affect,
+            "repair_drive": repair_drive,
+            "policy_features": features,
+        }
