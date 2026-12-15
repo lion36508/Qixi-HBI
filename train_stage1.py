@@ -1,0 +1,100 @@
+"""Stage-1 JEPA/byte/memory training entrypoint.
+
+Default operation is a meta-device audit only. Real 2B allocation/training requires
+an explicitly provisioned accelerator and --train. This script does not claim
+that a TPU job has run merely because the model fits on the meta device.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import torch
+
+from src.qixi2b.brain import QixiNet2B
+from src.qixi2b.train_utils import (
+    distributed_rank, make_synthetic_batch, resolve_device, save_rank_checkpoint,
+)
+from verify_2b import verify
+
+
+def _wrap_distributed(model, device: torch.device):
+    rank, world_size = distributed_rank()
+    if world_size <= 1:
+        raise RuntimeError("2B training requires a multi-device process group; launch all devices")
+    if not torch.distributed.is_initialized():
+        backend = "tpu_dist" if device.type == "tpu" else "nccl"
+        torch.distributed.init_process_group(backend=backend)
+    if device.type == "tpu":
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import fully_shard
+        mesh = init_device_mesh("tpu", (world_size,))
+        # FSDP2 wraps from leaves towards the root.
+        fully_shard(model.thought_core.refiner, mesh=mesh)
+        for stage in model.thought_core.voxel_stages:
+            fully_shard(stage, mesh=mesh)
+        fully_shard(model.thought_core, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+        return model
+    from torch.distributed.fsdp import FullyShardedDataParallel
+    return FullyShardedDataParallel(model, device_id=device)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--backend", choices=["auto", "tpu", "cuda", "xla", "cpu"], default="auto")
+    parser.add_argument("--steps", type=int, default=100)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--sequence-length", type=int, default=2)
+    parser.add_argument("--output", default="artifacts/qixi_2b/stage1")
+    parser.add_argument("--train", action="store_true",
+                        help="Actually allocate the 2B model and run the optimizer.")
+    parser.add_argument("--learning-rate", type=float, default=1e-5)
+    args = parser.parse_args()
+
+    audit = verify()
+    print(json.dumps({"mode": "meta-audit", **audit}, indent=2))
+    if not args.train:
+        print("Meta audit complete. No model weights or optimizer state were allocated.")
+        return 0
+
+    device = resolve_device(args.backend)
+    if device.type == "cpu":
+        raise RuntimeError("Full QIXI-2B training is disabled on CPU; use TPU v5e-8 or a suitable multi-GPU host.")
+    if args.steps < 1:
+        raise ValueError("--steps must be positive")
+
+    # The full FP32 master parameters are first created on host memory, then sharded.
+    model = QixiNet2B()
+    model = _wrap_distributed(model, device)
+    model.to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    rank, world_size = distributed_rank()
+    model.train()
+
+    for step in range(1, args.steps + 1):
+        batch = make_synthetic_batch(device, args.batch_size, args.sequence_length)
+        optimizer.zero_grad(set_to_none=True)
+        outputs = model(*batch)
+        jepa_loss = outputs["jepa_loss"]
+        if jepa_loss is None:
+            raise RuntimeError("stage-1 batch must include next-state targets")
+        loss = jepa_loss + 1e-4 * outputs["action_scores"].float().square().mean()
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"non-finite loss at step {step}")
+        loss.backward()
+        optimizer.step()
+        model.world_model.update_target()
+        if rank == 0 and (step == 1 or step % 10 == 0):
+            print(json.dumps({"step": step, "loss": float(loss.detach().cpu()),
+                              "world_size": world_size, "device": str(device)}))
+
+    save_rank_checkpoint(model, optimizer, args.output, args.steps, rank)
+    if torch.distributed.is_initialized():
+        torch.distributed.barrier()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
