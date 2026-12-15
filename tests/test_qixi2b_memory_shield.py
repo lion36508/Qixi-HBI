@@ -153,7 +153,7 @@ def test_collision_rule_masks_movement_only_at_the_recorded_agent_position():
                 "episode_id": "episode-collision",
                 "rule_revision": 0,
                 "collision_type": "object",
-                "agent_position": [0, 0],
+                "agent_position": [0.0, 0.0, 0.0],
                 "object_id": "object-a",
                 "distance_band": "near",
             },

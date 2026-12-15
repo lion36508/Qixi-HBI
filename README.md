@@ -548,3 +548,22 @@ halt decision so every rank executes the same number of sharded stage calls.
 The gate is an uncalibrated routing heuristic, not calibrated epistemic
 certainty; measured energy, latency or FLOP savings still require hardware
 benchmarks.
+
+
+### World-first 3D height-field experience loop
+
+The online Stage-2 episode engine now creates a reproducible 3D height-field
+world. Agent, partner and object observations carry x/y/z coordinates; objects
+are positioned at their local terrain elevation plus a small physical height.
+Four planar movement actions traverse that surface, while terrain steps,
+object contact and partner contact are checked with 3D coordinates and
+Euclidean distance. Inspection and testing range use 3D distance as well.
+Every generated episode receives a different seeded elevation map, and the
+world-resume sidecar preserves its terrain and z coordinates exactly.
+
+This is a 3D height-field/terrain simulator, not a fully volumetric 3D rigid-body
+engine: the current action vocabulary does not yet provide independent vertical
+movement, continuous forces, rotation or general multi-body dynamics. The
+perception path receives normalized z and nearest-object 3D distance in its
+six-float reference frame; raw observations retain the complete public
+coordinates.

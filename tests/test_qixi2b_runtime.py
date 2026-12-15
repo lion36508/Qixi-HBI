@@ -525,6 +525,7 @@ def test_public_observation_view_preserves_world_dimensions_and_inspected_flag()
     visible = _public_observation_view(raw)
     assert visible["width"] == 12.0
     assert visible["height"] == 6.0
+    assert visible["depth"] == 4.0
     assert visible["last_event"]["inspected"] is True
 
 
@@ -537,10 +538,12 @@ def test_public_observation_view_preserves_valid_world_dimensions_and_defaults()
     view = _public_observation_view(raw)
     assert view["width"] == 12.0
     assert view["height"] == 9.0
+    assert view["depth"] == 4.0
 
     default_view = _public_observation_view(observation())
     assert default_view["width"] == 8.0
     assert default_view["height"] == 8.0
+    assert default_view["depth"] == 4.0
 
 
 def test_appraisal_signal_projection_handles_success_and_obstruction_outcomes():
@@ -588,3 +591,29 @@ def test_runtime_passes_sanitized_success_and_obstruction_appraisals():
     blocked_runtime.step(raw)
     assert blocked_model.last_success_signal == 0.0
     assert blocked_model.last_obstruction_signal == 1.0
+
+
+
+def test_observation_encoder_includes_xyz_and_3d_reference_frame():
+    from src.qixi2b.runtime import _public_observation_view, encode_agent_observation
+
+    raw = observation()
+    raw["width"] = 8
+    raw["height"] = 8
+    raw["depth"] = 4
+    raw["position"]["z"] = 2.0
+    raw["partner"]["position"] = {"x": 3, "y": 4, "z": 1.0}
+    raw["objects"][0]["position"] = {"x": 2, "y": 3, "z": 3.0}
+
+    view = _public_observation_view(raw)
+    assert view["position"]["z"] == 2.0
+    assert view["partner"]["position"]["z"] == 1.0
+    assert view["objects"][0]["position"]["z"] == 3.0
+    assert view["depth"] == 4.0
+
+    patches, frames = encode_agent_observation(
+        raw, device=torch.device("cpu"), max_patches=8
+    )
+    assert patches.shape[-1] == 4
+    assert frames.shape[-1] == 6
+    assert frames[0, 0, 2].item() == pytest.approx(0.5)

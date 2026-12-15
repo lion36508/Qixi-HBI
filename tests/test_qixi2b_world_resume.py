@@ -14,6 +14,7 @@ from train_stage2 import load_world_resume, save_world_resume
 def test_world_state_resume_roundtrip(tmp_path):
     world = SpatialLifeWorld(
         start=(2, 3), object_position=(4, 3), partner_position=(1, 2),
+        terrain_heights={"2,3": 0.4, "4,3": 1.2, "1,2": 0.8, "3,3": 0.7},
         initial_rule="hazardous", flip_at=25, energy=0.73
     )
     world.episode_id = "qixi-test-episode"
@@ -26,12 +27,13 @@ def test_world_state_resume_roundtrip(tmp_path):
     world.object = WorldObject(
         object_id="qixi-test-object", x=world.object.x, y=world.object.y,
         features={**world.object.features, "secret_shape": "cube"},
+        z=world.object.z,
     )
     world.step_count = 7
     world.partner_trust = 0.61
     world.stability = 0.88
     world.inspected.add(world.object.object_id)
-    world.position = (3, 3)
+    world.position = (3.0, 3.0, world._terrain_z(3, 3))
     world.step("HELP_PARTNER")
     path = tmp_path / "world_state.json"
 
@@ -40,6 +42,8 @@ def test_world_state_resume_roundtrip(tmp_path):
 
     assert restored.position == world.position
     assert restored.partner_position == world.partner_position
+    assert restored.terrain_heights == world.terrain_heights
+    assert restored.object.z == world.object.z
     assert restored.object.x == world.object.x and restored.object.y == world.object.y
     assert restored.object.object_id == world.object.object_id
     assert restored.object.features == world.object.features

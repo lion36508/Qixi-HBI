@@ -69,8 +69,11 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
     height = _finite_observation_number(
         observation.get("height", 8), "height", default=8
     )
-    if width <= 0 or height <= 0:
-        raise ValueError("observation width and height must be positive")
+    depth = _finite_observation_number(
+        observation.get("depth", 4), "depth", default=4
+    )
+    if width <= 0 or height <= 0 or depth <= 0:
+        raise ValueError("observation width, height and depth must be positive")
 
     raw_position = observation.get("position", {})
     raw_partner = observation.get("partner", {})
@@ -97,6 +100,7 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
     position = {
         "x": _finite_observation_number(raw_position.get("x"), "position.x"),
         "y": _finite_observation_number(raw_position.get("y"), "position.y"),
+        "z": _finite_observation_number(raw_position.get("z"), "position.z"),
     }
     raw_partner_position = raw_partner.get("position", {})
     if not isinstance(raw_partner_position, dict):
@@ -108,6 +112,9 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
             ),
             "y": _finite_observation_number(
                 raw_partner_position.get("y"), "partner.position.y"
+            ),
+            "z": _finite_observation_number(
+                raw_partner_position.get("z"), "partner.position.z"
             ),
         },
         "trust": max(
@@ -137,7 +144,7 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
         # The current world exposes these three inspectable physical features.
         # Unknown feature keys are intentionally excluded from model input.
         features = {}
-        for key in ("shape", "brightness", "color"):
+        for key in ("shape", "brightness", "color", "mass_class"):
             value = raw_features.get(key)
             if isinstance(value, str):
                 features[key] = value[:128]
@@ -159,6 +166,10 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
                 "y": _finite_observation_number(
                     raw_object_position.get("y"),
                     f"objects[{index}].position.y",
+                ),
+                "z": _finite_observation_number(
+                    raw_object_position.get("z"),
+                    f"objects[{index}].position.z",
                 ),
             },
             "distance": max(
@@ -202,7 +213,7 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
         "collision": raw_event.get("collision") is True,
         "collision_type": (
             raw_event.get("collision_type")
-            if raw_event.get("collision_type") in {"object", "partner", "boundary"}
+            if raw_event.get("collision_type") in {"object", "partner", "boundary", "terrain"}
             else None
         ),
         "success": (
@@ -241,6 +252,7 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
         "step": step,
         "width": width,
         "height": height,
+        "depth": depth,
     }
 
 
@@ -289,15 +301,20 @@ def encode_agent_observation(
 
     raw_width = visible["width"]
     raw_height = visible["height"]
+    raw_depth = visible["depth"]
     position = visible["position"]
     partner = visible["partner"]
+    nearest_distance = min(
+        (float(item["distance"]) for item in visible["objects"]),
+        default=4.5,
+    )
     frame_row = [
         max(0.0, min(1.0, position["x"] / raw_width)),
         max(0.0, min(1.0, position["y"] / raw_height)),
+        max(0.0, min(1.0, position["z"] / raw_depth)),
+        max(0.0, min(1.0, nearest_distance / 4.5)),
         visible["energy"],
         partner["trust"],
-        min(1.0, visible["step"] / 1000.0),
-        min(1.0, len(visible["objects"]) / 8.0),
     ]
     if not all(math.isfinite(value) for value in frame_row):
         raise ValueError("encoded observation frame contains a non-finite value")
@@ -493,16 +510,21 @@ def apply_verified_memory_shield(
             current_position = observation.get("position", {})
             if (
                 not isinstance(agent_position, (list, tuple))
-                or len(agent_position) != 2
+                or len(agent_position) not in (2, 3)
                 or not isinstance(current_position, dict)
             ):
                 continue
             try:
-                recorded_position = [int(agent_position[0]), int(agent_position[1])]
-                observed_position = [
-                    int(current_position.get("x", -999)),
-                    int(current_position.get("y", -999)),
+                recorded_position = [
+                    float(agent_position[0]), float(agent_position[1]),
                 ]
+                observed_position = [
+                    float(current_position.get("x", -999)),
+                    float(current_position.get("y", -999)),
+                ]
+                if len(agent_position) == 3:
+                    recorded_position.append(float(agent_position[2]))
+                    observed_position.append(float(current_position.get("z", -999)))
             except (TypeError, ValueError, OverflowError):
                 continue
             if observed_position != recorded_position:

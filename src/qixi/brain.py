@@ -741,7 +741,7 @@ class QixiBrain:
 
     def plan_to(self, world: SpatialLifeWorld, goal: tuple[int, int],
                 obstacles: Iterable[tuple[int, int]] = ()) -> dict[str, Any]:
-        return self.planner.plan(world.position, goal, world.width, world.height, obstacles,
+        return self.planner.plan(world.position[:2], goal, world.width, world.height, obstacles,
                                  self.world_model.uncertainty("MOVE_E"))
 
     def step(self, world: SpatialLifeWorld, action: str) -> dict[str, Any]:

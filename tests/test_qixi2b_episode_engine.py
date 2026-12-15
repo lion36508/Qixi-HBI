@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import pytest
 
+import pytest
+
 from src.qixi2b.episode_engine import DynamicEpisodeEngine
 
 
@@ -21,7 +23,10 @@ def test_episode_engine_changes_hidden_facts_and_keeps_them_out_of_observation()
     assert first.goal != second.goal
     assert 16 <= first.flip_at <= 31
     assert 16 <= second.flip_at <= 31
-    first.position = (first.object.x, first.object.y)
+    first.position = (
+        first.object.x, first.object.y,
+        first.terrain_heights.get(f"{first.object.x},{first.object.y}", 0.0),
+    )
     observed = first.observe()
     assert observed["objects"][0]["features"] == {}
     assert "hidden_rule" not in observed
@@ -119,7 +124,7 @@ def test_world_detects_object_collision_without_entering_occupied_cell():
     assert event["collision_type"] == "object"
     assert event["collision_with"] == world.object.object_id
     assert event["obstruction"] is True
-    assert world.position == (0, 0)
+    assert world.position == (0.0, 0.0, 0.0)
     assert world.stability == 0.98
     observed = world.observe()
     assert observed["last_event"]["collision"] is True
@@ -136,7 +141,7 @@ def test_world_detects_partner_collision_and_reduces_trust():
     event = world.step("MOVE_E")
     assert event["collision"] is True
     assert event["collision_type"] == "partner"
-    assert world.position == (0, 0)
+    assert world.position == (0.0, 0.0, 0.0)
     assert world.partner_trust == pytest.approx(0.23)
     assert world.stability == 0.99
 
@@ -150,5 +155,44 @@ def test_world_boundary_contact_is_recorded_as_collision():
     event = world.step("MOVE_W")
     assert event["collision"] is True
     assert event["collision_type"] == "boundary"
-    assert world.position == (0, 0)
+    assert world.position == (0.0, 0.0, 0.0)
     assert world.stability == 0.99
+
+
+
+def test_dynamic_episode_world_has_elevation_and_uses_3d_reach():
+    from src.qixi.world import SpatialLifeWorld
+
+    dynamic = DynamicEpisodeEngine(seed=20261215).next_episode()
+    assert len(dynamic.position) == 3
+    assert len(dynamic.partner_position) == 3
+    assert dynamic.observe()["position"]["z"] == dynamic.position[2]
+    assert dynamic.observe()["depth"] > 0
+    assert len(dynamic.terrain_heights) == dynamic.width * dynamic.height
+
+    world = SpatialLifeWorld(
+        width=3, height=3,
+        start=(0, 0, 0.0),
+        object_position=(1, 0, 3.0),
+        partner_position=(2, 2, 0.0),
+    )
+    event = world.step("INSPECT")
+    assert event["inspection"] == "out_of_range"
+    assert event["inspection_distance_3d"] == pytest.approx((10.0) ** 0.5)
+
+
+def test_high_terrain_step_is_blocked_and_reported_in_three_dimensions():
+    from src.qixi.world import SpatialLifeWorld
+
+    world = SpatialLifeWorld(
+        width=3, height=3,
+        start=(0, 0, 0.0),
+        object_position=(2, 2, 0.25),
+        partner_position=(2, 1, 0.0),
+        terrain_heights={"1,0": 2.0},
+    )
+    event = world.step("MOVE_E")
+    assert event["collision"] is True
+    assert event["collision_type"] == "terrain"
+    assert event["slope_delta"] == pytest.approx(2.0)
+    assert world.position == (0.0, 0.0, 0.0)

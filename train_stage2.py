@@ -210,9 +210,11 @@ def save_world_resume(path: str | Path, world: SpatialLifeWorld, *,
         ),
         "width": world.width,
         "height": world.height,
+        "depth": world.depth,
         "position": list(world.position),
-        "object_position": [world.object.x, world.object.y],
+        "object_position": [world.object.x, world.object.y, world.object.z],
         "partner_position": list(world.partner_position),
+        "terrain_heights": dict(world.terrain_heights),
         "hidden_rule": world.hidden_rule,
         "flip_at": world.flip_at,
         "step_count": world.step_count,
@@ -253,9 +255,13 @@ def load_world_resume(
         )
     world = SpatialLifeWorld(
         width=int(data["width"]), height=int(data["height"]),
-        start=tuple(map(int, data["position"])),
-        object_position=tuple(map(int, data["object_position"])),
-        partner_position=tuple(map(int, data["partner_position"])),
+        start=tuple(map(float, data["position"])),
+        object_position=tuple(map(float, data["object_position"])),
+        partner_position=tuple(map(float, data["partner_position"])),
+        terrain_heights={
+            str(key): float(value)
+            for key, value in data.get("terrain_heights", {}).items()
+        },
         initial_rule=str(data["hidden_rule"]), flip_at=int(data["flip_at"]),
         energy=float(data["energy"]),
     )
@@ -264,6 +270,8 @@ def load_world_resume(
         x=int(data["object_position"][0]),
         y=int(data["object_position"][1]),
         features=dict(data.get("object_features", world.object.features)),
+        z=float(data["object_position"][2]) if len(data["object_position"]) > 2
+          else world.object.z,
     )
     world.episode_id = str(data.get("episode_id", "qixi-episode-legacy"))
     world.episode_index = int(data.get("episode_index", 0))
@@ -484,7 +492,10 @@ def main() -> int:
                 elif is_movement_collision:
                     conditions = {
                         "collision_type": str(event.get("collision_type", "unknown")),
-                        "agent_position": [int(before_state["x"]), int(before_state["y"])],
+                        "agent_position": [
+                            float(before_state["x"]), float(before_state["y"]),
+                            float(before_state["z"]),
+                        ],
                         "rule_revision": int(event.get(
                             "rule_revision", current_observation.get("rule_revision", 0)
                         )),

@@ -236,3 +236,13 @@ This is an initial world-learning improvement, not completion of the full target
 - Added a separately bounded optional NetworkX MultiDiGraph mirror; SQLite is the unbounded source of truth.
 - Extended rank-local semantic-memory merge to verify, deduplicate and transactionally import causal edges as well as semantic records.
 - Added tests for positive Sleep edge creation, persistence after reopen, and idempotent edge merging.
+
+
+## 2026-12-15 — 3D height-field world and sensor grounding
+
+- Extended SpatialLifeWorld with x/y/z positions for agent, object and partner; the default 2D constructor remains accepted and maps to z=0 for compatibility.
+- DynamicEpisodeEngine now generates a deterministic, episode-specific terrain elevation map and places objects at the corresponding z elevation.
+- Movement checks terrain step height, object contact and partner contact in 3D; inspection/test reach uses Euclidean 3D distance.
+- Public observation validation and the six-float perception reference frame now include normalized z and nearest-object 3D distance.
+- World-resume sidecars preserve terrain heights and all z coordinates. The legacy grid planner continues to consume the x/y projection.
+- This is explicitly a 3D height-field simulator, not a fully volumetric rigid-body/force simulator; independent vertical movement and general multi-body dynamics remain open work.
