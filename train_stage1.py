@@ -44,7 +44,16 @@ def _wrap_distributed(model, device: torch.device):
 
     rank, world_size = distributed_rank()
     if world_size <= 1:
-        raise RuntimeError("2B training requires a multi-device process group; launch all devices")
+        # The compact profiles are explicitly intended for single-GPU smoke
+        # and short training runs (e.g. a Colab T4). Keep the 2B profile
+        # sharded-only: never materialize it unsharded on one accelerator.
+        parameter_budget = int(getattr(model, "total_parameter_budget", 0))
+        if device.type == "cuda" and parameter_budget in {15_000_000, 50_000_000}:
+            return model
+        raise RuntimeError(
+            "Single-device training is supported only for compact 15M/50M CUDA "
+            "profiles; 2B requires a multi-device FSDP2 process group."
+        )
     if not torch.distributed.is_initialized():
         if device.type == "tpu":
             missing = [
