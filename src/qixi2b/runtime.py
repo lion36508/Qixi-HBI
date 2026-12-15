@@ -718,6 +718,14 @@ class QixiAgentRuntime:
                     "epistemic_value": vector("epistemic_value"),
                     "rollout_candidate_efe": vector("rollout_candidate_efe"),
                     "thought_ticks": int(outputs["thought_ticks"][0].item()),
+                    "cortical_stages_used": (
+                        int(outputs["cortical_stages_used"][0].item())
+                        if outputs.get("cortical_stages_used") is not None else None
+                    ),
+                    "cortical_halted": (
+                        bool(outputs["cortical_halted"][0].item())
+                        if outputs.get("cortical_halted") is not None else None
+                    ),
                     "certainty": float(outputs["certainty"][0].item()),
                     "critic_uncertainty": float(outputs["critic_uncertainty"][0].item()),
                     "affect": self.affect_state[0].detach().cpu().tolist(),

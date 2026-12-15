@@ -34,3 +34,4 @@ def test_all_profiles_enable_cortical_activation_checkpointing():
     for name in ("15m", "50m", "2b"):
         profile = load_profile(name)
         assert profile["model_kwargs"]["gradient_checkpointing"] is True
+        assert profile["model_kwargs"]["min_cortical_stages"] == 2

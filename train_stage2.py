@@ -555,6 +555,12 @@ def main() -> int:
                 "loss": float(loss.detach().cpu()),
                 "affect": affect_state[0].detach().cpu().tolist(),
                 "thought_ticks": int(outputs["thought_ticks"][0].detach().cpu()),
+                "cortical_stages_used": int(
+                    outputs["cortical_stages_used"][0].detach().cpu()
+                ),
+                "cortical_halted": bool(
+                    outputs["cortical_halted"][0].detach().cpu()
+                ),
                 "surprise_score": (
                     float(outputs["surprise_score"][0].detach().cpu())
                     if outputs["surprise_score"] is not None else None

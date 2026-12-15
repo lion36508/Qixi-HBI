@@ -143,9 +143,9 @@ different model sizes, not quantized versions of one another:
 
 | Profile | Parameters | Latent width | 3D cortex | Cortical stages | Sparse banks |
 |---|---:|---:|---|---:|---:|
-| `15m` | 15,000,000 | 256 | 4×4×4 × 4 channels | 8 | 4 |
-| `50m` | 50,000,000 | 512 | 4×8×8 × 2 channels | 12 | 4 |
-| `2b` | 2,000,000,000 | 2048 | 8×8×8 × 4 channels | 24 | 8 |
+| `15m` | 15,000,000 | 256 | 4×4×4 × 4 channels | 8 (confidence exit from 2) | 4 |
+| `50m` | 50,000,000 | 512 | 4×8×8 × 2 channels | 12 (confidence exit from 2) | 4 |
+| `2b` | 2,000,000,000 | 2048 | 8×8×8 × 4 channels | 24 (confidence exit from 2) | 8 |
 
 Meta-only shape and exact parameter checks for the compact profiles:
 
@@ -531,3 +531,17 @@ stress/fear/anger/sadness and lifts the benign-humor channel; obstruction raises
 stress/fear/anger/sadness. The existing seven-channel tensor and parameter
 budget are unchanged. These are computational appraisal signals, not evidence
 of felt emotion or a validated OCC model.
+
+
+### Confidence-gated cortical early exit
+
+The cortical core evaluates a normalized router-entropy gate after each 3D
+stage, with a minimum of two stages for all declared profiles. An input whose
+routing certainty reaches the configured threshold can stop before the
+remaining stages; uncertain inputs continue through the configured 8, 12 or 24
+stages. The recurrent thought-tick loop (1–16) remains a separate second
+halting layer. During distributed FSDP training, all workers synchronize each
+halt decision so every rank executes the same number of sharded stage calls.
+The gate is an uncalibrated routing heuristic, not calibrated epistemic
+certainty; measured energy, latency or FLOP savings still require hardware
+benchmarks.

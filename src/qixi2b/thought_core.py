@@ -176,10 +176,17 @@ class CorticalThoughtCore(nn.Module):
                  cortex_shape: tuple[int, int, int] = (8, 8, 8),
                  cortex_channels: int = 4,
                  white_matter_fraction: float = 0.05,
-                 gradient_checkpointing: bool = True) -> None:
+                 gradient_checkpointing: bool = True,
+                 min_cortical_stages: int | None = None) -> None:
         super().__init__()
         self.d_model, self.stages = int(d_model), int(stages)
         self.sparse_banks, self.top_k = int(sparse_banks), int(top_k)
+        self.min_cortical_stages = (
+            min(2, self.stages) if min_cortical_stages is None
+            else int(min_cortical_stages)
+        )
+        if not 1 <= self.min_cortical_stages <= self.stages:
+            raise ValueError("min_cortical_stages must be in [1, stages]")
         if not isinstance(gradient_checkpointing, bool):
             raise ValueError("gradient_checkpointing must be a boolean")
         self.gradient_checkpointing = gradient_checkpointing
@@ -228,31 +235,65 @@ class CorticalThoughtCore(nn.Module):
         use_checkpoint = (
             self.training and self.gradient_checkpointing and torch.is_grad_enabled()
         )
+        # Confidence-gated cortical exit: easy inputs can stop before all
+        # configured stages. The gate is checked after every stage, but cannot
+        # halt before min_cortical_stages have run.
+        cortical_halted = torch.zeros(x.shape[0], dtype=torch.bool, device=x.device)
+        cortical_stages_used = 0
         for index in range(self.stages):
+            previous_x = x
             voxel_stage = self.voxel_stages[index]
             stage_memory = memory_context if index == 0 else None
             if use_checkpoint:
                 if stage_memory is None:
-                    x = activation_checkpoint(
+                    stage_x = activation_checkpoint(
                         voxel_stage, x, use_reentrant=False
                     )
                 else:
-                    x = activation_checkpoint(
+                    stage_x = activation_checkpoint(
                         voxel_stage, x, stage_memory, use_reentrant=False
                     )
-                x = activation_checkpoint(
+                stage_x = activation_checkpoint(
                     lambda value, stage_index=index: self.refiner.forward_stage(
                         stage_index, value
                     ),
-                    x,
+                    stage_x,
                     use_reentrant=False,
                 )
             else:
-                x = voxel_stage(x, stage_memory)
-                x = self.refiner.forward_stage(index, x)
-        # Recurrent cortical-bank feedback supplies 1..16 adaptive internal
-        # thought ticks after the 24-stage 3D cortical pass. Each batch member
-        # freezes independently once its router certainty reaches the target.
+                stage_x = voxel_stage(x, stage_memory)
+                stage_x = self.refiner.forward_stage(index, stage_x)
+
+            # Freeze samples already accepted by the cortical confidence gate.
+            x = torch.where(cortical_halted[:, None, None], previous_x, stage_x)
+            stage_scores = self.router(x.mean(dim=1))
+            stage_probs = torch.softmax(stage_scores.float(), dim=-1).clamp_min(1e-9)
+            stage_entropy = -(stage_probs * stage_probs.log()).sum(dim=-1)
+            stage_certainty = (
+                1.0 - stage_entropy / math.log(self.sparse_banks)
+            ).clamp(0.0, 1.0)
+            if index + 1 >= self.min_cortical_stages:
+                cortical_halted |= stage_certainty.detach().ge(self.certainty_target)
+            cortical_stages_used = index + 1
+
+            if index + 1 >= self.min_cortical_stages:
+                local_halted = bool(cortical_halted.all())
+                all_ranks_halted = local_halted
+                if torch.distributed.is_available() and torch.distributed.is_initialized():
+                    # Every rank participates at every gate boundary to avoid
+                    # divergent FSDP stage calls and collective deadlocks.
+                    halt_flag = torch.tensor(
+                        int(local_halted), dtype=torch.int32, device=x.device
+                    )
+                    torch.distributed.all_reduce(
+                        halt_flag, op=torch.distributed.ReduceOp.MIN
+                    )
+                    all_ranks_halted = bool(halt_flag.item())
+                if all_ranks_halted:
+                    break
+
+        # Recurrent cortical-bank feedback supplies 1..16 adaptive thought
+        # ticks after the confidence-gated 3D cortical stage sequence.
         halted_at = torch.zeros(x.shape[0], dtype=torch.long, device=x.device)
         selected = torch.zeros(
             (x.shape[0], self.top_k), dtype=torch.long, device=x.device
@@ -294,6 +335,11 @@ class CorticalThoughtCore(nn.Module):
         critic_uncertainty = 1.0 - certainty
         return {
             "thought": x,
+            "cortical_stages_used": torch.full(
+                (x.shape[0],), cortical_stages_used,
+                dtype=torch.long, device=x.device,
+            ),
+            "cortical_halted": cortical_halted,
             "bank_scores": scores,
             "selected_banks": selected,
             "certainty": certainty,

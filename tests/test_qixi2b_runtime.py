@@ -77,6 +77,8 @@ class StubModel(torch.nn.Module):
             "epistemic_logits": torch.full_like(probs, -0.4054651),
             "rollout_candidate_efe": None,
             "thought_ticks": torch.tensor([3], device=byte_patches.device),
+            "cortical_stages_used": torch.tensor([2], device=byte_patches.device),
+            "cortical_halted": torch.tensor([True], device=byte_patches.device),
             "certainty": torch.tensor([0.7], device=byte_patches.device),
             "critic_uncertainty": torch.tensor([0.3], device=byte_patches.device),
             "affect": affect,
@@ -196,6 +198,8 @@ def test_runtime_returns_structured_action_and_keeps_affect_between_calls():
     assert model.last_action_ids is None
     assert len(first["action_probabilities"]) == 8
     assert first["thought_ticks"] == 3
+    assert first["cortical_stages_used"] == 2
+    assert first["cortical_halted"] is True
     assert first["memory_records"] == 0
     assert model.forward_calls == 2
     assert torch.equal(model.last_previous_affect, torch.tensor(first["affect"]).view(1, 7))

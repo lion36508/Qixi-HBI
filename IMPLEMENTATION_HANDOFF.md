@@ -218,3 +218,12 @@ This is an initial world-learning improvement, not completion of the full target
 - DCP saves a zeroed snapshot of the three transient buffers while leaving the live in-process buffers unchanged. Their state-dict keys remain present for checkpoint schema compatibility.
 - Added regression coverage for clearing, snapshot isolation, FSDP-wrapped state keys and a one-rank DCP round-trip.
 - Symbolic rule promotion remains based on repeated, context-matched observed interventions in SQLite; it is not a direct decoding of the FP32 fast-weight matrix and is not formal causal identification.
+
+
+## 2026-12-15 — Confidence-gated cortical stage exit
+
+- Added a normalized router-entropy halt check after each cortical voxel/refiner stage with a configurable minimum stage count (two in the 15M/50M/2B profiles).
+- Inputs that reach the routing-certainty threshold can stop before the full cortical stack; uncertain inputs continue to the configured maximum.
+- Distributed workers reduce the halt flag at each gate boundary, ensuring all FSDP ranks take the same number of sharded stage calls.
+- Added stage-count/halt diagnostics to model outputs, runtime decisions and Stage-2 episode logs, plus easy/uncertain regression tests.
+- The gate is an uncalibrated routing heuristic; no energy/latency savings are claimed without hardware measurements.

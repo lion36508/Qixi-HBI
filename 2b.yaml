@@ -29,6 +29,7 @@ parameter_budget:
 thought_control:
   min_ticks: 1
   max_ticks: 16
+  min_cortical_stages: 2
   certainty_target: 0.75
   halting_note: "Per-sample latent state stops updating once certainty reaches the target; shared loop exits when all samples halt."
 

@@ -41,6 +41,7 @@ def load_profile(name: str, path: str | Path = PROFILE_PATH) -> dict[str, Any]:
         "cortex_shape": tuple(int(v) for v in raw["cortex_shape"]),
         "cortex_channels": int(raw["cortex_channels"]),
         "thought_stages": int(raw["thought_stages"]),
+        "min_cortical_stages": int(raw.get("min_cortical_stages", 2)),
         "sparse_banks": int(raw["sparse_banks"]),
         "top_k_banks": int(raw.get("top_k_banks", 2)),
         "fast_memory_budget": int(raw["fast_memory_budget"]),

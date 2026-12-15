@@ -6,6 +6,7 @@ profiles:
     cortex_shape: [8, 8, 8]
     cortex_channels: 4
     thought_stages: 24
+    min_cortical_stages: 2
     sparse_banks: 8
     top_k_banks: 2
     white_matter_fraction: 0.05
@@ -27,6 +28,7 @@ profiles:
     cortex_shape: [4, 8, 8]
     cortex_channels: 2
     thought_stages: 12
+    min_cortical_stages: 2
     sparse_banks: 4
     top_k_banks: 2
     white_matter_fraction: 0.05
@@ -48,6 +50,7 @@ profiles:
     cortex_shape: [4, 4, 4]
     cortex_channels: 4
     thought_stages: 8
+    min_cortical_stages: 2
     sparse_banks: 4
     top_k_banks: 2
     white_matter_fraction: 0.05
