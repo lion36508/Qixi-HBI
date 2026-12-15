@@ -69,24 +69,43 @@ def move_runtime_buffers(model, device: torch.device):
     return model
 
 
-def save_dcp_model_checkpoint(model, output: str | Path, step: int) -> Path:
-    """Save an FSDP2/DTensor model state across ranks using PyTorch DCP."""
+def save_dcp_model_checkpoint(model, output: str | Path, step: int,
+                              optimizer: torch.optim.Optimizer | None = None) -> Path:
+    """Save canonical FSDP2 model and optional optimizer state via PyTorch DCP."""
     import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_model_state_dict,
+        get_optimizer_state_dict,
+    )
 
     destination = Path(output)
     destination.mkdir(parents=True, exist_ok=True)
     checkpoint_path = destination / f"step-{int(step):08d}"
+    options = StateDictOptions(full_state_dict=False, cpu_offload=False)
     state = {
-        "model": model.state_dict(),
+        "model": get_model_state_dict(model, options=options),
         "step": torch.tensor(int(step), dtype=torch.int64),
     }
+    if optimizer is not None:
+        state["optimizer"] = get_optimizer_state_dict(
+            model, optimizer, options=options
+        )
     dcp.save(state_dict=state, checkpoint_id=str(checkpoint_path))
     return checkpoint_path
 
 
-def load_dcp_model_checkpoint(model, checkpoint_path: str | Path) -> int:
-    """Load a DCP-sharded model checkpoint into the current rank topology."""
+def load_dcp_model_checkpoint(model, checkpoint_path: str | Path,
+                              optimizer: torch.optim.Optimizer | None = None) -> int:
+    """Load canonical FSDP2 model and optional optimizer states from a DCP checkpoint."""
     import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_model_state_dict,
+        get_optimizer_state_dict,
+        set_model_state_dict,
+        set_optimizer_state_dict,
+    )
 
     path = Path(checkpoint_path)
     if path.is_dir() and not (path / ".metadata").exists():
@@ -99,10 +118,20 @@ def load_dcp_model_checkpoint(model, checkpoint_path: str | Path) -> int:
         path = candidates[-1]
     if not (path / ".metadata").exists():
         raise FileNotFoundError(f"DCP checkpoint metadata missing under {path}")
+
+    options = StateDictOptions(full_state_dict=False, cpu_offload=False)
     state = {
-        "model": model.state_dict(),
+        "model": get_model_state_dict(model, options=options),
         "step": torch.zeros((), dtype=torch.int64),
     }
+    if optimizer is not None:
+        state["optimizer"] = get_optimizer_state_dict(
+            model, optimizer, options=options
+        )
     dcp.load(state_dict=state, checkpoint_id=str(path))
-    model.load_state_dict(state["model"], strict=True)
+    set_model_state_dict(model, state["model"], options=options)
+    if optimizer is not None and "optimizer" in state:
+        set_optimizer_state_dict(
+            model, optimizer, state["optimizer"], options=options
+        )
     return int(state["step"].item())

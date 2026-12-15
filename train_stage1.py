@@ -157,7 +157,7 @@ def main() -> int:
             print(json.dumps({"step": step, "loss": float(loss.detach().cpu()),
                               "world_size": world_size, "device": str(device)}))
 
-    checkpoint_path = save_dcp_model_checkpoint(model, args.output, args.steps)
+    checkpoint_path = save_dcp_model_checkpoint(model, args.output, args.steps, optimizer)
     if rank == 0:
         print(json.dumps({"checkpoint": str(checkpoint_path), "format": "pytorch-dcp"}))
     if torch.distributed.is_initialized():

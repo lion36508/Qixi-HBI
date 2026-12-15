@@ -130,8 +130,11 @@ def main() -> int:
     model = QixiNet2B()
     move_runtime_buffers(model, device)
     model = _wrap_distributed(model, device)
-    load_dcp_model_checkpoint(model, checkpoint_path)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    load_dcp_model_checkpoint(model, checkpoint_path, optimizer)
+    # Keep the stage-two learning-rate override while restoring Adam moments.
+    for group in optimizer.param_groups:
+        group["lr"] = args.learning_rate
     model.train()
     world = SpatialLifeWorld()
     output_dir = Path(args.output)
@@ -213,12 +216,12 @@ def main() -> int:
             }, ensure_ascii=False) + "\n")
             if step % 20 == 0:
                 last_checkpoint = save_dcp_model_checkpoint(
-                    model, output_dir, step
+                    model, output_dir, step, optimizer
                 )
 
     final_checkpoint = last_checkpoint
     if final_checkpoint is None or args.steps % 20 != 0:
-        final_checkpoint = save_dcp_model_checkpoint(model, output_dir, args.steps)
+        final_checkpoint = save_dcp_model_checkpoint(model, output_dir, args.steps, optimizer)
     memory_stats = brain.permanent_store.stats() if brain.permanent_store else {}
     brain.close_permanent_memory()
     print(json.dumps({"rank": rank, "steps": args.steps, "world": world.snapshot(),

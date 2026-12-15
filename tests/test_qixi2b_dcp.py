@@ -31,18 +31,30 @@ def test_dcp_model_checkpoint_roundtrip_one_rank(tmp_path):
         expected = {name: tensor.detach().clone()
                     for name, tensor in original.state_dict().items()}
 
-        checkpoint = save_dcp_model_checkpoint(original, tmp_path / "dcp", step=17)
+        optimizer = torch.optim.AdamW(original.parameters(), lr=0.01)
+        loss = original(torch.randn(2, 5)).square().mean()
+        loss.backward()
+        optimizer.step()
+        expected = {name: tensor.detach().clone()
+                    for name, tensor in original.state_dict().items()}
+        checkpoint = save_dcp_model_checkpoint(
+            original, tmp_path / "dcp", step=17, optimizer=optimizer
+        )
         assert (checkpoint / ".metadata").exists()
 
         restored = torch.nn.Linear(5, 3)
+        restored_optimizer = torch.optim.AdamW(restored.parameters(), lr=0.01)
         with torch.no_grad():
             for parameter in restored.parameters():
                 parameter.zero_()
-        step = load_dcp_model_checkpoint(restored, checkpoint)
+        step = load_dcp_model_checkpoint(restored, checkpoint, restored_optimizer)
 
         assert step == 17
         for name, tensor in restored.state_dict().items():
             assert torch.equal(tensor, expected[name])
+        assert len(restored_optimizer.state) == len(optimizer.state)
+        for restored_state in restored_optimizer.state.values():
+            assert "exp_avg" in restored_state and "exp_avg_sq" in restored_state
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
