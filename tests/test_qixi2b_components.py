@@ -9,6 +9,7 @@ from src.qixi.world import SpatialLifeWorld
 from src.qixi2b.ops_3d_lowbit import BudgetedMLP, lif_spike, ternary_ste
 from src.qixi2b.planner_affect import HardSafetyShield
 from src.qixi2b.thought_core import CorticalVoxelStage, _shortcut_pairs
+from src.qixi2b.train_utils import move_runtime_buffers
 from train_stage2 import encode_observation
 
 
@@ -65,3 +66,17 @@ def test_safety_shield_is_non_bypassable_allowlist():
     assert torch.isfinite(safe).all()
     blocked = shield.mask_scores(scores, allowed={"DELETE", "TRANSFER_MONEY"})
     assert torch.isneginf(blocked).all()
+
+
+def test_runtime_buffers_move_without_touching_parameter_storage():
+    class BufferOnly(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("indices", torch.tensor([0, 1, 2]))
+            self.weight = torch.nn.Parameter(torch.ones(2, 2))
+
+    module = BufferOnly()
+    parameter_before = module.weight
+    move_runtime_buffers(module, torch.device("cpu"))
+    assert module.indices.device.type == "cpu"
+    assert module.weight is parameter_before

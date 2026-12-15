@@ -14,7 +14,7 @@ import torch
 
 from src.qixi2b.brain import QixiNet2B
 from src.qixi2b.train_utils import (
-    distributed_rank, make_synthetic_batch, resolve_device, save_rank_checkpoint,
+    distributed_rank, make_synthetic_batch, move_runtime_buffers, resolve_device, save_rank_checkpoint,
 )
 from verify_2b import verify
 
@@ -93,6 +93,7 @@ def main() -> int:
 
     # The full FP32 master parameters are first created on host memory, then sharded.
     model = QixiNet2B()
+    move_runtime_buffers(model, device)
     model = _wrap_distributed(model, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     rank, world_size = distributed_rank()

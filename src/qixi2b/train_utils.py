@@ -62,3 +62,16 @@ def save_rank_checkpoint(model, optimizer, output: str | Path,
     torch.save({"step": int(step), "model": model.state_dict(),
                 "optimizer": optimizer.state_dict()}, destination)
     return destination
+
+
+def move_runtime_buffers(model, device: torch.device):
+    """Move registered runtime buffers without materializing or moving FP32 parameters.
+
+    FSDP2 shards parameters during wrapping, but ordinary registered buffers such
+    as the cortical index lists and fast-memory state must be placed on the worker
+    device explicitly.
+    """
+    for module in model.modules():
+        for name, buffer in module.named_buffers(recurse=False):
+            setattr(module, name, buffer.to(device=device))
+    return model

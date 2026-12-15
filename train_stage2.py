@@ -11,7 +11,7 @@ import torch
 from src.qixi.world import SpatialLifeWorld
 from src.qixi2b.brain import QixiNet2B
 from src.qixi2b.perception_io import BytePatchPerception
-from src.qixi2b.train_utils import resolve_device, save_rank_checkpoint
+from src.qixi2b.train_utils import move_runtime_buffers, resolve_device, save_rank_checkpoint
 from train_stage1 import _wrap_distributed
 
 
@@ -68,6 +68,7 @@ def main() -> int:
         raise FileNotFoundError(checkpoint_path)
 
     model = QixiNet2B()
+    move_runtime_buffers(model, device)
     model = _wrap_distributed(model, device)
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     state = checkpoint.get("model", checkpoint)
