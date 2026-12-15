@@ -103,3 +103,15 @@ def test_harm_signal_leaves_bond_and_humor_channels_unchanged():
     harmed = planner(thought, previous_affect=previous, dt=0.0, harm_signal=1.0)
     assert torch.equal(harmed["affect"][:, [5, 6]],
                        baseline["affect"][:, [5, 6]])
+
+
+def test_planner_exposes_bounded_environment_supervision_heads():
+    planner = PlannerAffect(d_model=64, budget=10_000)
+    output = planner(torch.randn(2, 3, 64))
+    for name in ("risk", "ambiguity", "epistemic_value"):
+        assert torch.isfinite(output[name]).all()
+        assert torch.all(output[name] >= 0.0)
+        assert torch.all(output[name] <= 1.0)
+    for name in ("risk_logits", "ambiguity_logits", "epistemic_logits"):
+        assert output[name].shape == (2, 8)
+        assert torch.isfinite(output[name]).all()

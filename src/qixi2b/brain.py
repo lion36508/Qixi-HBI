@@ -246,4 +246,11 @@ class QixiNet2B(nn.Module):
             "rollout_candidate_efe": policy["rollout_candidate_efe"],
             "affect": policy["affect"],
             "repair_drive": policy["repair_drive"],
+            "preference": policy["preference"],
+            "risk": policy["risk"],
+            "risk_logits": policy["risk_logits"],
+            "ambiguity": policy["ambiguity"],
+            "ambiguity_logits": policy["ambiguity_logits"],
+            "epistemic_value": policy["epistemic_value"],
+            "epistemic_logits": policy["epistemic_logits"],
         }

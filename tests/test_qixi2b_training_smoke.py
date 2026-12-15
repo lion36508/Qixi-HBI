@@ -33,8 +33,17 @@ def test_15m_profile_completes_finite_forward_backward_adamw_step():
         current, frames, actions, following, next_frames,
         rollout_horizon=0,
     )
+    from train_stage2 import grounded_efe_supervision_loss
+
+    efe = grounded_efe_supervision_loss(
+        outputs,
+        action_id=0,
+        reward=0.1,
+        event={"risk": 0.0, "self_caused_harm": False},
+    )
     loss = (
         outputs["jepa_loss"]
+        + 0.25 * efe["total_loss"]
         + 1e-4 * outputs["action_scores"].float().square().mean()
     )
     assert loss.ndim == 0 and torch.isfinite(loss)

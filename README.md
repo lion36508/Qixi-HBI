@@ -383,6 +383,16 @@ JSONL training loader and corpus validator all import that mapping so action
 indices do not silently drift between training and deployment.
 
 
+### Environment-grounded EFE supervision
+
+Stage 2 now trains the selected action's EFE components against observed
+transition labels: bounded risk probability from harm/obstruction, preference
+from clipped transition reward, ambiguity from detached JEPA surprise, and
+epistemic value from successful inspection. The unselected action heads are
+not given fabricated outcome labels. These are synthetic-world training
+targets; held-out calibration, reliability curves and generalization across
+unseen rules remain outstanding.
+
 ### Cross-channel computational affect
 
 The seven numeric affect channels use bounded, deterministic feedback coupling:

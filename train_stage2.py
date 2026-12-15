@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 
 import torch
+from torch.nn import functional as F
 
 from src.qixi.world import SpatialLifeWorld, WorldObject
 from src.qixi2b.brain import QixiNet2B
@@ -41,6 +43,113 @@ def transition_reward(before: dict, after: dict, event: dict) -> float:
     if event.get("inspected"):
         reward += 0.05
     return max(-1.0, min(1.0, reward))
+
+
+def grounded_efe_supervision_loss(
+    outputs: dict,
+    action_id: int,
+    reward: float,
+    event: dict,
+) -> dict[str, torch.Tensor]:
+    """Supervise the selected action's EFE heads from observed transition data.
+
+    Targets: observed utility for preference, harm/obstruction for risk,
+    detached JEPA prediction surprise for ambiguity, and successful inspection
+    for epistemic value. This does not establish held-out probability calibration.
+    """
+    if not isinstance(event, dict):
+        raise TypeError("event must be a dictionary")
+    if isinstance(action_id, bool) or not isinstance(action_id, int):
+        raise ValueError("action_id must be an integer in [0,7]")
+    if not 0 <= action_id < len(ACTION_NAMES):
+        raise ValueError("action_id must be an integer in [0,7]")
+
+    if isinstance(reward, bool):
+        raise ValueError("reward target must be finite")
+    try:
+        reward_value = float(reward)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("reward target must be finite") from exc
+    if not math.isfinite(reward_value):
+        raise ValueError("reward target must be finite")
+    raw_risk = event.get("risk", 0.0)
+    if isinstance(raw_risk, bool):
+        raise ValueError("event risk target must be finite and in [0,1]")
+    try:
+        observed_risk = float(0.0 if raw_risk is None else raw_risk)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("event risk target must be finite and in [0,1]") from exc
+    if not math.isfinite(observed_risk) or not 0.0 <= observed_risk <= 1.0:
+        raise ValueError("event risk target must be finite and in [0,1]")
+    if event.get("self_caused_harm") is True:
+        risk_target_value = 1.0
+    elif event.get("obstruction") is True:
+        risk_target_value = max(observed_risk, 0.25)
+    else:
+        risk_target_value = observed_risk
+    information_gain = (
+        1.0 if event.get("inspected") not in (None, False, "") else 0.0
+    )
+
+    def selected_head(name: str) -> torch.Tensor:
+        value = outputs.get(name)
+        if not isinstance(value, torch.Tensor) or value.shape != (1, len(ACTION_NAMES)):
+            raise ValueError(f"outputs[{name!r}] must have shape [1,8]")
+        selected = value[0, action_id]
+        if not torch.isfinite(selected):
+            raise ValueError(f"outputs[{name!r}] selected value must be finite")
+        return selected
+
+    risk_logit = selected_head("risk_logits")
+    preference_value = selected_head("preference")
+    ambiguity_logit = selected_head("ambiguity_logits")
+    epistemic_logit = selected_head("epistemic_logits")
+    device, dtype = risk_logit.device, risk_logit.dtype
+
+    surprise = outputs.get("surprise_score")
+    if surprise is None:
+        ambiguity_target = torch.zeros((), device=device, dtype=dtype)
+    else:
+        if not isinstance(surprise, torch.Tensor) or surprise.numel() != 1:
+            raise ValueError("surprise_score must be a scalar or one-element tensor")
+        if not torch.isfinite(surprise).all():
+            raise ValueError("surprise_score must be finite")
+        ambiguity_target = (
+            surprise.detach().to(device=device, dtype=dtype)
+            .reshape(()).clamp(0.0, 1.0)
+        )
+
+    risk_target = torch.tensor(risk_target_value, device=device, dtype=dtype)
+    preference_target = torch.tensor(
+        max(-1.0, min(1.0, reward_value)), device=device, dtype=dtype
+    )
+    epistemic_target = torch.tensor(information_gain, device=device, dtype=dtype)
+
+    risk_loss = F.binary_cross_entropy_with_logits(risk_logit, risk_target)
+    preference_loss = F.smooth_l1_loss(preference_value, preference_target)
+    ambiguity_loss = F.binary_cross_entropy_with_logits(
+        ambiguity_logit, ambiguity_target
+    )
+    epistemic_loss = F.binary_cross_entropy_with_logits(
+        epistemic_logit, epistemic_target
+    )
+    total_loss = (
+        0.5 * risk_loss
+        + 0.5 * preference_loss
+        + 0.25 * ambiguity_loss
+        + 0.25 * epistemic_loss
+    )
+    return {
+        "total_loss": total_loss,
+        "risk_loss": risk_loss,
+        "preference_loss": preference_loss,
+        "ambiguity_loss": ambiguity_loss,
+        "epistemic_loss": epistemic_loss,
+        "risk_target": risk_target.detach(),
+        "preference_target": preference_target.detach(),
+        "ambiguity_target": ambiguity_target.detach(),
+        "epistemic_target": epistemic_target.detach(),
+    }
 
 
 def encode_observation(observation: dict, device: torch.device):
@@ -410,7 +519,15 @@ def main() -> int:
             policy_loss = -selected_probability.log() * torch.tensor(
                 advantage, dtype=selected_probability.dtype, device=device
             )
-            loss = jepa_loss + 0.1 * policy_loss + 1e-4 * outputs["action_scores"].float().square().mean()
+            efe_supervision = grounded_efe_supervision_loss(
+                outputs, selected, reward, event
+            )
+            loss = (
+                jepa_loss
+                + 0.1 * policy_loss
+                + 0.25 * efe_supervision["total_loss"]
+                + 1e-4 * outputs["action_scores"].float().square().mean()
+            )
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"non-finite stage-2 loss at step {step}")
             loss.backward()
@@ -422,6 +539,14 @@ def main() -> int:
                 "advantage": advantage, "event": event,
                 "jepa_loss": float(jepa_loss.detach().cpu()),
                 "policy_loss": float(policy_loss.detach().cpu()),
+                "efe_risk_loss": float(efe_supervision["risk_loss"].detach().cpu()),
+                "efe_preference_loss": float(efe_supervision["preference_loss"].detach().cpu()),
+                "efe_ambiguity_loss": float(efe_supervision["ambiguity_loss"].detach().cpu()),
+                "efe_epistemic_loss": float(efe_supervision["epistemic_loss"].detach().cpu()),
+                "efe_risk_target": float(efe_supervision["risk_target"].cpu()),
+                "efe_preference_target": float(efe_supervision["preference_target"].cpu()),
+                "efe_ambiguity_target": float(efe_supervision["ambiguity_target"].cpu()),
+                "efe_epistemic_target": float(efe_supervision["epistemic_target"].cpu()),
                 "loss": float(loss.detach().cpu()),
                 "affect": affect_state[0].detach().cpu().tolist(),
                 "thought_ticks": int(outputs["thought_ticks"][0].detach().cpu()),

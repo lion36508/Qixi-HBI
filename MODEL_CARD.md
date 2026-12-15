@@ -177,3 +177,13 @@ stages and their paired residual-refiner stages only. It uses non-reentrant
 PyTorch activation checkpointing during gradient-enabled training and is
 disabled in evaluation/inference. It does not checkpoint JEPA, memory or
 planner activations; no measured TPU HBM reduction is claimed.
+
+
+## Environment-grounded EFE training
+
+Stage-2 adds selected-action supervision for the planner decomposition:
+observed harm/obstruction supervises risk logits, bounded transition reward
+supervises preference, detached JEPA prediction surprise supervises ambiguity,
+and successful inspection supervises epistemic value. This uses observed
+synthetic-world outcomes; it is not evidence that EFE is calibrated on unseen
+environments. Held-out reliability/calibration evaluation remains required.

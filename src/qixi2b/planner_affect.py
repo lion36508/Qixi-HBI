@@ -45,9 +45,10 @@ class HardSafetyShield:
 class PlannerAffect(nn.Module):
     """An EFE-style learned decomposition with bounded seven-channel affect.
 
-    The four EFE components are learned latent heads, not calibrated world-model
-    probabilities. Grounding them in held-out preference, risk and epistemic
-    labels remains a training/evaluation milestone.
+    The EFE components are learned latent heads. Stage-2 supervises selected
+    actions against observed synthetic-world reward, harm/obstruction, JEPA
+    surprise and successful inspection. Held-out calibration remains an
+    evaluation milestone; these values are not yet validated probabilities.
     """
 
     AFFECT_NAMES = (
@@ -82,9 +83,14 @@ class PlannerAffect(nn.Module):
         pooled = features.mean(dim=1)
 
         preference = pooled[:, 0:8]
-        risk = F.softplus(pooled[:, 8:16])
-        ambiguity = F.softplus(pooled[:, 16:24])
-        epistemic_value = F.softplus(pooled[:, 24:32])
+        risk_logits = pooled[:, 8:16]
+        ambiguity_logits = pooled[:, 16:24]
+        epistemic_logits = pooled[:, 24:32]
+        # Bounded components are supervised from observed Stage-2 outcomes;
+        # held-out calibration remains a separate evaluation requirement.
+        risk = torch.sigmoid(risk_logits)
+        ambiguity = torch.sigmoid(ambiguity_logits)
+        epistemic_value = torch.sigmoid(epistemic_logits)
         efe = expected_free_energy(preference, risk, ambiguity, epistemic_value)
         rollout_candidate_efe = None
         if imagined_trajectories is not None:
@@ -103,9 +109,9 @@ class PlannerAffect(nn.Module):
             rollout_states = imagined_trajectories[:, :, -1].mean(dim=2)
             rollout_features = self.policy(rollout_states)
             rollout_preference = rollout_features[..., 0:8]
-            rollout_risk = F.softplus(rollout_features[..., 8:16])
-            rollout_ambiguity = F.softplus(rollout_features[..., 16:24])
-            rollout_epistemic = F.softplus(rollout_features[..., 24:32])
+            rollout_risk = torch.sigmoid(rollout_features[..., 8:16])
+            rollout_ambiguity = torch.sigmoid(rollout_features[..., 16:24])
+            rollout_epistemic = torch.sigmoid(rollout_features[..., 24:32])
             rollout_matrix = expected_free_energy(
                 rollout_preference, rollout_risk,
                 rollout_ambiguity, rollout_epistemic,
@@ -200,8 +206,11 @@ class PlannerAffect(nn.Module):
             "rollout_candidate_efe": rollout_candidate_efe,
             "preference": preference,
             "risk": risk,
+            "risk_logits": risk_logits,
             "ambiguity": ambiguity,
+            "ambiguity_logits": ambiguity_logits,
             "epistemic_value": epistemic_value,
+            "epistemic_logits": epistemic_logits,
             "affect": affect,
             "repair_drive": repair_drive,
             "harm_signal": harm,
