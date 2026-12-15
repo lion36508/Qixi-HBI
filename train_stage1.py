@@ -17,6 +17,17 @@ from torch.utils.data.distributed import DistributedSampler
 from src.qixi2b.brain import QixiNet2B
 from src.qixi2b.ops_3d_lowbit import BudgetedMLP
 from src.qixi2b.dataset import JsonlTransitionDataset, collate_transitions
+
+
+
+def require_training_data_source(dataset_path: str | None,
+                                 allow_synthetic_data: bool) -> None:
+    """Prevent accidental optimizer runs on placeholder synthetic batches."""
+    if not dataset_path and not allow_synthetic_data:
+        raise ValueError(
+            "--train requires --dataset; use --allow-synthetic-data only for "
+            "an intentional synthetic wiring smoke run"
+        )
 from src.qixi2b.train_utils import (
     distributed_rank, load_dcp_model_checkpoint, make_synthetic_batch,
     move_runtime_buffers, resolve_device, save_dcp_model_checkpoint,
@@ -88,11 +99,28 @@ def main() -> int:
                         help="Optional DCP checkpoint directory to resume model and AdamW state.")
     parser.add_argument("--checkpoint-every", type=int, default=1000)
     parser.add_argument("--dataset", default=None,
-                        help="Optional JSONL transition dataset; omit only for synthetic wiring smoke batches.")
+                        help="JSONL transition dataset for optimizer training.")
+    parser.add_argument("--allow-synthetic-data", action="store_true",
+                        help="Explicitly allow placeholder synthetic batches for wiring smoke tests.")
     parser.add_argument("--train", action="store_true",
                         help="Actually allocate the 2B model and run the optimizer.")
     parser.add_argument("--learning-rate", type=float, default=1e-5)
     args = parser.parse_args()
+
+    if args.train:
+        try:
+            require_training_data_source(args.dataset, args.allow_synthetic_data)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.batch_size < 1 or args.sequence_length < 1:
+            parser.error("--batch-size and --sequence-length must be positive")
+        # Index the dataset before allocating the multi-billion-parameter model.
+        dataset = (
+            JsonlTransitionDataset(args.dataset, max_patches=args.sequence_length)
+            if args.dataset else None
+        )
+    else:
+        dataset = None
 
     audit = verify()
     print(json.dumps({"mode": "meta-audit", **audit}, indent=2))
@@ -126,8 +154,7 @@ def main() -> int:
     sampler = None
     iterator = None
     epoch = 0
-    if args.dataset:
-        dataset = JsonlTransitionDataset(args.dataset, max_patches=args.sequence_length)
+    if dataset is not None:
         sampler = DistributedSampler(
             dataset, num_replicas=world_size, rank=rank, shuffle=True, drop_last=False
         )
