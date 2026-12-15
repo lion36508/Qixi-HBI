@@ -16,10 +16,20 @@ def verify(config_path: str = "2b.yaml", output_path: str = "artifacts/qixi_2b/m
     budgets = {str(k): int(v) for k, v in config["parameter_budget"].items()
                if k != "total"}
     expected_total = int(config["parameter_budget"]["total"])
+    thought_config = config.get("thought_control", {})
+    min_ticks = int(thought_config.get("min_ticks", 1))
+    max_ticks = int(thought_config.get("max_ticks", 16))
+    certainty_target = float(thought_config.get("certainty_target", 0.75))
     if budgets != DEFAULT_BUDGETS:
         raise AssertionError(f"YAML budget differs from code budget: {budgets} != {DEFAULT_BUDGETS}")
     with torch.device("meta"):
-        model = QixiNet2B(d_model=int(config["model"]["d_model"]), budgets=budgets)
+        model = QixiNet2B(
+            d_model=int(config["model"]["d_model"]),
+            budgets=budgets,
+            min_thought_ticks=min_ticks,
+            max_thought_ticks=max_ticks,
+            certainty_target=certainty_target,
+        )
 
     breakdown = model.parameter_breakdown()
     total = sum(breakdown.values())
@@ -27,11 +37,21 @@ def verify(config_path: str = "2b.yaml", output_path: str = "artifacts/qixi_2b/m
         "d_model": model.d_model,
         "thought_stages": model.thought_core.stages,
         "cortical_stages": len(model.thought_core.voxel_stages),
-        "cortical_voxel_shape": [4, 8, 8, 8],
+        "cortical_voxel_shape": [
+            model.thought_core.voxel_stages[0].channels,
+            *model.thought_core.voxel_stages[0].shape,
+        ],
+        "white_matter_shortcuts_per_stage": model.thought_core.voxel_stages[0].white_matter_count,
         "sparse_banks": model.thought_core.sparse_banks,
         "top_k_active_banks": model.thought_core.top_k,
+        "thought_tick_range": [
+            model.thought_core.min_thought_ticks,
+            model.thought_core.max_thought_ticks,
+        ],
+        "certainty_target": model.thought_core.certainty_target,
         "working_buffer": list(model.memory.working_slots.shape),
         "fast_weight_state": list(model.memory.fast_state.shape),
+        "fast_weight_state_dtype": str(model.memory.fast_state.dtype),
         "byte_embedding": list(model.perception.byte_embedding.weight.shape),
         "action_embedding": list(model.world_model.action_embedding.weight.shape),
         "bank_weight_shape": list(model.thought_core.bank_weights.shape),
@@ -94,7 +114,15 @@ def verify(config_path: str = "2b.yaml", output_path: str = "artifacts/qixi_2b/m
         raise AssertionError(f"expected {expected_total:,} params, built {total:,}")
     if not result["all_parameters_on_meta_device"]:
         raise AssertionError(f"non-meta parameters detected: {non_meta[:5]}")
-    if shapes["cortical_stages"] != 24 or shapes["working_buffer"] != [8, 2048]:
+    if (
+        shapes["cortical_stages"] != 24
+        or shapes["cortical_voxel_shape"] != [4, 8, 8, 8]
+        or shapes["white_matter_shortcuts_per_stage"] != 666
+        or shapes["working_buffer"] != [8, 2048]
+        or shapes["fast_weight_state"] != [2048, 2048]
+        or shapes["fast_weight_state_dtype"] != "torch.float32"
+        or shapes["thought_tick_range"] != [1, 16]
+    ):
         raise AssertionError(f"shape audit failed: {shapes}")
     destination = Path(output_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
