@@ -1,3 +1,5 @@
-# Runtime dependency for the Hugging Face Gradio UI.
-# The cognitive engine, simulation and benchmark use Python standard library only.
+# Gradio live demo + vectorized 3D lattice and semantic graph viewer.
 gradio>=5.0,<7.0
+numpy>=1.26,<3.0
+networkx>=3.2,<4.0
+plotly>=5.20,<7.0
