@@ -443,3 +443,18 @@ def test_public_observation_view_preserves_world_dimensions_and_inspected_flag()
     assert visible["width"] == 12.0
     assert visible["height"] == 6.0
     assert visible["last_event"]["inspected"] is True
+
+
+def test_public_observation_view_preserves_valid_world_dimensions_and_defaults():
+    from src.qixi2b.runtime import _public_observation_view
+
+    raw = observation()
+    raw["width"] = 12
+    raw["height"] = 9
+    view = _public_observation_view(raw)
+    assert view["width"] == 12.0
+    assert view["height"] == 9.0
+
+    default_view = _public_observation_view(observation())
+    assert default_view["width"] == 8.0
+    assert default_view["height"] == 8.0

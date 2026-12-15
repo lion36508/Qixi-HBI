@@ -63,6 +63,15 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(observation, dict):
         raise TypeError("observation must be a dictionary")
 
+    width = _finite_observation_number(
+        observation.get("width", 8), "width", default=8
+    )
+    height = _finite_observation_number(
+        observation.get("height", 8), "height", default=8
+    )
+    if width <= 0 or height <= 0:
+        raise ValueError("observation width and height must be positive")
+
     raw_position = observation.get("position", {})
     raw_partner = observation.get("partner", {})
     raw_objects = observation.get("objects", [])
