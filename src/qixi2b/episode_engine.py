@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import random
 
-from src.qixi.world import SpatialLifeWorld, WorldObject
+from src.spatial_world import SpatialLifeWorld, WorldObject
 
 
 class DynamicEpisodeEngine:

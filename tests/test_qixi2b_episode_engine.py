@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import pytest
 
-import pytest
-
 from src.qixi2b.episode_engine import DynamicEpisodeEngine
 
 
@@ -196,3 +194,13 @@ def test_high_terrain_step_is_blocked_and_reported_in_three_dimensions():
     assert event["collision_type"] == "terrain"
     assert event["slope_delta"] == pytest.approx(2.0)
     assert world.position == (0.0, 0.0, 0.0)
+
+
+
+def test_qixi2b_uses_the_canonical_world_without_legacy_package_dependency():
+    from src.spatial_world import SpatialLifeWorld as CanonicalWorld
+    from src.qixi.world import SpatialLifeWorld as LegacyCompatibilityWorld
+    from src.qixi2b.episode_engine import SpatialLifeWorld as EpisodeWorld
+
+    assert CanonicalWorld is LegacyCompatibilityWorld
+    assert CanonicalWorld is EpisodeWorld

@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 from torch.nn import functional as F
 
-from src.qixi.world import SpatialLifeWorld, WorldObject
+from src.spatial_world import SpatialLifeWorld, WorldObject
 from src.qixi2b.brain import QixiNet2B
 from src.qixi2b.actions import ACTION_NAMES
 from src.qixi2b.profiles import load_profile

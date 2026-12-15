@@ -67,10 +67,13 @@ robot, external service or physical device.
 | 9 | DriveAffectSystem + HardSafetyShield | Numeric affect, repair lock and immutable allowlist |
 | 10 | LifeCycle + QixiBrain | Wake/idle/sleep, consolidation and grounded answers |
 
-All parts are orchestrated by src/qixi/brain.py. The environment lives in
-src/qixi/world.py; the 3D lattice is in src/qixi/cortical_cube_3d.py. The optional
-PyTorch backend uses Conv3d with straight-through ternary weights; the default
-NumPy backend keeps the core free of a Torch installation.
+The portable HBI demo is orchestrated by src/qixi/brain.py. The shared world
+implementation lives in src/spatial_world.py; src/qixi/world.py is a
+backward-compatible re-export for the legacy simulator. The 3D lattice is in
+src/qixi/cortical_cube_3d.py. The trainable QIXI-2B Stage-2 engine imports the
+shared simulator directly and does not depend on the legacy HBI brain package.
+The optional PyTorch backend uses Conv3d with straight-through ternary weights;
+the default NumPy backend keeps the portable core free of a Torch installation.
 
 ## Research
 
@@ -606,3 +609,13 @@ SHA-256 digest, and returns only the stored fact/rule content. It is not a
 text-generating LLM and does not invent explanations. When the database is
 disconnected, no record matches, or matching records fail integrity checks,
 the method abstains explicitly.
+
+
+### Shared simulator boundary
+
+The legacy QIXI-HBI demonstrator and the trainable QIXI-2B pipeline now share
+one canonical simulator module at `src/spatial_world.py`. The older
+`src/qixi.world` path remains as a compatibility import, while the QIXI-2B
+episode generator and Stage-2 trainer import the canonical module directly.
+This removes a package-level dependency from the new training path without
+breaking the existing app, benchmark and older simulator API.
