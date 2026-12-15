@@ -197,3 +197,7 @@ are selected by the policy, not counterfactual action trials. The ambiguity
 head uses JEPA surprise as a training target and is not calibrated by this
 inference-only outcome evaluator. No trained checkpoint or evaluation result
 is bundled in the repository.
+
+The evaluator accepts an optional external SQLite database through `--memory-db`.
+That file is separate from the neural exported checkpoint and is attached for
+read/retrieval during evaluation; it is not merged into model weights.

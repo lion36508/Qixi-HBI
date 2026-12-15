@@ -473,11 +473,12 @@ risk, preference and epistemic outputs on new synthetic episodes:
 ~~~bash
 python evaluate_efe.py --checkpoint artifacts/qixi_15m/qixi15m-full-state.pt \
   --profile 15m --episodes 32 --episode-length 32 --seed 90001 \
+  --memory-db artifacts/qixi_15m/semantic-memory.sqlite \
   --output artifacts/efe_evaluation_heldout.json
 ~~~
 
-The report includes risk/epistemic Brier score and ECE plus preference
-MAE/RMSE. Use episode seeds disjoint from training. These are selected-policy
+An optional `--memory-db` attaches an external SQLite semantic-memory file.
+The report includes risk/epistemic Brier score and ECE plus preference MAE/RMSE. Use episode seeds disjoint from training. These are selected-policy
 synthetic diagnostics, not unbiased counterfactual estimates or real-world
 calibration. The ambiguity head is trained against JEPA surprise and cannot
 be outcome-calibrated by this inference-only evaluator.

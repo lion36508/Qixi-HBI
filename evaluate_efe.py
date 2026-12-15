@@ -14,7 +14,7 @@ from typing import Any
 
 from src.qixi2b.actions import ACTION_NAMES
 from src.qixi2b.episode_engine import DynamicEpisodeEngine
-from src.qixi2b.inference_loader import load_qixi_agent_runtime
+from src.qixi2b.inference_loader import load_exported_qixi_model
 from train_stage2 import transition_reward
 
 
@@ -240,25 +240,44 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=90001)
     parser.add_argument("--bins", type=int, default=10)
     parser.add_argument("--rollout-horizon", type=int, default=3)
+    parser.add_argument("--memory-db", default=None,
+                        help="Optional external SQLite semantic-memory database.")
     parser.add_argument("--output", default="artifacts/efe_evaluation.json")
     args = parser.parse_args()
 
-    agent = load_qixi_agent_runtime(
+    model = load_exported_qixi_model(
         args.checkpoint,
         profile=args.profile,
         device=args.device,
+    )
+    memory_stats = None
+    if args.memory_db:
+        memory_stats = model.connect_permanent_memory(args.memory_db)
+    from src.qixi2b.runtime import QixiAgentRuntime
+
+    agent = QixiAgentRuntime(
+        model,
+        memory_store=model.permanent_store,
         deterministic=True,
         rollout_horizon=args.rollout_horizon,
     )
-    report = evaluate_agent(
-        agent,
-        seed=args.seed,
-        episodes=args.episodes,
-        episode_length=args.episode_length,
-        bins=args.bins,
-    )
+    try:
+        report = evaluate_agent(
+            agent,
+            seed=args.seed,
+            episodes=args.episodes,
+            episode_length=args.episode_length,
+            bins=args.bins,
+        )
+    finally:
+        if args.memory_db:
+            model.close_permanent_memory()
     report["profile"] = args.profile
     report["checkpoint"] = str(Path(args.checkpoint))
+    report["external_memory_database"] = (
+        str(Path(args.memory_db)) if args.memory_db else None
+    )
+    report["external_memory_stats_at_open"] = memory_stats
     destination = Path(args.output)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(report, indent=2), encoding="utf-8")

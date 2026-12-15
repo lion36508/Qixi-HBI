@@ -199,3 +199,5 @@ This is an initial world-learning improvement, not completion of the full target
 - Added `evaluate_efe.py` to load a consolidated exported checkpoint, run new dynamic synthetic episodes and report risk/epistemic Brier and ECE plus preference MAE/RMSE.
 - The evaluator scores only actions chosen by the policy and documents selection bias. It cannot outcome-calibrate ambiguity without a JEPA surprise target and does not claim real-world calibration.
 - The harness requires an exported checkpoint; it does not evaluate untrained random weights by default.
+
+- The EFE evaluator can optionally attach an external semantic SQLite database with `--memory-db`; database contents remain separate from exported neural weights and are read through the same runtime retrieval path.
