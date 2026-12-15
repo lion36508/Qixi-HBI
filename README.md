@@ -116,7 +116,7 @@ pip install -r requirements-2b.txt
 python verify_2b.py
 ~~~
 
-The meta audit creates parameter metadata and checks every module budget and
+The audit writes `artifacts/qixi_2b/meta_audit.json`, including a manifest of every parameter tensor and its shape/device. The meta audit creates parameter metadata and checks every module budget and
 selected tensor shapes. It does not allocate the 2B parameter values, run a
 forward pass, benchmark speed, or train the model.
 

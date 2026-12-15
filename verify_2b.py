@@ -11,7 +11,7 @@ import yaml
 from src.qixi2b.brain import DEFAULT_BUDGETS, QixiNet2B
 
 
-def verify(config_path: str = "2b.yaml") -> dict:
+def verify(config_path: str = "2b.yaml", output_path: str = "artifacts/qixi_2b/meta_audit.json") -> dict:
     config = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
     budgets = {str(k): int(v) for k, v in config["parameter_budget"].items()
                if k != "total"}
@@ -39,7 +39,19 @@ def verify(config_path: str = "2b.yaml") -> dict:
         "thought_refiner_depth": model.thought_core.refiner.depth,
     }
     parameters = list(model.parameters())
+    named_parameters = list(model.named_parameters())
     non_meta = [str(p.device) for p in parameters if p.device.type != "meta"]
+    parameter_manifest = [
+        {"name": name, "shape": list(parameter.shape), "dtype": str(parameter.dtype),
+         "numel": int(parameter.numel()), "device": str(parameter.device),
+         "requires_grad": bool(parameter.requires_grad)}
+        for name, parameter in named_parameters
+    ]
+    buffer_manifest = [
+        {"name": name, "shape": list(buffer.shape), "dtype": str(buffer.dtype),
+         "numel": int(buffer.numel()), "device": str(buffer.device)}
+        for name, buffer in model.named_buffers()
+    ]
     result = {
         "model": "QIXI-2B",
         "version": config["model"]["version"],
@@ -51,6 +63,11 @@ def verify(config_path: str = "2b.yaml") -> dict:
         "parameter_tensors": len(parameters),
         "all_parameters_on_meta_device": not non_meta,
         "parameter_data_allocated": False,
+        "parameter_manifest": parameter_manifest,
+        "buffer_manifest": buffer_manifest,
+        "trainable_parameter_count": sum(p.numel() for p in parameters if p.requires_grad),
+        "frozen_parameter_count": sum(p.numel() for p in parameters if not p.requires_grad),
+        "all_parameter_shapes_enumerated": len(parameter_manifest) == len(parameters),
         "memory_estimates_decimal_gb": {
             "bf16_weights": expected_total * 2 / 1e9,
             "fp32_master_weights": expected_total * 4 / 1e9,
@@ -71,6 +88,9 @@ def verify(config_path: str = "2b.yaml") -> dict:
         raise AssertionError(f"non-meta parameters detected: {non_meta[:5]}")
     if shapes["cortical_stages"] != 24 or shapes["working_buffer"] != [8, 2048]:
         raise AssertionError(f"shape audit failed: {shapes}")
+    destination = Path(output_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
 
 

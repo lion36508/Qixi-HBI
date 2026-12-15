@@ -15,6 +15,9 @@ def test_exact_2b_meta_shape_verification() -> None:
     assert result["all_parameters_on_meta_device"] is True
     assert result["tensor_shapes"]["thought_stages"] == 24
     assert result["tensor_shapes"]["working_buffer"] == [8, 2048]
+    assert result["all_parameter_shapes_enumerated"] is True
+    assert len(result["parameter_manifest"]) == result["parameter_tensors"]
+    assert result["trainable_parameter_count"] + result["frozen_parameter_count"] == 2_000_000_000
     assert result["module_parameter_breakdown"] == {
         "perception_io": 60_000_000,
         "world_jepa": 240_000_000,
