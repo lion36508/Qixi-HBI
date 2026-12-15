@@ -352,3 +352,18 @@ mean-absolute scale (`{-s,0,+s})), rather than replacing every quantized
 non-zero weight with unit magnitude. This preserves initialization scale while
 retaining an identity straight-through gradient. Operations remain dense
 PyTorch kernels; this is not a sparse-kernel or speedup claim.
+
+
+### Synthetic corpus generator
+
+For a deterministic Stage-1 wiring experiment, generate a small synthetic
+transition file and validate its SHA-256/schema report:
+
+~~~bash
+python generate_qixi2b_transitions.py --episodes 100 --episode-length 32 \
+  --seed 1729 --output datasets/qixi2b_transitions.synthetic.jsonl
+python validate_qixi2b_dataset.py datasets/qixi2b_transitions.synthetic.jsonl
+~~~
+
+This output is synthetic-only. It is not a research-quality corpus, and the
+generator does not expose the world's hidden interaction rule to the model.

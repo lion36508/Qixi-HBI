@@ -17,3 +17,21 @@ python train_stage1.py --backend tpu --train --dataset datasets/qixi2b_transitio
 ~~~
 
 The loader indexes byte offsets and reads records lazily; it does not load the entire corpus into RAM. DistributedSampler shards records across initialized workers. Curate and validate the dataset before training; synthetic examples must not be reported as learned factual knowledge.
+
+
+## Generate a reproducible synthetic smoke corpus
+
+The repository can generate deterministic JSONL transitions from the changing
+synthetic 2D world:
+
+~~~bash
+python generate_qixi2b_transitions.py --episodes 100 --episode-length 32 \
+  --seed 1729 --output datasets/qixi2b_transitions.synthetic.jsonl
+python validate_qixi2b_dataset.py datasets/qixi2b_transitions.synthetic.jsonl
+~~~
+
+The generator records public observations, actions and visible outcomes only;
+it never serializes the hidden interaction rule. It writes atomically, reports
+SHA-256/action counts and refuses to overwrite an existing file unless
+`--overwrite` is passed. The result is **synthetic format/wiring data**, not a
+research-quality training corpus and not evidence of learned world knowledge.

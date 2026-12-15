@@ -140,3 +140,9 @@ This is an initial world-learning improvement, not completion of the full target
 - The host can persist/recover affect with `get_state()` / `load_state()` and reset affect per episode with `reset_episode()`.
 - Runtime tests use a small deterministic stub model to validate the API, memory shielding, allowlists and recurrent state; they do not validate trained task performance.
 - Corrected the ternary STE to use per-tensor-scaled `{-s,0,+s}` forward values. The scale is retained so small initialized weights are not replaced by unit-magnitude matrices; the straight-through gradient remains identity. Added exact forward-level/gradient and finite residual-MLP tests.
+
+## Synthetic transition corpus tooling (2026-12-15)
+
+- Added `generate_qixi2b_transitions.py` to emit deterministic synthetic JSONL from the dynamic world, with public current/next observations, actions, six-float frames and visible outcomes.
+- The generator does not serialize hidden interaction rules; it refuses accidental overwrite, writes atomically and reports SHA-256/action counts.
+- Its output is explicitly synthetic wiring/pretraining data, not research-quality evidence or learned world knowledge. Validate it with `validate_qixi2b_dataset.py` before use.
