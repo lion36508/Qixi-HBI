@@ -430,3 +430,16 @@ def test_runtime_reuses_one_sanitized_observation_for_encode_retrieval_and_shiel
     assert result["rule_revision"] == 0
     assert model.last_prosocial_signal == 1.0
     assert model.last_patch_shape == (1, 8, 4)
+
+
+def test_public_observation_view_preserves_world_dimensions_and_inspected_flag():
+    from src.qixi2b.runtime import _public_observation_view
+
+    raw = observation()
+    raw["width"] = 12
+    raw["height"] = 6
+    raw["last_event"] = {"action": "INSPECT", "inspected": "object-a"}
+    visible = _public_observation_view(raw)
+    assert visible["width"] == 12.0
+    assert visible["height"] == 6.0
+    assert visible["last_event"]["inspected"] is True

@@ -76,6 +76,15 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_event, dict):
         raise TypeError("observation.last_event must be a dictionary")
 
+    width = _finite_observation_number(
+        observation.get("width", 8), "width", default=8
+    )
+    height = _finite_observation_number(
+        observation.get("height", 8), "height", default=8
+    )
+    if width <= 0 or height <= 0:
+        raise ValueError("observation width and height must be positive")
+
     position = {
         "x": _finite_observation_number(raw_position.get("x"), "position.x"),
         "y": _finite_observation_number(raw_position.get("y"), "position.y"),
@@ -177,7 +186,7 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
         "self_caused_harm": raw_event.get("self_caused_harm") is True,
         "partner_helped": raw_event.get("partner_helped") is True,
         "obstruction": raw_event.get("obstruction") is True,
-        "inspected": raw_event.get("inspected") is True,
+        "inspected": raw_event.get("inspected") not in (None, False, ""),
         "rule_changed": raw_event.get("rule_changed") is True,
         "rule_revision": int(raw_event_revision),
         "risk": max(
