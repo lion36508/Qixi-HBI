@@ -440,7 +440,10 @@ class QixiAgentRuntime:
                 affect = outputs["affect"].detach().float()
                 if affect.shape != (1, 7) or not torch.isfinite(affect).all():
                     raise ValueError("model affect output must be a finite [1,7] tensor")
-                self.affect_state = affect
+                # Store a normal tensor, not an inference tensor: callers may
+                # reset or serialize this recurrent state outside inference_mode.
+                with torch.inference_mode(False):
+                    self.affect_state = affect.clone()
                 def vector(name: str):
                     value = outputs.get(name)
                     return None if value is None else value.detach().float().cpu().reshape(-1).tolist()

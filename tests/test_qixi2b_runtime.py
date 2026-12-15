@@ -121,6 +121,7 @@ def test_runtime_returns_structured_action_and_keeps_affect_between_calls():
     first = runtime.step(observation())
     second = runtime.step(observation())
 
+    assert torch.is_inference(runtime.affect_state) is False
     assert first["action"] == "TEST"
     assert first["action_id"] == ACTION_NAMES.index("TEST")
     assert model.last_action_ids is None
