@@ -39,7 +39,7 @@ def test_legacy_private_repository_notebooks_use_secret_or_hidden_prompt_auth():
             for cell in notebook["cells"]
             for line in cell.get("source", [])
         )
-        assert "git clone" in source
+        assert '"git", "clone"' in source
         assert "GIT_CONFIG_VALUE_0" in source
         assert "AUTHORIZATION: basic" in source
         assert "x-access-token:" in source
