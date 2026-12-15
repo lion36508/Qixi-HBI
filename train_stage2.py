@@ -233,6 +233,7 @@ def main() -> int:
                     torch.zeros((1,), dtype=torch.long, device=device),
                     external_memory_byte_patches=memory_patches,
                     external_memory_frames=memory_frames,
+                    rollout_horizon=3,
                 )
                 action_distribution = torch.distributions.Categorical(
                     probs=policy["action_probabilities"].float()
