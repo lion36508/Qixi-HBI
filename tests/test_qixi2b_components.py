@@ -148,3 +148,20 @@ def test_fast_memory_runtime_buffers_are_checkpointed():
     assert "fast_state" in state
     assert "write_cursor" in state
     assert state["fast_state"].dtype == torch.float32
+
+
+def test_ema_target_changes_only_via_configured_ema_update():
+    from src.qixi2b.world_jepa import WorldJEPA
+
+    model = WorldJEPA(d_model=32, budget=10_000, ema_decay=0.5)
+    online = next(model.online_encoder.parameters())
+    target = next(model.target_encoder.parameters())
+    original_target = target.detach().clone()
+    with torch.no_grad():
+        online.add_(2.0)
+    assert torch.equal(target, original_target)
+    assert target.requires_grad is False
+    model.update_target()
+    expected = original_target * 0.5 + online.detach() * 0.5
+    assert torch.allclose(target, expected)
+    assert target.grad is None
