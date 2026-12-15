@@ -80,3 +80,21 @@ The next hardware/data-dependent milestones are:
 7. If multi-worker semantic memory is used in a future run, use the merger above after workers stop. The merger is a file-consolidation tool, not live concurrent SQLite federation.
 
 The existing CI checks syntax, the meta parameter budget, the HBI simulation/benchmark and CPU tests. It does not allocate the full 2B parameter values, start TPU workers, measure accelerator HBM/throughput, train a model to convergence or validate mobile inference.
+
+
+## Cognition wiring follow-up (2026-12-15)
+
+The following follow-up changes were committed directly to `main`; no additional pull request was opened:
+
+- `ea6e5941da5c16142b7ebcb44e85a066c653db1b` — adaptive 1–16 recurrent cortical-bank thought ticks with per-sample certainty halting.
+- `43967cf3dfb751d9e1fbc1e15d895c04c5bee575` — persist working slots, FP32 fast state and write cursor in model checkpoints.
+- `bc588f2382821d5d49ca961c2c0bd1c120e36239` — connect normalized JEPA prediction surprise to one-shot fast-memory writes and expose cognition diagnostics.
+- `3897d7301e406aa8e13c2dec7b67d96035a817ec` — add learned latent EFE components, safety-masked action scores, seven named affect channels and deterministic OU-like decay with a harm-to-guilt/repair signal.
+- `d9df459a415341e2e468c6593e45658faf16ecba` — configure thought-tick and planner/affect defaults in `2b.yaml`.
+- `702af3008bb04db19c36dd2f0d0f446cc651c905` — extend the meta audit to report cortical lattice, 666 shortcut count, thought tick range and FP32 fast-state shapes.
+- `62df583ecaf997ba3964e9dac8396dddb61a1ba2`, `b65166a09be0707adf68f49ea49f2e750b83c7ea`, `e74be95f0ba0166cd31ccc239785c3a7c4adcecb`, `b356399f29aeeab0047c725348a7e46c07e79ede`, `99fa8220830b231f2263c628f4dd47461c18972a` — tests for checkpointed memory buffers, adaptive thought ticks, EFE/affect behavior and EMA target updates.
+- `c5835a008661ab8703231dfa108b7719ea341bb0` — refresh the blueprint audit.
+
+These additions keep the declared trainable parameter budget at exactly 2,000,000,000; runtime memory tensors are buffers rather than added trainable parameters. The thought-tick loop is a recurrent sparse-bank feedback loop following the 24-stage cortical pass, not 1–16 extra full 24-stage passes. EFE components remain learned latent estimates, not calibrated risk or preference probabilities, and multi-step candidate-action world rollouts are still pending.
+
+The new CI run must be checked against the latest `main` head before marking these changes green. This CI is CPU/meta validation only; it does not start TPU training or measure accelerator HBM.
