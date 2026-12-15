@@ -105,6 +105,56 @@ def retrieve_memory_for_observation(model: QixiNet2B, observation: dict) -> list
     return brain.retrieve_permanent_memory(center, radius=1.25, top_k=6)
 
 
+def save_world_resume(path: str | Path, world: SpatialLifeWorld, *,
+                     step: int, reward_baseline: float) -> None:
+    """Atomically persist simulator state separately from model/optimizer weights."""
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    state = {
+        "step": int(step),
+        "reward_baseline": float(reward_baseline),
+        "width": world.width,
+        "height": world.height,
+        "position": list(world.position),
+        "object_position": [world.object.x, world.object.y],
+        "partner_position": list(world.partner_position),
+        "hidden_rule": world.hidden_rule,
+        "flip_at": world.flip_at,
+        "step_count": world.step_count,
+        "energy": world.energy,
+        "partner_trust": world.partner_trust,
+        "stability": world.stability,
+        "inspected": sorted(world.inspected),
+    }
+    temporary = destination.with_suffix(destination.suffix + ".tmp")
+    temporary.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+    temporary.replace(destination)
+
+
+def load_world_resume(path: str | Path, *, expected_step: int) -> tuple[SpatialLifeWorld, float]:
+    """Restore world and reward baseline, refusing mismatched checkpoint epochs."""
+    source = Path(path)
+    data = json.loads(source.read_text(encoding="utf-8"))
+    if int(data["step"]) != int(expected_step):
+        raise ValueError(
+            f"world-state checkpoint step {data['step']} does not match "
+            f"model/optimizer checkpoint step {expected_step}"
+        )
+    world = SpatialLifeWorld(
+        width=int(data["width"]), height=int(data["height"]),
+        start=tuple(map(int, data["position"])),
+        object_position=tuple(map(int, data["object_position"])),
+        partner_position=tuple(map(int, data["partner_position"])),
+        initial_rule=str(data["hidden_rule"]), flip_at=int(data["flip_at"]),
+        energy=float(data["energy"]),
+    )
+    world.step_count = int(data["step_count"])
+    world.partner_trust = float(data["partner_trust"])
+    world.stability = float(data["stability"])
+    world.inspected = set(map(str, data["inspected"]))
+    return world, float(data["reward_baseline"])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", required=True,
@@ -138,9 +188,19 @@ def main() -> int:
         group["lr"] = args.learning_rate
     target_step = start_step + args.steps
     model.train()
-    world = SpatialLifeWorld()
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
+    world_resume_path = output_dir / f"world_state_rank_{rank:02d}.json"
+    if start_step > 0 and world_resume_path.exists():
+        world, reward_baseline = load_world_resume(
+            world_resume_path, expected_step=start_step
+        )
+    else:
+        if start_step > 0:
+            raise FileNotFoundError(
+                f"missing simulator-state sidecar for DCP step {start_step}: {world_resume_path}"
+            )
+        world, reward_baseline = SpatialLifeWorld(), 0.0
     # Keep one SQLite store per worker to avoid local-file write contention.
     # This store is external to the neural state_dict and follows the worker.
     brain = unwrap_qixi_brain(model)
@@ -150,7 +210,6 @@ def main() -> int:
     last_checkpoint = None
     log_mode = "a" if start_step > 0 else "w"
     with log_path.open(log_mode, encoding="utf-8") as stream:
-        reward_baseline = 0.0
         for step in range(start_step + 1, target_step + 1):
             current_observation = world.observe()
             current_patches, current_frames = encode_observation(current_observation, device)
@@ -221,10 +280,18 @@ def main() -> int:
                 last_checkpoint = save_dcp_model_checkpoint(
                     model, output_dir, step, optimizer
                 )
+                save_world_resume(
+                    world_resume_path, world, step=step,
+                    reward_baseline=reward_baseline,
+                )
 
     final_checkpoint = last_checkpoint
     if final_checkpoint is None or target_step % args.checkpoint_every != 0:
         final_checkpoint = save_dcp_model_checkpoint(model, output_dir, target_step, optimizer)
+    save_world_resume(
+        world_resume_path, world, step=target_step,
+        reward_baseline=reward_baseline,
+    )
     memory_stats = brain.permanent_store.stats() if brain.permanent_store else {}
     brain.close_permanent_memory()
     print(json.dumps({"rank": rank, "steps_this_run": args.steps,
