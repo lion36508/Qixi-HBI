@@ -94,6 +94,9 @@ class CorticalCube3D:
         self.membrane = np.zeros((1, self.channels, *self.shape), dtype=np.float32)
         self.spikes = np.zeros_like(self.membrane)
         self.tick_count = 0
+        self._last_pose: tuple[int, int] | None = None
+        self._last_energy: float | None = None
+        self._last_objects: set[str] = set()
         self.last_active_spike_pct = 0.0
         self.last_active_columns = 0
         self.last_local_ops = 0
@@ -247,28 +250,45 @@ class CorticalCube3D:
 
     def encode_observation(self, observation: dict[str, Any],
                            surprise: float = 0.0) -> np.ndarray:
-        """Encode 2D world coordinates/properties onto the sensory face."""
+        """Encode spatial *events* on the sensory face, not repeated static values."""
         x_size, y_size, z_size = self.shape
         tensor = np.zeros((1, self.channels, *self.shape), dtype=np.float32)
         position = observation.get("position", {})
         x = int(round(float(position.get("x", 0)))) % x_size
         y = int(round(float(position.get("y", 0)))) % y_size
-        tensor[0, 0, x, y, 0] = 0.5
-        tensor[0, 1, x, y, min(1, z_size - 1)] = float(observation.get("energy", 0.0))
+        pose = (x, y)
+        if pose != self._last_pose:
+            tensor[0, 0, x, y, 0] = 0.75
+        energy = float(observation.get("energy", 0.0))
+        if self._last_energy is not None:
+            energy_delta = min(1.0, abs(energy - self._last_energy) * 8.0)
+            if energy_delta > 0.02:
+                tensor[0, 1, x, y, min(1, z_size - 1)] = energy_delta
         objects = observation.get("objects", [])
-        if objects:
-            obj = objects[0]
-            p = obj.get("position", {})
+        present = {str(item.get("id", "unknown")) for item in objects}
+        for item in objects:
+            object_id = str(item.get("id", "unknown"))
+            p = item.get("position", {})
             ox = int(round(float(p.get("x", 0)))) % x_size
             oy = int(round(float(p.get("y", 0)))) % y_size
-            tensor[0, 2, ox, oy, 0] = 0.7
-            tensor[0, 3, ox, oy, min(1, z_size - 1)] = min(
-                1.0, float(obj.get("distance", 0.0)) / max(x_size, y_size)
+            if object_id not in self._last_objects:
+                tensor[0, 2, ox, oy, 0] = 0.75
+            distance = float(item.get("distance", 0.0))
+            tensor[0, 3, ox, oy, min(1, z_size - 1)] = (
+                min(1.0, distance / max(x_size, y_size)) * 0.15
             )
-        tensor[0, 4, x, y, 1 if z_size > 1 else 0] = max(0.0, min(1.0, float(surprise)))
+        if surprise > 0:
+            tensor[0, 4, x, y, 1 if z_size > 1 else 0] = max(
+                0.0, min(1.0, float(surprise))
+            )
+        self._last_pose = pose
+        self._last_energy = energy
+        self._last_objects = present
         return tensor
 
     def _numpy_local_messages(self, spikes: np.ndarray) -> np.ndarray:
+        if not np.any(spikes):
+            return np.zeros_like(spikes)
         x_size, y_size, z_size = self.shape
         padded = np.pad(spikes, ((0, 0), (0, 0), (1, 1), (1, 1), (1, 1)))
         output = np.zeros_like(spikes)
@@ -291,6 +311,8 @@ class CorticalCube3D:
         return output
 
     def _numpy_white_matter(self, spikes: np.ndarray) -> np.ndarray:
+        if not np.any(spikes) or len(self.src_idx) == 0:
+            return np.zeros_like(spikes)
         batch = spikes.shape[0]
         flat = spikes.reshape(batch, self.channels, self.columns)
         output = np.zeros_like(flat)
