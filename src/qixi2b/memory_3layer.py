@@ -1,0 +1,48 @@
+"""Bounded working memory, surprise-updated fast weights and permanent query head."""
+from __future__ import annotations
+
+import torch
+from torch import nn
+
+from .ops_3d_lowbit import BudgetedMLP
+
+
+class ThreeLayerMemory(nn.Module):
+    def __init__(self, d_model: int = 2048, budget: int = 430_000_000,
+                 working_slots: int = 8) -> None:
+        super().__init__()
+        fast_budget = 300_000_000
+        controller_budget = int(budget) - fast_budget
+        self.fast_weight_net = BudgetedMLP(d_model, fast_budget, depth=4)
+        self.permanent_query_net = BudgetedMLP(d_model, controller_budget, depth=3)
+        self.register_buffer("working_slots",
+                             torch.zeros(working_slots, d_model, device="cpu"), persistent=False)
+        self.register_buffer("fast_state",
+                             torch.zeros(d_model, d_model, device="cpu"), persistent=False)
+        self.working_capacity = int(working_slots)
+        self.write_cursor = 0
+
+    def forward(self, latent: torch.Tensor) -> torch.Tensor:
+        fast_features = self.fast_weight_net(latent)
+        controller_features = self.permanent_query_net(latent)
+        disk_query = torch.matmul(latent, self.fast_state.to(dtype=latent.dtype))
+        return (fast_features + controller_features + disk_query) / 3.0
+
+    @torch.no_grad()
+    def write_one_shot(self, key: torch.Tensor, value: torch.Tensor,
+                       surprise: float, *, threshold: float = 0.8,
+                       forgetting: float = 0.005) -> bool:
+        score = float(surprise)
+        if score < threshold:
+            return False
+        key = key.reshape(-1, self.fast_state.shape[0])[0].to(self.fast_state.dtype)
+        value = value.reshape(-1, self.fast_state.shape[1])[0].to(self.fast_state.dtype)
+        self.fast_state.mul_(max(0.0, min(1.0, 1.0 - forgetting)))
+        self.fast_state.add_(torch.outer(key, value), alpha=min(1.0, score))
+        self.working_slots[self.write_cursor % self.working_capacity].copy_(value)
+        self.write_cursor += 1
+        return True
+
+    @torch.no_grad()
+    def clear_working(self) -> None:
+        self.working_slots.zero_()

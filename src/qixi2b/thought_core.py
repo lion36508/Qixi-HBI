@@ -1,0 +1,133 @@
+"""24-stage 3D cortical thought core with sparse top-2 cortical banks."""
+from __future__ import annotations
+
+import math
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from .ops_3d_lowbit import BudgetedMLP, lif_spike, ternary_ste
+
+
+def _shortcut_pairs(shape: tuple[int, int, int], fraction: float = 0.05):
+    x_size, y_size, z_size = shape
+    pools = [[], [], [], []]
+    for x in range(x_size):
+        for y in range(y_size):
+            for z in range(z_size):
+                if z <= 1:
+                    zone = 0
+                elif x >= 2 and x <= 5 and 2 <= z <= 5:
+                    zone = 1
+                elif x <= 1 or x >= 6:
+                    zone = 2
+                elif z >= 6:
+                    zone = 3
+                else:
+                    zone = 1
+                pools[zone].append((x * y_size + y) * z_size + z)
+    total = x_size * y_size * z_size
+    target = int(round(total * 26 * fraction))
+    pairs, seen, cursor = [], set(), 0
+    while len(pairs) < target:
+        source_zone = cursor % 4
+        target_zone = (source_zone + 1) % 4
+        source_pool, target_pool = pools[source_zone], pools[target_zone]
+        source = source_pool[(cursor * 31 + 7) % len(source_pool)]
+        destination = target_pool[(cursor * 37 + 11) % len(target_pool)]
+        pair = (source, destination)
+        if source != destination and pair not in seen:
+            pairs.append(pair)
+            seen.add(pair)
+        cursor += 1
+        if cursor > target * 200:
+            raise RuntimeError("could not construct deterministic white-matter links")
+    return [p[0] for p in pairs], [p[1] for p in pairs]
+
+
+class CorticalVoxelStage(nn.Module):
+    """Four channels × 8 × 8 × 8 equals 2048 features per cortical stage."""
+
+    def __init__(self, channels: int = 4, shape: tuple[int, int, int] = (8, 8, 8),
+                 white_matter_fraction: float = 0.05) -> None:
+        super().__init__()
+        self.channels, self.shape = int(channels), tuple(shape)
+        self.columns = math.prod(shape)
+        self.conv_weight = nn.Parameter(torch.empty(channels, channels, 3, 3, 3))
+        mask = torch.zeros((1, 1, 3, 3, 3), dtype=torch.float32, device="cpu")
+        mask[0, 0, 1, 1, 1] = 1
+        mask[0, 0, 0, 1, 1] = mask[0, 0, 2, 1, 1] = 1
+        mask[0, 0, 1, 0, 1] = mask[0, 0, 1, 2, 1] = 1
+        mask[0, 0, 1, 1, 0] = mask[0, 0, 1, 1, 2] = 1
+        self.register_buffer("cross_mask", mask, persistent=False)
+        src, dst = _shortcut_pairs(shape, white_matter_fraction)
+        self.register_buffer("src_idx", torch.tensor(src, dtype=torch.long, device="cpu"), persistent=False)
+        self.register_buffer("dst_idx", torch.tensor(dst, dtype=torch.long, device="cpu"), persistent=False)
+        self.white_matter_weights = nn.Parameter(torch.empty(len(src), channels))
+        nn.init.normal_(self.conv_weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.white_matter_weights, mean=0.0, std=0.02)
+        self.white_matter_count = len(src)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        batch, steps, width = x.shape
+        if width != self.columns * self.channels:
+            raise ValueError("thought latent width must equal 512 columns × 4 channels")
+        voxels = x.reshape(batch * steps, self.channels, *self.shape)
+        kernel = ternary_ste(self.conv_weight) * self.cross_mask.to(self.conv_weight.device)
+        local = F.conv3d(voxels, kernel.to(dtype=voxels.dtype), padding=1)
+        flat = voxels.reshape(batch * steps, self.channels, self.columns)
+        source = flat.index_select(2, self.src_idx)
+        edge_weight = ternary_ste(self.white_matter_weights).transpose(0, 1)
+        messages = source * edge_weight.to(dtype=source.dtype).unsqueeze(0)
+        destinations = self.dst_idx.view(1, 1, -1).expand(
+            batch * steps, self.channels, self.dst_idx.numel()
+        )
+        white_matter = torch.zeros_like(flat).scatter_add(2, destinations, messages)
+        white_matter = white_matter.reshape(batch * steps, self.channels, *self.shape)
+        voltage = 0.85 * voxels + local + white_matter
+        spikes = lif_spike(voltage - 1.0)
+        output = voxels + spikes
+        return output.reshape(batch, steps, width)
+
+
+class CorticalThoughtCore(nn.Module):
+    def __init__(self, d_model: int = 2048, budget: int = 1_150_000_000,
+                 stages: int = 24, sparse_banks: int = 8, top_k: int = 2) -> None:
+        super().__init__()
+        self.d_model, self.stages = int(d_model), int(stages)
+        self.sparse_banks, self.top_k = int(sparse_banks), int(top_k)
+        self.voxel_stages = nn.ModuleList(CorticalVoxelStage() for _ in range(self.stages))
+        self.router = nn.Linear(self.d_model, self.sparse_banks, bias=True)
+        self.bank_weights = nn.Parameter(
+            torch.empty(self.sparse_banks, self.d_model, self.d_model)
+        )
+        nn.init.normal_(self.bank_weights, mean=0.0, std=0.02)
+        fixed = (
+            self.stages * (4 * 4 * 3 * 3 * 3 + 666 * 4)
+            + self.sparse_banks * self.d_model * self.d_model
+            + self.sparse_banks * self.d_model + self.sparse_banks
+        )
+        self.fixed_parameter_count = fixed
+        self.refiner = BudgetedMLP(self.d_model, int(budget) - fixed, depth=self.stages)
+
+    def forward(self, latent: torch.Tensor) -> dict[str, torch.Tensor]:
+        x = latent
+        for index in range(self.stages):
+            x = self.voxel_stages[index](x)
+            x = self.refiner.forward_stage(index, x)
+        pooled = x.mean(dim=1)
+        scores = self.router(pooled)
+        selected = torch.topk(scores, k=self.top_k, dim=-1).indices
+        selected_weights = self.bank_weights.index_select(0, selected.reshape(-1))
+        selected_weights = selected_weights.reshape(
+            x.shape[0], self.top_k, self.d_model, self.d_model
+        )
+        ternary_weights = ternary_ste(selected_weights).to(dtype=x.dtype)
+        bank_states = torch.einsum("btd,bkdo->bkto", x, ternary_weights)
+        x = x + bank_states.mean(dim=1) * (1.0 / math.sqrt(self.top_k))
+        probs = torch.softmax(scores.float(), dim=-1).clamp_min(1e-9)
+        entropy = -(probs * probs.log()).sum(dim=-1)
+        certainty = 1.0 - entropy / math.log(self.sparse_banks)
+        return {"thought": x, "bank_scores": scores, "selected_banks": selected,
+                "certainty": certainty}

@@ -1,0 +1,54 @@
+model:
+  name: QIXI-2B
+  version: 0.1.0
+  architecture: non-transformer 3D cortical recurrent model
+  d_model: 2048
+  byte_vocab: 256
+  byte_patch_size: 4
+  sequence_length: 64
+  thought_stages: 24
+  cortex:
+    shape: [8, 8, 8]
+    columns: 512
+    channels: 4
+    sparse_banks: 8
+    active_banks_per_tick: 2
+    white_matter_fraction: 0.05
+    local_neighborhood: 6
+    lif_threshold: 1.0
+    lif_beta: 0.85
+
+parameter_budget:
+  perception_io: 60000000
+  world_jepa: 240000000
+  memory_3layer: 430000000
+  thought_core: 1150000000
+  planner_affect: 120000000
+  total: 2000000000
+
+memory:
+  working_slots: 8
+  fast_weights_shape: [2048, 2048]
+  fast_weights_dtype: float32
+  surprise_write_threshold: 0.8
+  default_forgetting: 0.005
+
+training:
+  optimizer: AdamW
+  master_weights: float32
+  compute_dtype: bfloat16
+  ema_decay: 0.996
+  gradient_checkpointing: true
+  max_steps_stage1: 100000
+  max_steps_stage2: 50000
+  seed: 17
+  recommended_tpu_backend: torch_tpu
+  legacy_tpu_backend: torch_xla
+  note: "Meta verification is not training. Real TPU allocation and FSDP2 smoke training require a provisioned TPU runtime."
+
+packing:
+  format: ternary-2bit-container-v1
+  symbols: [-1, 0, 1]
+  bits_per_symbol: 2
+  expected_raw_payload_bytes: 1000000000
+  note: "2-bit packing is not an entropy-coded 1.585-bit stream; container overhead is additional."
