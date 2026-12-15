@@ -226,3 +226,11 @@ bounded SQL LIKE fallback. Only SHA-256 verified records are returned;
 unknown questions and corrupt records cause explicit abstention. This is
 retrieval and serialization of stored experience, not free-form language
 generation or evidence of general language understanding.
+
+
+Structured world JSONL records are parsed by the Stage-1 dataset loader and
+converted through the same fixed-width 3D world sensor as online Stage-2 and
+inference. Legacy plain-text JSONL records retain UTF-8 byte encoding as a
+compatibility path. A structured world observation requires at least eight
+sensor patches; the loader rejects smaller budgets instead of silently
+truncating observation fields.

@@ -30,13 +30,18 @@ def _frame(observation: dict[str, Any], *, width: int, height: int,
            episode_length: int) -> list[float]:
     position = observation.get("position", {})
     partner = observation.get("partner", {})
+    objects = observation.get("objects", [])
+    nearest_distance = min(
+        (float(item.get("distance", 4.5)) for item in objects),
+        default=4.5,
+    )
     values = [
         float(position.get("x", 0)) / max(1, width),
         float(position.get("y", 0)) / max(1, height),
+        float(position.get("z", 0.0)) / 4.0,
         float(observation.get("energy", 0.0)),
         float(partner.get("trust", 0.0)),
-        float(observation.get("step", 0)) / max(1, episode_length),
-        float(len(observation.get("objects", []))) / 8.0,
+        nearest_distance / 4.5,
     ]
     return [max(-1.0, min(1.0, value)) for value in values]
 
@@ -52,8 +57,9 @@ def _transition_record(
     episode_length: int,
     terminal: bool,
 ) -> dict[str, Any]:
-    # The text intentionally contains only public observations and outcomes.
-    # It never serializes SpatialLifeWorld.hidden_rule.
+    # Structured world JSON is parsed by JsonlTransitionDataset and encoded
+    # through the same fixed 3D sensor layout as the online Stage-2 path.
+    # The serialized content remains public-only and omits the hidden rule.
     current_text = json.dumps(
         {"observation": model_observation_payload(current)},
         ensure_ascii=False, sort_keys=True, allow_nan=False,

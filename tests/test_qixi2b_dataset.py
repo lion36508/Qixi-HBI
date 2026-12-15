@@ -115,3 +115,69 @@ def test_dataset_action_ids_share_the_canonical_runtime_order():
     assert tuple(RUNTIME_ACTION_NAMES) == ACTION_NAMES
     assert tuple(HardSafetyShield.ACTIONS) == ACTION_NAMES
     assert sorted(ACTION_TO_ID.values()) == list(range(len(ACTION_NAMES)))
+
+
+
+def test_dataset_encodes_world_jsonl_with_the_shared_3d_sensor_path(tmp_path):
+    from src.qixi2b.runtime import encode_agent_observation
+
+    path = tmp_path / "world-transitions.jsonl"
+    current = {
+        "width": 8, "height": 8, "depth": 4,
+        "position": {"x": 1, "y": 2, "z": 1.0},
+        "energy": 0.8, "step": 1, "rule_revision": 0,
+        "partner": {"position": {"x": 4, "y": 5, "z": 2.0}, "trust": 0.4},
+        "objects": [{
+            "id": "episode-private-id",
+            "position": {"x": 6, "y": 2, "z": 3.0},
+            "distance": 5.0, "features": {"shape": "cubic"},
+        }],
+        "episode_id": "private-episode",
+        "goal": "inspect_unknown_object_before_interacting",
+        "last_event": {},
+    }
+    following = {
+        **current,
+        "position": {"x": 2, "y": 2, "z": 1.1},
+        "step": 2,
+    }
+    record = {
+        "text": json.dumps({"observation": current}),
+        "next_text": json.dumps({"observation": following}),
+        "frame": [0.0] * 6,
+        "next_frame": [0.0] * 6,
+        "action": "MOVE_E",
+    }
+    path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    patches, frames, action, next_patches, next_frames = JsonlTransitionDataset(
+        path, max_patches=8
+    )[0]
+    expected_patches, expected_frames = encode_agent_observation(
+        current, device=torch.device("cpu"), max_patches=8
+    )
+    assert torch.equal(patches, expected_patches[0])
+    assert torch.equal(frames, expected_frames[0])
+    assert next_patches.shape == (8, 4)
+    assert next_frames.shape == (8, 6)
+    assert int(action.item()) == 2
+
+
+def test_dataset_rejects_short_patch_budget_for_structured_world_jsonl(tmp_path):
+    path = tmp_path / "world-short-patches.jsonl"
+    observation = {
+        "position": {"x": 0, "y": 0, "z": 0},
+        "partner": {"position": {"x": 1, "y": 1, "z": 0}, "trust": 0.2},
+        "objects": [], "energy": 0.8, "step": 0,
+    }
+    record = {
+        "text": json.dumps({"observation": observation}),
+        "next_text": json.dumps({"observation": observation}),
+        "frame": [0.0] * 6,
+        "next_frame": [0.0] * 6,
+        "action": "REST",
+    }
+    path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    dataset = JsonlTransitionDataset(path, max_patches=4)
+    with pytest.raises(ValueError, match="at least 8"):
+        dataset[0]

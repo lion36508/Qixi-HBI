@@ -105,7 +105,8 @@ def main() -> int:
     parser.add_argument("--backend", choices=["auto", "tpu", "cuda", "cpu"], default="auto")
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--sequence-length", type=int, default=2)
+    parser.add_argument("--sequence-length", type=int, default=8,
+                        help="Structured world sensor requires at least eight four-byte patches.")
     parser.add_argument("--output", default=None,
                         help="Checkpoint directory; defaults to artifacts/qixi_<profile>/stage1.")
     parser.add_argument("--resume", default=None,

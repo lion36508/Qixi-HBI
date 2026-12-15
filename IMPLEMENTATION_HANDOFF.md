@@ -282,3 +282,12 @@ This is an initial world-learning improvement, not completion of the full target
 - Added raw-byte patch packing for structured sensors; UTF-8 encoding remains available for secondary language and external-memory payloads.
 - Made eight patches the minimum valid world sensor budget, preventing silent truncation of core observation fields.
 - Added regression coverage for complete field preservation, xyz reference-frame alignment and episode/object identity independence.
+
+
+## 2026-12-15 — Stage-1 world JSONL sensor unification
+
+- JsonlTransitionDataset now detects wrapped public world observations in text/next_text and uses the same structured 3D sensor encoder as Stage-2 and inference.
+- Legacy plain-text JSONL records retain their UTF-8 patch/frame fallback.
+- The synthetic transition generator's fallback six-float frame now includes z and nearest-object 3D distance.
+- Stage-1's default sequence length is eight patches, matching the complete world sensor; structured observations fail clearly when a smaller patch budget is explicitly requested.
+- Added regression coverage for exact sensor parity between online encoding and JSONL loading, plus rejection of undersized world-sensor budgets.

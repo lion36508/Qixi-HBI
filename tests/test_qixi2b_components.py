@@ -291,3 +291,13 @@ def test_checkpoint_snapshot_handles_fsdp_wrapped_memory_keys():
     })
     assert torch.count_nonzero(snapshot["_fsdp_wrapped_module.memory.fast_state"]).item() == 0
     assert torch.all(value == 1.0)
+
+
+
+def test_raw_sensor_byte_encoder_preserves_exact_patch_order_and_padding():
+    patches = BytePatchPerception.encode_bytes(
+        [bytes(range(16))], device=torch.device("cpu"), max_patches=5
+    )
+    assert patches.shape == (1, 5, 4)
+    assert patches[0, :4].reshape(-1).tolist() == list(range(16))
+    assert patches[0, 4].tolist() == [0, 0, 0, 0]

@@ -633,3 +633,13 @@ coordinates plus relative 3D offsets. Host episode/object IDs and private
 simulator fields have no slot in this record. Extra patches are zero-reserved
 for later sensor modalities. UTF-8 encoding remains available for the secondary
 grounded language and external-memory interfaces.
+
+
+### Stage-1 dataset uses the same world sensor
+
+When a JSONL text or next_text field wraps a public observation as
+{"observation": ...}, JsonlTransitionDataset parses that object and routes it
+through the same fixed 3D world-sensor encoder used by Stage-2 and inference.
+It does not train on the first bytes of a long JSON string. Plain-text JSONL
+records remain supported as a legacy compatibility format. The default
+Stage-1 sequence length is eight patches, matching the complete world sensor.

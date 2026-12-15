@@ -19,6 +19,31 @@ class BytePatchPerception(nn.Module):
         self.context = BudgetedMLP(self.d_model, int(budget) - fixed, depth=2)
 
     @staticmethod
+    def encode_bytes(payloads: list[bytes], *, device: torch.device | str = "cpu",
+                     max_patches: int = 64) -> torch.Tensor:
+        """Pack raw world-sensor bytes into LongTensor[B,T,4]."""
+        if isinstance(max_patches, bool) or not isinstance(max_patches, int):
+            raise ValueError("max_patches must be an integer in [1,64]")
+        if not 1 <= max_patches <= 64:
+            raise ValueError("max_patches must be in [1,64]")
+        encoded = []
+        for payload in payloads:
+            if not isinstance(payload, bytes):
+                raise TypeError("binary sensor payloads must be bytes")
+            raw = payload[:max_patches * 4]
+            if not raw:
+                raw = b"\\x00"
+            padded = raw + (b"\\x00" * ((-len(raw)) % 4))
+            chunks = [
+                list(padded[index:index + 4])
+                for index in range(0, len(padded), 4)
+            ]
+            chunks = chunks[:max_patches]
+            chunks += [[0, 0, 0, 0]] * (max_patches - len(chunks))
+            encoded.append(chunks)
+        return torch.tensor(encoded, dtype=torch.long, device=device)
+
+    @staticmethod
     def encode_utf8(texts: list[str], *, device: torch.device | str = "cpu",
                     max_patches: int = 64) -> torch.Tensor:
         """Return LongTensor[B,T,4], without BPE tokenization."""

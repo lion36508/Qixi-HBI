@@ -166,7 +166,7 @@ def test_real_15m_export_reload_and_runtime_action_roundtrip(tmp_path):
         source, profile="15m", device="cpu"
     )
     agent = QixiAgentRuntime(
-        restored, rollout_horizon=0, deterministic=True, max_patches=2
+        restored, rollout_horizon=0, deterministic=True, max_patches=8
     )
     observation = {
         "position": {"x": 1, "y": 2},

@@ -10,6 +10,7 @@ from torch.utils.data import Dataset
 
 from .actions import ACTION_TO_ID
 from .perception_io import BytePatchPerception
+from .runtime import encode_agent_observation
 
 
 class JsonlTransitionDataset(Dataset):
@@ -69,6 +70,32 @@ class JsonlTransitionDataset(Dataset):
             raise ValueError("action id must be in [0,7]")
         return value
 
+    def _encode_state(self, text: str, frame_value: Any, *, field: str):
+        """Use the structured 3D sensor for world JSON; retain legacy text fallback."""
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("observation"), dict):
+            if self.max_patches < 8:
+                raise ValueError(
+                    f"{field} contains a structured world observation; "
+                    "max_patches must be at least 8"
+                )
+            patches, frames = encode_agent_observation(
+                parsed["observation"],
+                device=torch.device("cpu"),
+                max_patches=self.max_patches,
+            )
+            return patches[0], frames[0]
+        patches = BytePatchPerception.encode_utf8(
+            [text], max_patches=self.max_patches
+        )[0]
+        frames = self._frame_sequence(
+            frame_value, max_patches=self.max_patches, field=field
+        )
+        return patches, frames
+
     def __getitem__(self, index: int):
         with self.path.open("rb") as stream:
             stream.seek(self.offsets[int(index)])
@@ -86,17 +113,12 @@ class JsonlTransitionDataset(Dataset):
         for field in ("text", "next_text"):
             if not isinstance(record[field], str):
                 raise ValueError(f"row {index} field {field!r} must be a string")
-        patches = BytePatchPerception.encode_utf8(
-            [str(record["text"])], max_patches=self.max_patches
-        )[0]
-        next_patches = BytePatchPerception.encode_utf8(
-            [str(record["next_text"])], max_patches=self.max_patches
-        )[0]
-        frames = self._frame_sequence(
-            record["frame"], max_patches=self.max_patches, field="frame"
+
+        patches, frames = self._encode_state(
+            record["text"], record["frame"], field="frame"
         )
-        next_frames = self._frame_sequence(
-            record["next_frame"], max_patches=self.max_patches, field="next_frame"
+        next_patches, next_frames = self._encode_state(
+            record["next_text"], record["next_frame"], field="next_frame"
         )
         action_id = self._action_id(record["action"])
         return (
