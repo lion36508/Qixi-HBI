@@ -167,6 +167,16 @@ profiles reduce parameter count; they do not imply measured TPU fit, inference
 speed, convergence or task quality. CI audits their exact meta-device shapes
 without allocating weights or running accelerator training.
 
+### Colab TPU workflow
+
+A guarded notebook for the private repository is provided at
+`notebooks/QIXI_Compact_Colab_TPU.ipynb`. In Colab, add a Secret named
+`GITHUB_TOKEN` with read-only Contents permission for this repository, select
+a compatible eight-device TPU runtime, and run the profile audit first.
+Training is opt-in inside the notebook and defaults to disabled. The notebook
+checks the TorchTPU launcher API and device count before enabling the Stage-2
+world-first command. It has not been runtime-verified on every Colab plan/runtime.
+
 ### Build and training entrypoints
 
 ~~~bash

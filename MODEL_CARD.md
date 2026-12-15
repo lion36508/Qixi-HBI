@@ -121,3 +121,13 @@ The profile audits allocate metadata only. They do not establish numerical
 forward quality, accelerator fit, convergence, throughput, energy efficiency
 or suitability for mobile deployment. Stage-2 checkpoints must be resumed with
 the same profile used to create them.
+
+
+## Colab notebook boundary
+
+The guarded Colab notebook uses a user-supplied read-only GitHub secret for the
+private source tree and checks for an eight-device TorchTPU runtime before
+launching. Its notebook JSON and command wiring are covered by repository CI,
+but the notebook has not been executed against a live Colab TPU session. Users
+must separately verify accelerator availability, memory, training stability
+and checkpoint persistence in their own runtime.
