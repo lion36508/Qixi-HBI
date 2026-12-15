@@ -103,3 +103,15 @@ def test_stage1_requires_dataset_or_explicit_synthetic_opt_in():
         require_training_data_source(None, allow_synthetic_data=False)
     require_training_data_source(None, allow_synthetic_data=True)
     require_training_data_source("curated.jsonl", allow_synthetic_data=False)
+
+
+def test_dataset_action_ids_share_the_canonical_runtime_order():
+    from src.qixi2b.actions import ACTION_NAMES, ACTION_TO_ID
+    from src.qixi2b.dataset import ACTION_TO_ID as DATASET_ACTION_TO_ID
+    from src.qixi2b.runtime import ACTION_NAMES as RUNTIME_ACTION_NAMES
+    from src.qixi2b.planner_affect import HardSafetyShield
+
+    assert DATASET_ACTION_TO_ID == ACTION_TO_ID
+    assert tuple(RUNTIME_ACTION_NAMES) == ACTION_NAMES
+    assert tuple(HardSafetyShield.ACTIONS) == ACTION_NAMES
+    assert sorted(ACTION_TO_ID.values()) == list(range(len(ACTION_NAMES)))

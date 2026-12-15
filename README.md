@@ -373,3 +373,11 @@ A CPU-only 15M profile smoke test also exercises one synthetic
 forward/backward/AdamW/EMA update. This checks basic numerical wiring only; it
 does not establish distributed training stability, convergence, or model
 quality.
+
+
+### Canonical action IDs
+
+The eight sensorimotor action names and their integer IDs are defined once in
+`src/qixi2b/actions.py`. The planner, Stage-2 policy loop, inference runtime,
+JSONL training loader and corpus validator all import that mapping so action
+indices do not silently drift between training and deployment.

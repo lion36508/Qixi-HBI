@@ -152,3 +152,5 @@ This is an initial world-learning improvement, not completion of the full target
 - `QixiAgentRuntime.load_state()` now restores affect, rollout horizon and temperature atomically after validating every field. Invalid settings leave the previous runtime state untouched.
 - Added `src/qixi2b/actions.py` as the canonical action vocabulary/ID mapping shared by cortical planner, Stage-2 training and inference.
 - Added a 15M CPU synthetic forward/backward/AdamW/EMA single-step test with finite loss, gradients, model parameters and fast-memory state checks. This remains a small-model wiring smoke test, not a distributed or convergence run.
+
+- Centralized the eight action names/IDs in `src/qixi2b/actions.py`; the planner, runtime, Stage-2 loop, dataset loader and validator now use one ordering. Added an explicit cross-module order regression test.

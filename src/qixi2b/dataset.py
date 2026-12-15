@@ -8,13 +8,8 @@ from typing import Any
 import torch
 from torch.utils.data import Dataset
 
+from .actions import ACTION_TO_ID
 from .perception_io import BytePatchPerception
-
-
-ACTION_TO_ID = {
-    "MOVE_N": 0, "MOVE_S": 1, "MOVE_E": 2, "MOVE_W": 3,
-    "INSPECT": 4, "TEST": 5, "HELP_PARTNER": 6, "REST": 7,
-}
 
 
 class JsonlTransitionDataset(Dataset):
