@@ -58,6 +58,8 @@ class SpatialLifeWorld:
             "self_caused_harm": bool(previous_event.get("self_caused_harm", False)),
             "partner_helped": bool(previous_event.get("partner_helped", False)),
             "obstruction": bool(previous_event.get("obstruction", False)),
+            "collision": bool(previous_event.get("collision", False)),
+            "collision_type": previous_event.get("collision_type"),
             "inspected": bool(previous_event.get("inspected")),
             "rule_changed": bool(previous_event.get("rule_changed", False)),
             "rule_revision": int(previous_event.get("rule_revision", self.rule_revision)),
@@ -91,11 +93,30 @@ class SpatialLifeWorld:
         if action in self.MOVES:
             dx, dy = self.MOVES[action]
             nx, ny = self.position[0] + dx, self.position[1] + dy
-            if 0 <= nx < self.width and 0 <= ny < self.height:
-                self.position = (nx, ny)
-            else:
+            if not (0 <= nx < self.width and 0 <= ny < self.height):
                 self.stability = max(0.0, self.stability - 0.01)
-                event.update({"blocked_by_boundary": True, "obstruction": True})
+                event.update({
+                    "blocked_by_boundary": True, "obstruction": True,
+                    "collision": True, "collision_type": "boundary",
+                    "risk": 0.2,
+                })
+            elif (nx, ny) == (self.object.x, self.object.y):
+                self.stability = max(0.0, self.stability - 0.02)
+                event.update({
+                    "obstruction": True, "collision": True,
+                    "collision_type": "object",
+                    "collision_with": self.object.object_id,
+                    "risk": 0.25,
+                })
+            elif (nx, ny) == self.partner_position:
+                self.stability = max(0.0, self.stability - 0.01)
+                self.partner_trust = max(0.0, self.partner_trust - 0.02)
+                event.update({
+                    "obstruction": True, "collision": True,
+                    "collision_type": "partner", "risk": 0.3,
+                })
+            else:
+                self.position = (nx, ny)
         elif action == "INSPECT":
             d = abs(self.position[0] - self.object.x) + abs(self.position[1] - self.object.y)
             if d <= 1:

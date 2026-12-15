@@ -451,7 +451,11 @@ def main() -> int:
             # Record action/outcome evidence in external SQLite. Object tests
             # remain scoped to this episode; invariant actions can consolidate
             # across episodes without leaking hidden object rules.
-            if action_name in {"TEST", "REST", "HELP_PARTNER"}:
+            is_movement_collision = (
+                action_name in {"MOVE_N", "MOVE_S", "MOVE_E", "MOVE_W"}
+                and bool(event.get("collision"))
+            )
+            if action_name in {"TEST", "REST", "HELP_PARTNER"} or is_movement_collision:
                 nearest_object = min(
                     current_observation.get("objects", []),
                     key=lambda item: float(item.get("distance", 1e9)),
@@ -472,6 +476,23 @@ def main() -> int:
                         )),
                     }
                     subject = str(conditions["object_id"] or "unknown-object")
+                elif is_movement_collision:
+                    conditions = {
+                        "collision_type": str(event.get("collision_type", "unknown")),
+                        "agent_position": [int(before_state["x"]), int(before_state["y"])],
+                        "rule_revision": int(event.get(
+                            "rule_revision", current_observation.get("rule_revision", 0)
+                        )),
+                    }
+                    if event.get("collision_type") == "object":
+                        collided_id = event.get("collision_with")
+                        conditions["object_id"] = (
+                            str(collided_id) if collided_id is not None else None
+                        )
+                        conditions["distance_band"] = "near"
+                        subject = str(collided_id or "unknown-object")
+                    else:
+                        subject = str(event.get("collision_type", "collision"))
                 brain.permanent_store.record_causal_intervention(
                     f"{world.episode_id}:{world.step_count}:{action_name}",
                     episode_id=world.episode_id,

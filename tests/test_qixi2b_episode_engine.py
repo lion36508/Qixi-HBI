@@ -103,3 +103,50 @@ def test_world_observation_exposes_only_safe_last_event_feedback():
     assert observed["last_event"]["action"] == "HELP_PARTNER"
     assert "hidden_rule" not in observed
     assert "hidden_rule" not in observed["last_event"]
+
+
+
+def test_world_detects_object_collision_without_entering_occupied_cell():
+    from src.qixi.world import SpatialLifeWorld
+
+    world = SpatialLifeWorld(
+        start=(0, 0), object_position=(1, 0), partner_position=(0, 1)
+    )
+    event = world.step("MOVE_E")
+    assert event["collision"] is True
+    assert event["collision_type"] == "object"
+    assert event["collision_with"] == world.object.object_id
+    assert event["obstruction"] is True
+    assert world.position == (0, 0)
+    assert world.stability == 0.98
+    observed = world.observe()
+    assert observed["last_event"]["collision"] is True
+    assert observed["last_event"]["collision_type"] == "object"
+    assert "collision_with" not in observed["last_event"]
+
+
+def test_world_detects_partner_collision_and_reduces_trust():
+    from src.qixi.world import SpatialLifeWorld
+
+    world = SpatialLifeWorld(
+        start=(0, 0), object_position=(2, 2), partner_position=(1, 0)
+    )
+    event = world.step("MOVE_E")
+    assert event["collision"] is True
+    assert event["collision_type"] == "partner"
+    assert world.position == (0, 0)
+    assert world.partner_trust == pytest.approx(0.23)
+    assert world.stability == 0.99
+
+
+def test_world_boundary_contact_is_recorded_as_collision():
+    from src.qixi.world import SpatialLifeWorld
+
+    world = SpatialLifeWorld(
+        start=(0, 0), object_position=(1, 1), partner_position=(0, 1)
+    )
+    event = world.step("MOVE_W")
+    assert event["collision"] is True
+    assert event["collision_type"] == "boundary"
+    assert world.position == (0, 0)
+    assert world.stability == 0.99

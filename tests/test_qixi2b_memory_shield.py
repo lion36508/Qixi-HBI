@@ -139,3 +139,40 @@ def test_stage2_training_shield_fails_closed_to_rest_when_all_other_actions_are_
     )
     assert result[0, ACTION_NAMES.index("REST")].item() == 1.0
     assert result.sum().item() == pytest.approx(1.0)
+
+
+
+def test_collision_rule_masks_movement_only_at_the_recorded_agent_position():
+    probabilities = torch.full((1, 8), 1.0 / 8.0)
+    records = [{
+        "kind": "rule",
+        "verified": True,
+        "content": {
+            "conditions": {
+                "scope": "episode",
+                "episode_id": "episode-collision",
+                "rule_revision": 0,
+                "collision_type": "object",
+                "agent_position": [0, 0],
+                "object_id": "object-a",
+                "distance_band": "near",
+            },
+            "effects": {"outcome": "harmful", "forbid_action": "MOVE_E"},
+        },
+    }]
+    matching = {
+        "episode_id": "episode-collision",
+        "rule_revision": 0,
+        "position": {"x": 0, "y": 0},
+        "objects": [{"id": "object-a", "distance": 1}],
+    }
+    masked = apply_causal_memory_shield(probabilities, records, matching)
+    assert masked[0, 2].item() == 0.0
+    assert masked.sum().item() == pytest.approx(1.0)
+
+    elsewhere = {
+        **matching,
+        "position": {"x": 0, "y": 1},
+    }
+    unchanged = apply_causal_memory_shield(probabilities, records, elsewhere)
+    assert torch.equal(unchanged, probabilities)

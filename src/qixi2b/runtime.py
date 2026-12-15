@@ -199,6 +199,12 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
             or raw_event.get("inspection") == "out_of_range"
             or raw_event.get("test") == "out_of_range"
         ),
+        "collision": raw_event.get("collision") is True,
+        "collision_type": (
+            raw_event.get("collision_type")
+            if raw_event.get("collision_type") in {"object", "partner", "boundary"}
+            else None
+        ),
         "success": (
             raw_event.get("success") is True
             or raw_event.get("inspected") not in (None, False, "")
@@ -482,6 +488,17 @@ def apply_verified_memory_shield(
         object_id = conditions.get("object_id")
         if object_id is not None and str(object_id) not in visible_ids:
             continue
+        agent_position = conditions.get("agent_position")
+        if agent_position is not None:
+            current_position = observation.get("position", {})
+            if (
+                not isinstance(agent_position, (list, tuple))
+                or len(agent_position) != 2
+                or not isinstance(current_position, dict)
+                or [int(current_position.get("x", -999)), int(current_position.get("y", -999))]
+                != [int(agent_position[0]), int(agent_position[1])]
+            ):
+                continue
         distance_band = conditions.get("distance_band")
         if distance_band:
             nearest = min(
