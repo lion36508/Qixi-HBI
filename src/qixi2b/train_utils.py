@@ -73,6 +73,7 @@ def save_dcp_model_checkpoint(model, output: str | Path, step: int,
                               optimizer: torch.optim.Optimizer | None = None) -> Path:
     """Save canonical FSDP2 model and optional optimizer state via PyTorch DCP."""
     import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint import DefaultLoadPlanner
     from torch.distributed.checkpoint.state_dict import (
         StateDictOptions,
         get_model_state_dict,
@@ -128,7 +129,9 @@ def load_dcp_model_checkpoint(model, checkpoint_path: str | Path,
         state["optimizer"] = get_optimizer_state_dict(
             model, optimizer, options=options
         )
-    dcp.load(state_dict=state, checkpoint_id=str(path))
+    # Exporters can request model-only from a checkpoint that also stores Adam moments.
+    planner = DefaultLoadPlanner(allow_partial_load=optimizer is None)
+    dcp.load(state_dict=state, checkpoint_id=str(path), planner=planner)
     set_model_state_dict(model, state["model"], options=options)
     if optimizer is not None and "optimizer" in state:
         set_optimizer_state_dict(

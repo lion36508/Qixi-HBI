@@ -55,6 +55,13 @@ def test_dcp_model_checkpoint_roundtrip_one_rank(tmp_path):
         assert len(restored_optimizer.state) == len(optimizer.state)
         for restored_state in restored_optimizer.state.values():
             assert "exp_avg" in restored_state and "exp_avg_sq" in restored_state
+
+        # Exporters may load model-only from checkpoints that also contain optimizer keys.
+        weights_only = torch.nn.Linear(5, 3)
+        step_only = load_dcp_model_checkpoint(weights_only, checkpoint)
+        assert step_only == 17
+        for name, tensor in weights_only.state_dict().items():
+            assert torch.equal(tensor, expected[name])
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
