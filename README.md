@@ -90,3 +90,77 @@ filters only calls routed through this prototype; it is not an OS sandbox or a
 security boundary for external systems.
 
 The benchmark is synthetic and should be read with MODEL_CARD.md.
+
+
+## QIXI-2B — direct model assembly
+
+The optional QIXI-2B package is a separate 2.00B-parameter PyTorch assembly.
+It does not replace the lightweight QIXI-HBI simulator, and no pretrained
+weights or trained checkpoint are included.
+
+### Exact model budget
+
+| Module | Declared parameters |
+|---|---:|
+| Byte / 3D-frame perception | 60,000,000 |
+| Action-conditioned JEPA | 240,000,000 |
+| Three-layer memory | 430,000,000 |
+| 24-stage 3D cortical thought core | 1,150,000,000 |
+| Planner / affect | 120,000,000 |
+| **Total** | **2,000,000,000** |
+
+Install the optional assembly dependencies and verify on PyTorch's meta device:
+
+~~~bash
+pip install -r requirements-2b.txt
+python verify_2b.py
+~~~
+
+The meta audit creates parameter metadata and checks every module budget and
+selected tensor shapes. It does not allocate the 2B parameter values, run a
+forward pass, benchmark speed, or train the model.
+
+### Build and training entrypoints
+
+~~~bash
+python train_stage1.py
+python train_stage1.py --backend tpu --train --steps 100
+python train_stage2.py --checkpoint <consolidated-checkpoint> --backend tpu --steps 100
+python pack_lowbit.py --checkpoint <trained-checkpoint> --output qixi2b-ternary-2bit.pt
+~~~
+
+The first command is an audit-only dry run. The other commands require a
+provisioned accelerator and a compatible distributed runtime. The repository's
+CI verifies meta assembly only; it does not allocate 2B weights or run TPU
+training. Synthetic batches in the stage-1 entrypoint are wiring smoke inputs,
+not a substitute for a curated training corpus.
+
+For new Cloud TPU work, the current PyTorch documentation recommends the
+PyTorch-native TorchTPU backend (torch_tpu); PyTorch/XLA remains a legacy
+compatibility path. A multi-chip v5e-8 contains eight separate 16 GiB HBM
+devices, not one addressable 128 GiB memory pool, and some physical memory is
+reserved by the runtime. Check the active runtime's usable HBM before launch.
+
+### Memory and packed-size accounting
+
+For 2B parameters, the simple decimal storage arithmetic is:
+- BF16 weights: 4 GB.
+- FP32 master weights: 8 GB.
+- Two FP32 Adam moments: 16 GB.
+- BF16 gradients: 4 GB.
+- Persistent training-state subtotal: 32 GB, before activations, temporary
+  buffers, communication and compiler overhead.
+
+An extra 35–50 GB for activations is an unverified planning assumption, not a
+measurement for this architecture. Therefore 67–82 GB is only an initial
+budgeting scenario, not a fit guarantee.
+
+Two-bit symbol packing uses 500 MB of raw payload for 2B ternary values,
+before scales and container metadata. The theoretical entropy floor for a
+perfectly balanced three-symbol alphabet is about 396.24 MB. The supplied
+packer implements simple 2-bit packing, not entropy coding; it does not claim
+a 620 MB measured mobile runtime or prove that the resulting model can run on
+a phone.
+
+See 2b.yaml, MODEL_CARD.md and REFERENCES.md for the declared model
+configuration, limitations and current TPU/PyTorch documentation.

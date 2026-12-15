@@ -62,3 +62,11 @@ bundled by this repository.
 - [NumPy](https://numpy.org/doc/stable/) — default vectorized CPU backend.
 - [NetworkX](https://networkx.org/documentation/stable/) — optional in-memory semantic graph mirror.
 - [Plotly 3D scatter](https://plotly.com/python/3d-scatter-plots/) — interactive cube and semantic-memory inspector.
+
+
+## QIXI-2B training and model assembly
+- [PyTorch meta device](https://docs.pytorch.org/docs/main/meta.html) — metadata-only model construction and shape auditing.
+- [PyTorch on Cloud TPU / TorchTPU](https://docs.pytorch.org/xla/master/learn/pytorch-on-xla-devices.html) — current PyTorch-native TPU backend and distributed APIs.
+- [TorchTitan on TPU](https://github.com/google-pytorch/torchtitan) — reference training recipes and FSDP2-oriented TPU examples.
+- [Cloud TPU v5e specifications](https://docs.cloud.google.com/tpu/docs/v5e) — per-chip HBM and host configuration.
+- [Kaggle TPU v5e-8 announcement](https://www.kaggle.com/discussions/product-announcements/607202) — availability announcement for Kaggle notebooks.

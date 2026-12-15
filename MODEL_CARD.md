@@ -67,3 +67,26 @@ runtime. Public Space deployers should inspect their own hosting and logging set
 ## Research
 
 See REFERENCES.md. No upstream model weights or source trees are redistributed.
+
+
+## QIXI-2B assembly status
+
+QIXI-2B is a separately budgeted architecture assembly with five declared
+parameter groups summing to 2,000,000,000. Run python verify_2b.py after
+installing requirements-2b.txt to audit the declared shapes and counts on the
+PyTorch meta device.
+
+A successful meta audit is not a materialized checkpoint, functional forward
+benchmark, convergence result or trained model. No 2B training run, accelerator
+smoke test, packed mobile inference test or downstream task evaluation is
+claimed in this repository release.
+
+The stage-1 script includes synthetic sequence batches only as a wiring smoke
+input. Real training requires a separately curated corpus, a provisioned
+multi-chip accelerator, validated FSDP2/TorchTPU configuration, checkpoint
+recovery, and measured memory/throughput experiments. The training memory
+budget in README.md is arithmetic plus an explicit activation-overhead
+assumption; it is not measured HBM usage.
+
+The 2-bit packer stores four ternary symbols per byte. It is not entropy-coded
+1.585-bit quantization and does not imply a 620 MB deployed runtime.
