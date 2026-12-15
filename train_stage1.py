@@ -15,10 +15,10 @@ import torch
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
-from src.qixi2b.brain import QixiNet2B
-from src.qixi2b.profiles import load_profile
-from src.qixi2b.ops_3d_lowbit import BudgetedMLP
-from src.qixi2b.dataset import JsonlTransitionDataset, collate_transitions
+from src.qixi.brain import QixiNet2B
+from src.qixi.profiles import load_profile
+from src.qixi.ops_3d_lowbit import BudgetedMLP
+from src.qixi.dataset import JsonlTransitionDataset, collate_transitions
 
 
 
@@ -30,7 +30,7 @@ def require_training_data_source(dataset_path: str | None,
             "--train requires --dataset; use --allow-synthetic-data only for "
             "an intentional synthetic wiring smoke run"
         )
-from src.qixi2b.train_utils import (
+from src.qixi.train_utils import (
     distributed_rank, load_dcp_model_checkpoint, make_synthetic_batch,
     move_runtime_buffers, resolve_device, save_dcp_model_checkpoint,
 )

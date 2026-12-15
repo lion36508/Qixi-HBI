@@ -5,7 +5,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from src.qixi2b.world_jepa import WorldJEPA
+from src.qixi.world_jepa import WorldJEPA
 
 
 def test_world_jepa_parallel_action_rollout_shape_and_horizon_guard():

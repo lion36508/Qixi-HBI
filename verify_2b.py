@@ -9,8 +9,8 @@ from typing import Any
 import torch
 import yaml
 
-from src.qixi2b.brain import DEFAULT_BUDGETS, QixiNet2B
-from src.qixi2b.profiles import load_profile
+from src.qixi.brain import DEFAULT_BUDGETS, QixiNet2B
+from src.qixi.profiles import load_profile
 
 
 def load_2b_profile_spec(

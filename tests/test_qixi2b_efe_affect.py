@@ -5,7 +5,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from src.qixi2b.planner_affect import PlannerAffect, expected_free_energy
+from src.qixi.planner_affect import PlannerAffect, expected_free_energy
 
 
 def test_expected_free_energy_formula():

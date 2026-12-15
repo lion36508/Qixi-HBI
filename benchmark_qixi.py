@@ -10,10 +10,10 @@ import tracemalloc
 from pathlib import Path
 from typing import Any
 
-from src.qixi import QixiBrain
-from src.qixi.brain import LowPowerEngine
-from src.qixi.world import SpatialLifeWorld
-from src.qixi.cortical_cube_3d import CorticalCube3D
+from src.qixi_legacy import QixiBrain
+from src.qixi_legacy.brain import LowPowerEngine
+from src.qixi_legacy.world import SpatialLifeWorld
+from src.qixi_legacy.cortical_cube_3d import CorticalCube3D
 
 
 def _item(name: str, passed: bool, metrics: dict[str, Any], notes: str = "") -> dict[str, Any]:

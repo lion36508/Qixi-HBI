@@ -6,7 +6,7 @@ import pytest
 torch = pytest.importorskip("torch")
 dist = torch.distributed
 
-from src.qixi2b.train_utils import (
+from src.qixi.train_utils import (
     load_dcp_model_checkpoint,
     save_dcp_model_checkpoint,
 )

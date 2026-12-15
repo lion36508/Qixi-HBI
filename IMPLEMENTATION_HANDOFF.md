@@ -313,3 +313,12 @@ This is an initial world-learning improvement, not completion of the full target
 - verify_2b.py now constructs QixiNet2B from load_profile("2b") kwargs, including cortical stage/gating, memory, white-matter and checkpointing settings, rather than using separate hard-coded constructor defaults.
 - verify_2b.py defaults to model_profiles.yaml. The old 2b.yaml is a compatibility pointer and is followed automatically; explicit historical/custom legacy config mappings remain supported.
 - Updated the legacy build-inspector notebook, README and blueprint audit to read the canonical 2B profile.
+
+
+## 2026-12-15 — Single active QIXI package root
+
+- Moved the trainable QIXI-2B model, Stage-1/Stage-2 dataset/runtime, JEPA, memory, planner/affect, reasoning/ALU and helper modules into the canonical src/qixi/ package.
+- Removed the duplicate src/qixi2b/ source package and rewrote all Python/test/docs import paths to src.qixi.
+- Moved the older portable ten-part HBI prototype to src/qixi_legacy/; the existing app and A–H compatibility benchmark import it explicitly.
+- Kept one canonical 3D world implementation in src/spatial_world.py, re-exported by both active and legacy package paths.
+- Added package-layout tests asserting src.qixi exports QixiNet2B/QixiAgentRuntime, src.qixi2b no longer exists, and the old demo is isolated.

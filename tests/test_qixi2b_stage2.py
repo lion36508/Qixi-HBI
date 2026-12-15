@@ -93,7 +93,7 @@ def test_grounded_efe_loss_rejects_nonfinite_or_out_of_range_targets():
 
 
 def test_shared_appraisal_projection_encodes_observed_event_categories():
-    from src.qixi2b.runtime import appraisal_signals_from_event
+    from src.qixi.runtime import appraisal_signals_from_event
 
     assert appraisal_signals_from_event({
         "self_caused_harm": True,

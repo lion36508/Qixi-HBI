@@ -7,9 +7,9 @@ from pathlib import Path
 
 import torch
 
-from src.qixi2b.brain import QixiNet2B
-from src.qixi2b.profiles import load_profile
-from src.qixi2b.train_utils import load_dcp_model_checkpoint, move_runtime_buffers, resolve_device
+from src.qixi.brain import QixiNet2B
+from src.qixi.profiles import load_profile
+from src.qixi.train_utils import load_dcp_model_checkpoint, move_runtime_buffers, resolve_device
 from train_stage1 import _wrap_distributed
 
 

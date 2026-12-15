@@ -30,7 +30,7 @@ def test_compact_model_profiles_have_exact_counts_and_meta_only(tmp_path):
 
 
 def test_all_profiles_enable_cortical_activation_checkpointing():
-    from src.qixi2b.profiles import load_profile
+    from src.qixi.profiles import load_profile
     for name in ("15m", "50m", "2b"):
         profile = load_profile(name)
         assert profile["model_kwargs"]["gradient_checkpointing"] is True

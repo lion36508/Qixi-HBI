@@ -658,3 +658,15 @@ Stage-2 episode logs include both the normalized JEPA surprise score and
 fast_memory_writes, the exact number of samples whose surprise crossed the
 one-shot write threshold on that training forward. This distinguishes high
 prediction error from a write that actually occurred.
+
+
+### One canonical QIXI engine package
+
+The trainable non-Transformer model, world-first Stage-1/Stage-2 pipeline,
+inference runtime, memory, JEPA, cortical stages, reasoning, ALU and profile
+loader now live under one package root: src/qixi/. The former duplicate
+src/qixi2b/ package has been removed. The portable pre-2B demonstration
+remains isolated under src/qixi_legacy/ only for the existing HBI demo and
+A–H compatibility benchmark. Both use the same canonical world implementation
+in src/spatial_world.py; src/qixi/world.py is the active package import,
+and the legacy package has its own compatibility re-export.

@@ -7,7 +7,7 @@ from pathlib import Path
 import gradio as gr
 import plotly.graph_objects as go
 
-from src.qixi import QixiBrain, SpatialLifeWorld
+from src.qixi_legacy import QixiBrain, SpatialLifeWorld
 
 DATA = Path("artifacts/space_demo")
 DATA.mkdir(parents=True, exist_ok=True)

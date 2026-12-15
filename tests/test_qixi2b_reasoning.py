@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from src.qixi2b.reasoning import BoundedDeliberator, exact_alu
+from src.qixi.reasoning import BoundedDeliberator, exact_alu
 
 
 def test_socratic_loop_is_bounded_and_only_engages_on_uncertainty():

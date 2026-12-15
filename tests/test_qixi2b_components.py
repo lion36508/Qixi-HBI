@@ -6,12 +6,12 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from src.qixi.world import SpatialLifeWorld
-from src.qixi2b.perception_io import BytePatchPerception
-from src.qixi2b.ops_3d_lowbit import BudgetedMLP, lif_spike, ternary_ste
-from src.qixi2b.planner_affect import HardSafetyShield
-from src.qixi2b.thought_core import CorticalVoxelStage, _shortcut_pairs
-from src.qixi2b.train_utils import move_runtime_buffers
-from src.qixi2b.world_jepa import WorldJEPA
+from src.qixi.perception_io import BytePatchPerception
+from src.qixi.ops_3d_lowbit import BudgetedMLP, lif_spike, ternary_ste
+from src.qixi.planner_affect import HardSafetyShield
+from src.qixi.thought_core import CorticalVoxelStage, _shortcut_pairs
+from src.qixi.train_utils import move_runtime_buffers
+from src.qixi.world_jepa import WorldJEPA
 from train_stage2 import encode_observation
 
 
@@ -100,7 +100,7 @@ def test_runtime_buffers_move_without_touching_parameter_storage():
 
 
 def test_fast_memory_forgets_continuously_and_writes_only_on_surprise():
-    from src.qixi2b.memory_3layer import ThreeLayerMemory
+    from src.qixi.memory_3layer import ThreeLayerMemory
 
     memory = ThreeLayerMemory(d_model=32, budget=10_000, fast_budget=6_000,
                               working_slots=2)
@@ -120,7 +120,7 @@ def test_fast_memory_forgets_continuously_and_writes_only_on_surprise():
 
 
 def test_external_context_is_pooled_into_bounded_memory_slots():
-    from src.qixi2b.memory_3layer import ThreeLayerMemory
+    from src.qixi.memory_3layer import ThreeLayerMemory
 
     memory = ThreeLayerMemory(d_model=32, budget=10_000, fast_budget=6_000,
                               working_slots=2)
@@ -155,7 +155,7 @@ def test_cortical_functional_zones_and_memory_face_injection():
 
 
 def test_fast_memory_runtime_buffers_remain_local_and_can_be_cleared():
-    from src.qixi2b.memory_3layer import ThreeLayerMemory
+    from src.qixi.memory_3layer import ThreeLayerMemory
 
     memory = ThreeLayerMemory(d_model=32, budget=10_000, fast_budget=6_000,
                               working_slots=2)
@@ -177,7 +177,7 @@ def test_fast_memory_runtime_buffers_remain_local_and_can_be_cleared():
 
 
 def test_ema_target_changes_only_via_configured_ema_update():
-    from src.qixi2b.world_jepa import WorldJEPA
+    from src.qixi.world_jepa import WorldJEPA
 
     model = WorldJEPA(d_model=32, budget=10_000, ema_decay=0.5)
     online = next(model.online_encoder.parameters())
@@ -209,8 +209,8 @@ def test_cortical_voxel_stage_supports_compact_4x4x4_lattice():
 
 
 def test_stage2_action_names_use_the_same_order_as_planner_allowlist():
-    from src.qixi2b.actions import ACTION_NAMES
-    from src.qixi2b.planner_affect import HardSafetyShield
+    from src.qixi.actions import ACTION_NAMES
+    from src.qixi.planner_affect import HardSafetyShield
     from train_stage2 import ACTION_NAMES as STAGE2_ACTION_NAMES
 
     assert STAGE2_ACTION_NAMES == ACTION_NAMES
@@ -218,8 +218,8 @@ def test_stage2_action_names_use_the_same_order_as_planner_allowlist():
 
 
 def test_world_jepa_uses_mean_action_embedding_when_action_is_not_selected():
-    from src.qixi2b.actions import ACTION_NAMES
-    from src.qixi2b.world_jepa import WorldJEPA
+    from src.qixi.actions import ACTION_NAMES
+    from src.qixi.world_jepa import WorldJEPA
     torch.manual_seed(17)
     model=WorldJEPA(d_model=64,budget=10_000)
     latent=torch.randn(2,3,64)
@@ -233,7 +233,7 @@ def test_world_jepa_uses_mean_action_embedding_when_action_is_not_selected():
 
 
 def test_cortical_activation_checkpointing_backward_matches_eager_reference():
-    from src.qixi2b.thought_core import CorticalThoughtCore
+    from src.qixi.thought_core import CorticalThoughtCore
 
     torch.manual_seed(17)
     eager = CorticalThoughtCore(
@@ -263,7 +263,7 @@ def test_cortical_activation_checkpointing_backward_matches_eager_reference():
 
 
 def test_checkpoint_snapshot_zeroes_only_transient_memory_buffers():
-    from src.qixi2b.train_utils import zero_transient_memory_snapshot
+    from src.qixi.train_utils import zero_transient_memory_snapshot
 
     original = {
         "perception.weight": torch.full((2, 2), 3.0),
@@ -284,7 +284,7 @@ def test_checkpoint_snapshot_zeroes_only_transient_memory_buffers():
 
 
 def test_checkpoint_snapshot_handles_fsdp_wrapped_memory_keys():
-    from src.qixi2b.train_utils import zero_transient_memory_snapshot
+    from src.qixi.train_utils import zero_transient_memory_snapshot
 
     value = torch.ones(4)
     snapshot = zero_transient_memory_snapshot({
@@ -306,7 +306,7 @@ def test_raw_sensor_byte_encoder_preserves_exact_patch_order_and_padding():
 
 
 def test_fast_state_and_working_slots_are_both_read_by_memory_forward():
-    from src.qixi2b.memory_3layer import ThreeLayerMemory
+    from src.qixi.memory_3layer import ThreeLayerMemory
 
     torch.manual_seed(321)
     memory = ThreeLayerMemory(

@@ -8,7 +8,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from src.qixi2b.dataset import ACTION_TO_ID, JsonlTransitionDataset
+from src.qixi.dataset import ACTION_TO_ID, JsonlTransitionDataset
 
 
 def validate_dataset(path: str | Path, *, max_patches: int = 8) -> dict[str, Any]:

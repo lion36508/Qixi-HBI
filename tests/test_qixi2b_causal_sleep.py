@@ -5,9 +5,9 @@ import pytest
 
 pytest.importorskip("torch")
 
-from src.qixi2b.episode_engine import DynamicEpisodeEngine
-from src.qixi2b.permanent_memory import SQLiteSemanticMemory
-from src.qixi2b.sleep_cycle import consolidate_causal_rules
+from src.qixi.episode_engine import DynamicEpisodeEngine
+from src.qixi.permanent_memory import SQLiteSemanticMemory
+from src.qixi.sleep_cycle import consolidate_causal_rules
 
 
 def test_causal_sleep_promotes_repeated_harmful_episode_rule_and_retrieves_it(tmp_path):

@@ -13,9 +13,9 @@ import math
 from pathlib import Path
 from typing import Any
 
-from src.qixi2b.actions import ACTION_NAMES
-from src.qixi2b.episode_engine import DynamicEpisodeEngine
-from src.qixi2b.inference_loader import load_exported_qixi_model
+from src.qixi.actions import ACTION_NAMES
+from src.qixi.episode_engine import DynamicEpisodeEngine
+from src.qixi.inference_loader import load_exported_qixi_model
 from train_stage2 import transition_reward
 
 
@@ -357,7 +357,7 @@ def main() -> int:
     memory_stats = None
     if args.memory_db:
         memory_stats = model.connect_permanent_memory(args.memory_db)
-    from src.qixi2b.runtime import QixiAgentRuntime
+    from src.qixi.runtime import QixiAgentRuntime
 
     agent = QixiAgentRuntime(
         model,

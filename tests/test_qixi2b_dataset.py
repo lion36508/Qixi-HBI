@@ -6,7 +6,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from src.qixi2b.dataset import JsonlTransitionDataset, collate_transitions
+from src.qixi.dataset import JsonlTransitionDataset, collate_transitions
 from validate_qixi2b_dataset import validate_dataset
 from train_stage1 import require_training_data_source
 
@@ -106,10 +106,10 @@ def test_stage1_requires_dataset_or_explicit_synthetic_opt_in():
 
 
 def test_dataset_action_ids_share_the_canonical_runtime_order():
-    from src.qixi2b.actions import ACTION_NAMES, ACTION_TO_ID
-    from src.qixi2b.dataset import ACTION_TO_ID as DATASET_ACTION_TO_ID
-    from src.qixi2b.runtime import ACTION_NAMES as RUNTIME_ACTION_NAMES
-    from src.qixi2b.planner_affect import HardSafetyShield
+    from src.qixi.actions import ACTION_NAMES, ACTION_TO_ID
+    from src.qixi.dataset import ACTION_TO_ID as DATASET_ACTION_TO_ID
+    from src.qixi.runtime import ACTION_NAMES as RUNTIME_ACTION_NAMES
+    from src.qixi.planner_affect import HardSafetyShield
 
     assert DATASET_ACTION_TO_ID == ACTION_TO_ID
     assert tuple(RUNTIME_ACTION_NAMES) == ACTION_NAMES
@@ -119,7 +119,7 @@ def test_dataset_action_ids_share_the_canonical_runtime_order():
 
 
 def test_dataset_encodes_world_jsonl_with_the_shared_3d_sensor_path(tmp_path):
-    from src.qixi2b.runtime import encode_agent_observation
+    from src.qixi.runtime import encode_agent_observation
 
     path = tmp_path / "world-transitions.jsonl"
     current = {

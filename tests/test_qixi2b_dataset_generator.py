@@ -7,7 +7,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from generate_qixi2b_transitions import generate_transitions
-from src.qixi2b.dataset import JsonlTransitionDataset
+from src.qixi.dataset import JsonlTransitionDataset
 
 
 def _contains_hidden_rule(value):

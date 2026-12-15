@@ -5,8 +5,8 @@ import pytest
 
 pytest.importorskip("torch")
 
-from src.qixi2b.actions import ACTION_NAMES
-from src.qixi2b.episode_engine import DynamicEpisodeEngine
+from src.qixi.actions import ACTION_NAMES
+from src.qixi.episode_engine import DynamicEpisodeEngine
 from evaluate_efe import (
     _observed_efe_targets,
     binary_calibration_metrics,

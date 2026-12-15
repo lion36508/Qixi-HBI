@@ -11,19 +11,19 @@ import torch
 from torch.nn import functional as F
 
 from src.spatial_world import SpatialLifeWorld, WorldObject
-from src.qixi2b.brain import QixiNet2B
-from src.qixi2b.actions import ACTION_NAMES
-from src.qixi2b.profiles import load_profile
-from src.qixi2b.episode_engine import DynamicEpisodeEngine
-from src.qixi2b.sleep_cycle import consolidate_causal_rules
-from src.qixi2b.runtime import (
+from src.qixi.brain import QixiNet2B
+from src.qixi.actions import ACTION_NAMES
+from src.qixi.profiles import load_profile
+from src.qixi.episode_engine import DynamicEpisodeEngine
+from src.qixi.sleep_cycle import consolidate_causal_rules
+from src.qixi.runtime import (
     apply_verified_memory_shield,
     appraisal_signals_from_event,
     encode_agent_observation,
     encode_memory_records as encode_runtime_memory_records,
     retrieve_verified_memory,
 )
-from src.qixi2b.train_utils import (
+from src.qixi.train_utils import (
     load_dcp_model_checkpoint, move_runtime_buffers, resolve_device,
     save_dcp_model_checkpoint,
 )

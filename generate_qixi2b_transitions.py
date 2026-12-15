@@ -9,8 +9,8 @@ import random
 from pathlib import Path
 from typing import Any
 
-from src.qixi2b.episode_engine import DynamicEpisodeEngine
-from src.qixi2b.runtime import model_observation_payload
+from src.qixi.episode_engine import DynamicEpisodeEngine
+from src.qixi.runtime import model_observation_payload
 
 
 ACTION_NAMES = (

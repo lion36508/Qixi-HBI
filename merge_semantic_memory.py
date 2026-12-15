@@ -9,7 +9,7 @@ import argparse
 import json
 from pathlib import Path
 
-from src.qixi2b.permanent_memory import SQLiteSemanticMemory
+from src.qixi.permanent_memory import SQLiteSemanticMemory
 
 
 def main() -> int:

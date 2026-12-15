@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import torch
 
-from src.qixi2b.thought_core import CorticalThoughtCore
+from src.qixi.thought_core import CorticalThoughtCore
 
 
 def test_thought_core_respects_minimum_tick_count():

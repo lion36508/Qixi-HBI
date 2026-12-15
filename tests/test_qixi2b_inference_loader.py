@@ -5,7 +5,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from src.qixi2b import inference_loader
+from src.qixi import inference_loader
 
 
 class TinyModel(torch.nn.Module):
@@ -108,7 +108,7 @@ def test_runtime_loader_returns_wrapped_agent(tmp_path, tiny_model):
     runtime = inference_loader.load_qixi_agent_runtime(
         source, profile="15m", deterministic=True, rollout_horizon=0
     )
-    from src.qixi2b.runtime import QixiAgentRuntime
+    from src.qixi.runtime import QixiAgentRuntime
 
     assert isinstance(runtime, QixiAgentRuntime)
     assert runtime.brain.training is False
@@ -142,9 +142,9 @@ def test_meta_device_is_rejected_before_checkpoint_loading(tmp_path, tiny_model,
 
 
 def test_real_15m_export_reload_and_runtime_action_roundtrip(tmp_path):
-    from src.qixi2b.brain import QixiNet2B
-    from src.qixi2b.profiles import load_profile
-    from src.qixi2b.runtime import QixiAgentRuntime
+    from src.qixi.brain import QixiNet2B
+    from src.qixi.profiles import load_profile
+    from src.qixi.runtime import QixiAgentRuntime
 
     torch.manual_seed(314)
     kwargs = dict(load_profile("15m")["model_kwargs"])

@@ -5,7 +5,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from src.qixi2b.sleep_cycle import FisherConsolidator
+from src.qixi.sleep_cycle import FisherConsolidator
 
 
 def test_fisher_consolidator_uses_cpu_bf16_anchors_and_updates():

@@ -7,7 +7,7 @@ import pytest
 
 pytest.importorskip("torch")
 
-from src.qixi2b.permanent_memory import SQLiteSemanticMemory
+from src.qixi.permanent_memory import SQLiteSemanticMemory
 
 
 def test_sqlite_remains_lossless_when_networkx_mirror_is_bounded(tmp_path):

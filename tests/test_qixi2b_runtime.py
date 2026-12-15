@@ -6,7 +6,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from src.qixi2b.runtime import (
+from src.qixi.runtime import (
     ACTION_NAMES, QixiAgentRuntime, encode_agent_observation,
     encode_memory_records, model_memory_payload, model_observation_payload,
 )
@@ -341,8 +341,8 @@ def test_runtime_returns_all_efe_component_vectors():
 
 
 def test_real_15m_model_executes_one_cpu_observation_to_action_smoke():
-    from src.qixi2b.brain import QixiNet2B
-    from src.qixi2b.profiles import load_profile
+    from src.qixi.brain import QixiNet2B
+    from src.qixi.profiles import load_profile
 
     profile = load_profile("15m")
     model = QixiNet2B(**profile["model_kwargs"])
@@ -388,7 +388,7 @@ def test_runtime_load_state_rejects_invalid_settings_without_partial_update():
 
 
 def test_runtime_and_cortical_planner_share_one_action_order():
-    from src.qixi2b.planner_affect import HardSafetyShield
+    from src.qixi.planner_affect import HardSafetyShield
 
     assert HardSafetyShield.ACTIONS == ACTION_NAMES
 
@@ -426,8 +426,8 @@ def test_runtime_rejects_zero_policy_mass_before_temperature():
 
 
 def test_real_50m_model_executes_finite_cpu_observation_to_action_smoke():
-    from src.qixi2b.brain import QixiNet2B
-    from src.qixi2b.profiles import load_profile
+    from src.qixi.brain import QixiNet2B
+    from src.qixi.profiles import load_profile
 
     torch.manual_seed(2027)
     kwargs = dict(load_profile("50m")["model_kwargs"])
@@ -446,7 +446,7 @@ def test_real_50m_model_executes_finite_cpu_observation_to_action_smoke():
 
 
 def test_observation_encoder_whitelists_nested_public_fields_only():
-    from src.qixi2b.runtime import _public_observation_view, encode_agent_observation
+    from src.qixi.runtime import _public_observation_view, encode_agent_observation
 
     raw = observation()
     raw["hidden_rule"] = "hazardous"
@@ -535,7 +535,7 @@ def test_runtime_reuses_one_sanitized_observation_for_encode_retrieval_and_shiel
 
 
 def test_public_observation_view_preserves_world_dimensions_and_inspected_flag():
-    from src.qixi2b.runtime import _public_observation_view
+    from src.qixi.runtime import _public_observation_view
 
     raw = observation()
     raw["width"] = 12
@@ -549,7 +549,7 @@ def test_public_observation_view_preserves_world_dimensions_and_inspected_flag()
 
 
 def test_public_observation_view_preserves_valid_world_dimensions_and_defaults():
-    from src.qixi2b.runtime import _public_observation_view
+    from src.qixi.runtime import _public_observation_view
 
     raw = observation()
     raw["width"] = 12
@@ -566,7 +566,7 @@ def test_public_observation_view_preserves_valid_world_dimensions_and_defaults()
 
 
 def test_appraisal_signal_projection_handles_success_and_obstruction_outcomes():
-    from src.qixi2b.runtime import appraisal_signals_from_event
+    from src.qixi.runtime import appraisal_signals_from_event
 
     assert appraisal_signals_from_event({
         "inspected": "object-1",
@@ -614,7 +614,7 @@ def test_runtime_passes_sanitized_success_and_obstruction_appraisals():
 
 
 def test_observation_encoder_includes_xyz_and_3d_reference_frame():
-    from src.qixi2b.runtime import _public_observation_view, encode_agent_observation
+    from src.qixi.runtime import _public_observation_view, encode_agent_observation
 
     raw = observation()
     raw["width"] = 8
@@ -674,7 +674,7 @@ def test_runtime_exact_alu_is_available_without_changing_policy_weights():
 
 
 def test_grounded_language_port_answers_only_from_verified_sqlite_memory(tmp_path):
-    from src.qixi2b.permanent_memory import SQLiteSemanticMemory
+    from src.qixi.permanent_memory import SQLiteSemanticMemory
 
     store = SQLiteSemanticMemory(tmp_path / "grounded-language.sqlite3")
     try:
@@ -705,7 +705,7 @@ def test_grounded_language_port_answers_only_from_verified_sqlite_memory(tmp_pat
 
 
 def test_grounded_language_port_abstains_when_matching_record_digest_is_corrupt(tmp_path):
-    from src.qixi2b.permanent_memory import SQLiteSemanticMemory
+    from src.qixi.permanent_memory import SQLiteSemanticMemory
 
     store = SQLiteSemanticMemory(tmp_path / "corrupt-grounded-language.sqlite3")
     try:

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from src.qixi2b.episode_engine import DynamicEpisodeEngine
+from src.qixi.episode_engine import DynamicEpisodeEngine
 
 
 def test_episode_engine_changes_hidden_facts_and_keeps_them_out_of_observation():
@@ -200,7 +200,7 @@ def test_high_terrain_step_is_blocked_and_reported_in_three_dimensions():
 def test_qixi2b_uses_the_canonical_world_without_legacy_package_dependency():
     from src.spatial_world import SpatialLifeWorld as CanonicalWorld
     from src.qixi.world import SpatialLifeWorld as LegacyCompatibilityWorld
-    from src.qixi2b.episode_engine import SpatialLifeWorld as EpisodeWorld
+    from src.qixi.episode_engine import SpatialLifeWorld as EpisodeWorld
 
     assert CanonicalWorld is LegacyCompatibilityWorld
     assert CanonicalWorld is EpisodeWorld

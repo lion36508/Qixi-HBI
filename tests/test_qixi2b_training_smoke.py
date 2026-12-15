@@ -5,9 +5,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from src.qixi2b.brain import QixiNet2B
-from src.qixi2b.perception_io import BytePatchPerception
-from src.qixi2b.profiles import load_profile
+from src.qixi.brain import QixiNet2B
+from src.qixi.perception_io import BytePatchPerception
+from src.qixi.profiles import load_profile
 
 
 def test_15m_profile_completes_finite_forward_backward_adamw_step():

@@ -7,8 +7,8 @@ from pathlib import Path
 
 import torch
 
-from src.qixi2b.brain import QixiNet2B
-from src.qixi2b.profiles import load_profile, read_profiles
+from src.qixi.brain import QixiNet2B
+from src.qixi.profiles import load_profile, read_profiles
 
 
 def _product(values: list[int]) -> int:
