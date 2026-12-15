@@ -289,7 +289,14 @@ class MemoryController:
             value = json.loads(row["value_json"])
             payload = {"subject": row["subject"], "predicate": row["predicate"], "value": value}
             text = " ".join((row["subject"], row["predicate"], self._json(value))).lower()
-            if terms and not terms.intersection(set(re.findall(r"[a-z0-9_]+", text))):
+            text_terms = set(re.findall(r"[a-z0-9_]+", text))
+            subject_terms = set(re.findall(r"[a-z0-9_]+", row["subject"].lower()))
+            overlap = terms.intersection(text_terms)
+            subject_match = bool(terms.intersection(subject_terms))
+            # Prefer a matching subject; otherwise require multiple independent
+            # query terms so a generic predicate cannot cross-match a different subject.
+            minimum_overlap = max(2, (len(terms) + 1) // 2)
+            if terms and not subject_match and len(overlap) < minimum_overlap:
                 continue
             found.append({"id": row["id"], "subject": row["subject"], "predicate": row["predicate"],
                           "value": value, "confidence": row["confidence"],
