@@ -25,8 +25,10 @@ def test_affect_ou_state_and_guilt_repair_drive():
         thought, previous_affect=previous, dt=0.0,
         harm_signal=torch.tensor([1.0]),
     )
-    assert torch.equal(output["affect"], torch.ones_like(previous))
-    assert output["repair_drive"].item() == pytest.approx(1.0)
+    expected_guilt = torch.tanh(torch.tensor(1.8)).item()
+    assert output["affect"][0, 3].item() == pytest.approx(expected_guilt)
+    assert output["repair_drive"].item() == pytest.approx(expected_guilt)
+    assert torch.equal(output["affect"][:, [0, 1, 2, 4, 5, 6]], torch.ones(1, 6))
     assert output["action_probabilities"].shape == (1, 8)
     assert torch.allclose(
         output["action_probabilities"].sum(dim=-1),
