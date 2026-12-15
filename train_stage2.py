@@ -195,13 +195,22 @@ def main() -> int:
 
     if start_step > 0:
         world_resume_path = world_resume_path_for(start_step)
-        if not world_resume_path.exists():
-            raise FileNotFoundError(
-                f"missing simulator-state sidecar for DCP step {start_step}: {world_resume_path}"
+        if world_resume_path.exists():
+            world, reward_baseline = load_world_resume(
+                world_resume_path, expected_step=start_step
             )
-        world, reward_baseline = load_world_resume(
-            world_resume_path, expected_step=start_step
-        )
+        else:
+            existing_sidecars = list(output_dir.glob(
+                f"world_state_rank_{rank:02d}_step-*.json"
+            ))
+            if existing_sidecars:
+                raise FileNotFoundError(
+                    f"no world sidecar matches DCP step {start_step}; "
+                    f"found {len(existing_sidecars)} sidecar(s) in {output_dir}"
+                )
+            # First stage-two run may begin from a stage-one data checkpoint.
+            # Stage one has no embodied world state, so initialize a new world.
+            world, reward_baseline = SpatialLifeWorld(), 0.0
     else:
         world, reward_baseline = SpatialLifeWorld(), 0.0
     # Keep one SQLite store per worker to avoid local-file write contention.
