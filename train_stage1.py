@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
 from src.qixi2b.brain import QixiNet2B
+from src.qixi2b.ops_3d_lowbit import BudgetedMLP
 from src.qixi2b.dataset import JsonlTransitionDataset, collate_transitions
 from src.qixi2b.train_utils import (
     distributed_rank, make_synthetic_batch, move_runtime_buffers, resolve_device,
@@ -56,14 +57,21 @@ def _wrap_distributed(model, device: torch.device):
         reduce_dtype=torch.float32,
         cast_forward_inputs=True,
     )
-    # Each cortical voxel stage is a real child module and is called with
-    # module(...), so it can safely own an independent FSDP2 all-gather group.
+    # Each inner BudgetedStage is invoked with module(...), including when
+    # CorticalThoughtCore advances the refiner one thought tick at a time.
+    # Sharding these small stages separately avoids all-gathering the full 1.116B
+    # refiner as one giant parameter group.
+    for module in model.modules():
+        if isinstance(module, BudgetedMLP):
+            for stage in module.stages:
+                fully_shard(stage, mesh=mesh, mp_policy=mixed_precision)
+
+    # Cortical voxel blocks are also independent nn.Module calls.
     for stage in model.thought_core.voxel_stages:
         fully_shard(stage, mesh=mesh, mp_policy=mixed_precision)
 
-    # The dense refiner's per-tick forward_stage() is invoked as a direct method
-    # call, not refiner(...). Keep its parameters in the parent thought-core
-    # group so its all-gather hooks run before the entire cortical forward.
+    # Parent groups own remaining parameters (tails, bank/router weights and
+    # parameters in other parts that were not assigned to child stage groups).
     fully_shard(model.thought_core, mesh=mesh, mp_policy=mixed_precision)
     fully_shard(model, mesh=mesh, mp_policy=mixed_precision)
     return model

@@ -37,12 +37,29 @@ def lif_spike(voltage_minus_threshold: torch.Tensor, slope: float = 4.0) -> torc
     return SurrogateSpike.apply(voltage_minus_threshold, slope)
 
 
+class BudgetedStage(nn.Module):
+    """One independently shardable residual projection stage."""
+
+    def __init__(self, d_model: int, hidden: int, residual_scale: float) -> None:
+        super().__init__()
+        self.in_proj = nn.Linear(int(d_model), int(hidden), bias=False)
+        self.out_proj = nn.Linear(int(hidden), int(d_model), bias=False)
+        self.residual_scale = float(residual_scale)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w_in = ternary_ste(self.in_proj.weight).to(dtype=x.dtype)
+        w_out = ternary_ste(self.out_proj.weight)
+        hidden = F.gelu(F.linear(x, w_in))
+        update = F.linear(hidden, w_out.to(dtype=hidden.dtype))
+        return x + update * self.residual_scale
+
+
 class BudgetedMLP(nn.Module):
     """Residual MLP whose trainable parameter count is exactly target_params.
 
-    Nearly all parameters are in active input/output projection matrices. A small
-    residual tail (less than 2*d_model*depth values) is used as a learned scalar
-    offset so arbitrary module budgets can be represented exactly.
+    Each inner stage is a real nn.Module so FSDP2 can shard/all-gather it
+    independently. A tiny scalar tail absorbs the integer remainder so arbitrary
+    module budgets can be matched exactly without dead weight matrices.
     """
 
     def __init__(self, d_model: int, target_params: int, depth: int) -> None:
@@ -58,21 +75,16 @@ class BudgetedMLP(nn.Module):
             raise ValueError("parameter budget too small for requested depth")
         base = denominator * self.hidden
         self.remainder = self.target_params - base
-        self.in_layers = nn.ModuleList(
-            nn.Linear(self.d_model, self.hidden, bias=False) for _ in range(self.depth)
-        )
-        self.out_layers = nn.ModuleList(
-            nn.Linear(self.hidden, self.d_model, bias=False) for _ in range(self.depth)
+        self.stages = nn.ModuleList(
+            BudgetedStage(self.d_model, self.hidden, 1.0 / math.sqrt(self.depth))
+            for _ in range(self.depth)
         )
         self.tail = nn.Parameter(torch.zeros(self.remainder)) if self.remainder else None
-        self.residual_scale = 1.0 / math.sqrt(self.depth)
 
     def forward_stage(self, index: int, x: torch.Tensor) -> torch.Tensor:
-        w_in = ternary_ste(self.in_layers[index].weight).to(dtype=x.dtype)
-        w_out = ternary_ste(self.out_layers[index].weight)
-        hidden = F.gelu(F.linear(x, w_in))
-        update = F.linear(hidden, w_out.to(dtype=hidden.dtype))
-        x = x + update * self.residual_scale
+        # Calling the child as a module (rather than accessing its parameters
+        # directly) ensures FSDP2's pre/post-forward hooks execute on every tick.
+        x = self.stages[index](x)
         if index == self.depth - 1 and self.tail is not None:
             x = x + self.tail.mean().to(dtype=x.dtype)
         return x
