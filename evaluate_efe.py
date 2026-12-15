@@ -1,12 +1,13 @@
-"""Held-out synthetic-world evaluation for exported QIXI EFE components.
+"""Selected-policy and counterfactual synthetic-world evaluation for QIXI EFE.
 
-The evaluator never reads hidden episode rules. It scores only the action
-selected by the loaded policy against the environment's subsequent public
-outcome. Metrics are diagnostic and are not a substitute for external data.
+The evaluator never passes hidden episode rules to the model. It scores the
+selected policy action and paired one-step branches for all eight candidate
+actions. Metrics are diagnostic, not a substitute for external data.
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 from pathlib import Path
@@ -92,6 +93,32 @@ def regression_metrics(
     }
 
 
+def _observed_efe_targets(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    event: dict[str, Any],
+) -> tuple[float, float, float, float]:
+    """Convert one public transition outcome into EFE supervision targets."""
+    reward = transition_reward(before, after, event)
+    try:
+        observed_risk = float(event.get("risk", 0.0) or 0.0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("environment emitted a non-numeric risk value") from exc
+    if not math.isfinite(observed_risk) or not 0.0 <= observed_risk <= 1.0:
+        raise ValueError("environment risk values must be finite and in [0,1]")
+    if event.get("self_caused_harm") is True:
+        risk_target = 1.0
+    elif event.get("obstruction") is True:
+        risk_target = max(observed_risk, 0.25)
+    else:
+        risk_target = observed_risk
+    preference_target = max(-1.0, min(1.0, reward))
+    epistemic_target = (
+        1.0 if event.get("inspected") not in (None, False, "") else 0.0
+    )
+    return reward, risk_target, preference_target, epistemic_target
+
+
 def evaluate_agent(
     agent,
     *,
@@ -100,7 +127,12 @@ def evaluate_agent(
     episode_length: int = 32,
     bins: int = 10,
 ) -> dict[str, Any]:
-    """Evaluate selected-action EFE predictions against new generated episodes."""
+    """Score selected actions and all eight one-step branches on fresh episodes.
+
+    Counterfactual branches are deep copies of the same pre-action world. The
+    hidden environment rule is used only by the simulator transition and never
+    appears in the observation passed to the policy.
+    """
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError("seed must be an integer")
     if isinstance(episodes, bool) or not isinstance(episodes, int) or not 1 <= episodes <= 10_000:
@@ -109,13 +141,21 @@ def evaluate_agent(
         raise ValueError("episode_length must be an integer in [2,10000]")
 
     engine = DynamicEpisodeEngine(seed=seed, episode_length=episode_length)
-    risk_predictions: list[float] = []
-    risk_targets: list[float] = []
-    preference_predictions: list[float] = []
-    preference_targets: list[float] = []
-    epistemic_predictions: list[float] = []
-    epistemic_targets: list[float] = []
+    selected_risk_predictions: list[float] = []
+    selected_risk_targets: list[float] = []
+    selected_preference_predictions: list[float] = []
+    selected_preference_targets: list[float] = []
+    selected_epistemic_predictions: list[float] = []
+    selected_epistemic_targets: list[float] = []
+    counterfactual_risk_predictions: list[float] = []
+    counterfactual_risk_targets: list[float] = []
+    counterfactual_preference_predictions: list[float] = []
+    counterfactual_preference_targets: list[float] = []
+    counterfactual_epistemic_predictions: list[float] = []
+    counterfactual_epistemic_targets: list[float] = []
     action_counts = {name: 0 for name in ACTION_NAMES}
+    counterfactual_coverage = {name: 0 for name in ACTION_NAMES}
+    selected_branch_match_checks = 0
     per_episode = []
 
     for _episode in range(episodes):
@@ -137,7 +177,11 @@ def evaluate_agent(
             decision = agent.step(observation)
             action = str(decision.get("action", "")).upper()
             action_id = decision.get("action_id")
-            if action not in ACTION_NAMES or action_id != ACTION_NAMES.index(action):
+            if (
+                action not in ACTION_NAMES
+                or isinstance(action_id, bool)
+                or action_id != ACTION_NAMES.index(action)
+            ):
                 raise ValueError("runtime action and action_id do not match the canonical action order")
 
             vectors = {}
@@ -148,33 +192,71 @@ def evaluate_agent(
                 if not all(math.isfinite(float(item)) for item in value):
                     raise ValueError(f"runtime {name!r} values must be finite")
                 vectors[name] = [float(item) for item in value]
+            if any(not 0.0 <= value <= 1.0 for value in vectors["risk"]):
+                raise ValueError("runtime risk outputs must all be within [0,1]")
+            if any(not 0.0 <= value <= 1.0 for value in vectors["epistemic_value"]):
+                raise ValueError("runtime epistemic_value outputs must all be within [0,1]")
 
-            risk_prediction = vectors["risk"][action_id]
-            epistemic_prediction = vectors["epistemic_value"][action_id]
-            if not 0.0 <= risk_prediction <= 1.0:
-                raise ValueError("runtime risk output must be within [0,1]")
-            if not 0.0 <= epistemic_prediction <= 1.0:
-                raise ValueError("runtime epistemic_value output must be within [0,1]")
+            # Evaluate all candidate actions from an identical pre-action state.
+            selected_branch_targets = None
+            for candidate_id, candidate_action in enumerate(ACTION_NAMES):
+                branch = copy.deepcopy(world)
+                branch_before = branch.state()
+                branch_event = branch.step(candidate_action)
+                branch_after = branch.state()
+                branch_reward, branch_risk, branch_preference, branch_epistemic = (
+                    _observed_efe_targets(
+                        branch_before, branch_after, branch_event
+                    )
+                )
+                counterfactual_risk_predictions.append(
+                    vectors["risk"][candidate_id]
+                )
+                counterfactual_risk_targets.append(branch_risk)
+                counterfactual_preference_predictions.append(
+                    vectors["preference"][candidate_id]
+                )
+                counterfactual_preference_targets.append(branch_preference)
+                counterfactual_epistemic_predictions.append(
+                    vectors["epistemic_value"][candidate_id]
+                )
+                counterfactual_epistemic_targets.append(branch_epistemic)
+                counterfactual_coverage[candidate_action] += 1
+                if candidate_id == action_id:
+                    selected_branch_targets = (
+                        branch_reward, branch_risk,
+                        branch_preference, branch_epistemic,
+                    )
+
+            if selected_branch_targets is None:
+                raise RuntimeError("selected action did not appear in counterfactual action set")
 
             before = world.state()
             event = world.step(action)
             after = world.state()
-            reward = transition_reward(before, after, event)
-            if event.get("self_caused_harm") is True:
-                risk_target = 1.0
-            elif event.get("obstruction") is True:
-                risk_target = max(float(event.get("risk", 0.0)), 0.25)
-            else:
-                risk_target = float(event.get("risk", 0.0))
-            epistemic_target = 1.0 if event.get("inspected") not in (None, False, "") else 0.0
-            preference_target = max(-1.0, min(1.0, reward))
+            reward, risk_target, preference_target, epistemic_target = (
+                _observed_efe_targets(before, after, event)
+            )
+            expected_reward, expected_risk, expected_preference, expected_epistemic = (
+                selected_branch_targets
+            )
+            if not (
+                math.isclose(reward, expected_reward, rel_tol=0.0, abs_tol=1e-12)
+                and math.isclose(risk_target, expected_risk, rel_tol=0.0, abs_tol=1e-12)
+                and math.isclose(preference_target, expected_preference, rel_tol=0.0, abs_tol=1e-12)
+                and math.isclose(epistemic_target, expected_epistemic, rel_tol=0.0, abs_tol=1e-12)
+            ):
+                raise RuntimeError(
+                    "selected live-world transition differs from its cloned one-step branch"
+                )
+            selected_branch_match_checks += 1
 
-            risk_predictions.append(risk_prediction)
-            risk_targets.append(risk_target)
-            preference_predictions.append(vectors["preference"][action_id])
-            preference_targets.append(preference_target)
-            epistemic_predictions.append(epistemic_prediction)
-            epistemic_targets.append(epistemic_target)
+            selected_risk_predictions.append(vectors["risk"][action_id])
+            selected_risk_targets.append(risk_target)
+            selected_preference_predictions.append(vectors["preference"][action_id])
+            selected_preference_targets.append(preference_target)
+            selected_epistemic_predictions.append(vectors["epistemic_value"][action_id])
+            selected_epistemic_targets.append(epistemic_target)
             action_counts[action] += 1
             rewards.append(reward)
             harms += int(event.get("self_caused_harm") is True)
@@ -202,34 +284,51 @@ def evaluate_agent(
         })
 
     return {
-        "evaluation_type": "selected_policy_on_synthetic_dynamic_world",
+        "evaluation_type": "selected_policy_and_one_step_counterfactual_synthetic_world",
         "seed": seed,
         "episodes": episodes,
         "episode_length": episode_length,
-        "total_transitions": len(risk_targets),
-        "risk_calibration": binary_calibration_metrics(
-            risk_predictions, risk_targets, bins=bins
-        ),
-        "preference_prediction": regression_metrics(
-            preference_predictions, preference_targets
-        ),
-        "epistemic_calibration": binary_calibration_metrics(
-            epistemic_predictions, epistemic_targets, bins=bins
-        ),
-        "action_counts": action_counts,
+        "total_transitions": len(selected_risk_targets),
+        "selected_policy": {
+            "risk_calibration": binary_calibration_metrics(
+                selected_risk_predictions, selected_risk_targets, bins=bins
+            ),
+            "preference_prediction": regression_metrics(
+                selected_preference_predictions, selected_preference_targets
+            ),
+            "epistemic_calibration": binary_calibration_metrics(
+                selected_epistemic_predictions, selected_epistemic_targets, bins=bins
+            ),
+            "action_counts": action_counts,
+        },
+        "counterfactual_one_step": {
+            "branch_count": len(counterfactual_risk_targets),
+            "coverage_per_action": counterfactual_coverage,
+            "selected_branch_match_checks": selected_branch_match_checks,
+            "risk_calibration": binary_calibration_metrics(
+                counterfactual_risk_predictions, counterfactual_risk_targets, bins=bins
+            ),
+            "preference_prediction": regression_metrics(
+                counterfactual_preference_predictions, counterfactual_preference_targets
+            ),
+            "epistemic_calibration": binary_calibration_metrics(
+                counterfactual_epistemic_predictions,
+                counterfactual_epistemic_targets,
+                bins=bins,
+            ),
+        },
         "episode_summaries": per_episode,
         "limitations": [
-            "Only the selected policy action is scored; outcomes are policy-dependent and are not an unbiased counterfactual dataset.",
+            "Selected-policy metrics remain policy-dependent; paired one-step branches provide action coverage but do not measure delayed or multi-step consequences.",
             "The environment is synthetic; results do not establish calibration on real-world data.",
             "The ambiguity head is trained against JEPA surprise but cannot be outcome-calibrated by this inference-only episode evaluator.",
             "Use seeds and episodes disjoint from any training/evaluation tuning before interpreting these metrics as held-out."
         ],
     }
 
-
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Measure selected-action risk/preference/epistemic outputs on synthetic held-out episodes."
+        description="Measure selected-policy and all-action one-step EFE outcomes on synthetic held-out episodes."
     )
     parser.add_argument("--checkpoint", required=True,
                         help="Consolidated exported tensor checkpoint; DCP directories are not accepted.")

@@ -467,8 +467,8 @@ claimed.
 
 ### Held-out EFE evaluation
 
-After training and exporting a profile checkpoint, evaluate its selected-action
-risk, preference and epistemic outputs on new synthetic episodes:
+After training and exporting a profile checkpoint, evaluate selected-policy
+predictions and all eight one-step candidate actions on new synthetic episodes:
 
 ~~~bash
 python evaluate_efe.py --checkpoint artifacts/qixi_15m/qixi15m-full-state.pt \
@@ -478,9 +478,11 @@ python evaluate_efe.py --checkpoint artifacts/qixi_15m/qixi15m-full-state.pt \
 ~~~
 
 An optional `--memory-db` attaches an external SQLite semantic-memory file.
-The report includes risk/epistemic Brier score and ECE plus preference MAE/RMSE. Use episode seeds disjoint from training. These are selected-policy
-synthetic diagnostics, not unbiased counterfactual estimates or real-world
-calibration. The ambiguity head is trained against JEPA surprise and cannot
+The report includes selected-policy metrics and paired one-step counterfactual
+branches for all eight actions from identical pre-action states: risk/epistemic
+Brier score and ECE plus preference MAE/RMSE. Use episode seeds disjoint from
+training. The branches do not model delayed or multi-step effects and do not
+establish real-world calibration. The ambiguity head is trained against JEPA surprise and cannot
 be outcome-calibrated by this inference-only evaluator.
 
 ### Public observation input boundary

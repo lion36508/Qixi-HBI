@@ -115,10 +115,20 @@ def test_evaluate_agent_scores_observed_harm_and_successful_inspection():
         bins=5,
     )
     assert result["total_transitions"] == 12
-    assert result["risk_calibration"]["positive_count"] >= 1
-    assert result["epistemic_calibration"]["positive_count"] >= 1
-    assert result["preference_prediction"]["count"] == 12
-    assert result["risk_calibration"]["brier_score"] >= 0.0
-    assert result["epistemic_calibration"]["expected_calibration_error"] >= 0.0
-    assert result["evaluation_type"] == "selected_policy_on_synthetic_dynamic_world"
-    assert "not an unbiased counterfactual dataset" in result["limitations"][0]
+    selected = result["selected_policy"]
+    counterfactual = result["counterfactual_one_step"]
+    assert selected["risk_calibration"]["positive_count"] >= 1
+    assert selected["epistemic_calibration"]["positive_count"] >= 1
+    assert selected["preference_prediction"]["count"] == 12
+    assert counterfactual["branch_count"] == 12 * len(ACTION_NAMES)
+    assert counterfactual["coverage_per_action"] == {
+        name: 12 for name in ACTION_NAMES
+    }
+    assert counterfactual["selected_branch_match_checks"] == 12
+    assert counterfactual["risk_calibration"]["positive_count"] >= 1
+    assert counterfactual["epistemic_calibration"]["positive_count"] >= 1
+    assert counterfactual["preference_prediction"]["count"] == 12 * len(ACTION_NAMES)
+    assert result["evaluation_type"] == (
+        "selected_policy_and_one_step_counterfactual_synthetic_world"
+    )
+    assert "do not measure delayed or multi-step consequences" in result["limitations"][0]

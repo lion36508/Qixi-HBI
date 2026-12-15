@@ -201,3 +201,5 @@ This is an initial world-learning improvement, not completion of the full target
 - The harness requires an exported checkpoint; it does not evaluate untrained random weights by default.
 
 - The EFE evaluator can optionally attach an external semantic SQLite database with `--memory-db`; database contents remain separate from exported neural weights and are read through the same runtime retrieval path.
+
+- Extended EFE evaluation with paired one-step counterfactual branches for every canonical action from the same copied pre-action state. The selected branch is checked against the actual live transition. This removes selected-action-only coverage for immediate synthetic outcomes, but does not model delayed consequences or multi-step action sequences.

@@ -191,10 +191,11 @@ environments. Held-out reliability/calibration evaluation remains required.
 ## EFE evaluation harness
 
 `evaluate_efe.py` loads a consolidated exported checkpoint and scores selected
-policy actions on newly generated synthetic episodes. It reports risk and
-epistemic Brier/ECE reliability diagnostics and preference MAE/RMSE. Samples
-are selected by the policy, not counterfactual action trials. The ambiguity
-head uses JEPA surprise as a training target and is not calibrated by this
+policy actions plus paired one-step counterfactual branches for all eight
+candidate actions from identical pre-action states. It reports risk and
+epistemic Brier/ECE reliability diagnostics and preference MAE/RMSE. The
+branches do not measure delayed or multi-step effects. The ambiguity head
+uses JEPA surprise as a training target and is not calibrated by this
 inference-only outcome evaluator. No trained checkpoint or evaluation result
 is bundled in the repository.
 
