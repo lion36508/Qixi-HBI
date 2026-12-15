@@ -299,3 +299,9 @@ This is an initial world-learning improvement, not completion of the full target
 - Added an explicit pooled working-slot context to ThreeLayerMemory.forward alongside the FP32 fast-state query, learned fast-weight network and permanent-query network.
 - Added a regression test proving both fast_state and working_slots independently change the memory output.
 - Sleep continues to clear fast_state, working_slots and write_cursor; DCP snapshots continue to serialize the three buffers as zeros.
+
+
+## 2026-12-15 — Fast-memory write observability
+
+- QixiNet2B exposes the exact count of per-sample FP32 fast-memory writes that pass the configured surprise threshold.
+- Stage-2 episode JSONL logs record fast_memory_writes alongside the JEPA surprise score, making a measured one-shot write distinct from prediction surprise alone.

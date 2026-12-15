@@ -187,6 +187,7 @@ class QixiNet2B(nn.Module):
         # These episode-local buffers are not optimizer parameters; Sleep
         # clears them and the DCP writer serializes a zeroed snapshot.
         surprise_score = None
+        fast_memory_write_count = 0
         if world["target"] is not None:
             prediction_error = (
                 world["prediction"].detach().float() - world["target"].detach().float()
@@ -198,13 +199,14 @@ class QixiNet2B(nn.Module):
             surprise_score = relative_error / (1.0 + relative_error)
             if self.training:
                 for batch_index in range(z.shape[0]):
-                    self.memory.write_one_shot(
+                    wrote = self.memory.write_one_shot(
                         z[batch_index].detach().mean(dim=0),
                         world["target"][batch_index].detach().mean(dim=0),
                         float(surprise_score[batch_index].detach().cpu().item()),
                         threshold=0.8,
                         forgetting=0.005,
                     )
+                    fast_memory_write_count += int(wrote)
 
         # Keep external data out of the generic working-state pathway; it
         # enters the cortical volume through the explicit memory-interface face.
@@ -244,6 +246,9 @@ class QixiNet2B(nn.Module):
             "critic_uncertainty": thought["critic_uncertainty"],
             "selected_banks": thought["selected_banks"],
             "surprise_score": surprise_score,
+            "fast_memory_write_count": torch.tensor(
+                fast_memory_write_count, dtype=torch.int64, device=z.device
+            ),
             "action_scores": policy["action_scores"],
             "action_probabilities": policy["action_probabilities"],
             "expected_free_energy": policy["expected_free_energy"],

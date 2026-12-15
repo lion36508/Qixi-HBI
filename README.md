@@ -651,3 +651,9 @@ and the bounded working-slot ring is pooled into a working-context vector
 that is read alongside the learned fast/permanent query networks. Both
 episode-local buffers are cleared at Sleep and written as zeros in DCP
 checkpoint snapshots.
+
+
+Stage-2 episode logs include both the normalized JEPA surprise score and
+fast_memory_writes, the exact number of samples whose surprise crossed the
+one-shot write threshold on that training forward. This distinguishes high
+prediction error from a write that actually occurred.

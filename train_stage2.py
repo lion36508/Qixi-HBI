@@ -602,6 +602,9 @@ def main() -> int:
                     float(outputs["surprise_score"][0].detach().cpu())
                     if outputs["surprise_score"] is not None else None
                 ),
+                "fast_memory_writes": int(
+                    outputs["fast_memory_write_count"].detach().cpu().item()
+                ),
             }, ensure_ascii=False) + "\n")
             if world.step_count >= args.episode_length:
                 sleep_summary = consolidate_causal_rules(
