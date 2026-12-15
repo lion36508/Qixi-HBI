@@ -48,6 +48,7 @@ def verify_profiles(
             "action_embedding": list(model.world_model.action_embedding.weight.shape),
             "fast_weight_state": list(model.memory.fast_state.shape),
             "fast_weight_state_dtype": str(model.memory.fast_state.dtype),
+            "gradient_checkpointing": model.thought_core.gradient_checkpointing,
         }
         if count != profile["expected_parameters"]:
             raise AssertionError(

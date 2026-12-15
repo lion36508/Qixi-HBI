@@ -45,6 +45,7 @@ def load_profile(name: str, path: str | Path = PROFILE_PATH) -> dict[str, Any]:
         "top_k_banks": int(raw.get("top_k_banks", 2)),
         "fast_memory_budget": int(raw["fast_memory_budget"]),
         "white_matter_fraction": float(raw.get("white_matter_fraction", 0.05)),
+        "gradient_checkpointing": bool(raw.get("gradient_checkpointing", True)),
     }
     return {
         "name": key,

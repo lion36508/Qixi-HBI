@@ -10,6 +10,7 @@ profiles:
     top_k_banks: 2
     white_matter_fraction: 0.05
     fast_memory_budget: 300000000
+    gradient_checkpointing: true
     min_thought_ticks: 1
     max_thought_ticks: 16
     certainty_target: 0.75
@@ -30,6 +31,7 @@ profiles:
     top_k_banks: 2
     white_matter_fraction: 0.05
     fast_memory_budget: 5000000
+    gradient_checkpointing: true
     min_thought_ticks: 1
     max_thought_ticks: 12
     certainty_target: 0.75
@@ -50,6 +52,7 @@ profiles:
     top_k_banks: 2
     white_matter_fraction: 0.05
     fast_memory_budget: 1500000
+    gradient_checkpointing: true
     min_thought_ticks: 1
     max_thought_ticks: 8
     certainty_target: 0.70

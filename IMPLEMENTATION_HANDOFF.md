@@ -178,3 +178,5 @@ This is an initial world-learning improvement, not completion of the full target
 - export_full_state.py now accepts --profile 15m|50m|2b, instantiates the matching architecture and records profile plus format version in the export payload.
 - DCP directories remain a separate training-resume format and are rejected by the inference loader.
 - Tests use a tiny stub module to cover exporter-wrapped/raw/wrapped states, profile mismatch, malformed payloads, shape mismatch, DCP rejection and runtime creation. CI does not load a real 2B checkpoint.
+- Added an explicit gradient_checkpointing flag to all three model profile declarations, forwarded it through load_profile() and included it in meta audit reports.
+- Updated the source-level blueprint's next-work list to reflect the shipped inference API and bounded harm/prosocial affect coupling.

@@ -32,9 +32,9 @@
 
 ## Next engineering work (ordered)
 
-1. Add an explicit root-level recurrent `step()`/interaction API that owns previous-affect state and routes observations, SQLite retrieval, world feedback and safe actions through one supported call.
-2. Calibrate the learned EFE latent components against environment-grounded risk, preference and information-gain labels; measure the cost and quality of the configurable candidate rollout horizon.
-3. Add genuine cross-channel OCC/OU affect coupling; current Stage-2 state is persistent, but interaction between the seven channels is still deliberately limited to harm→guilt→repair.
+1. Calibrate the learned EFE latent components against environment-grounded risk, preference and information-gain labels; measure candidate-rollout cost and predictive quality.
+2. Extend the bounded computational affect channels with additional validated appraisals and temporal dynamics. Harm/prosocial cross-channel coupling now exists, but this is not a complete OCC/OU model or a claim of felt emotion.
+3. Add a genuinely allocated multi-device compact-profile smoke test, then a hardware-gated full-budget TPU/GPU run with device versions, peak HBM, step time, loss/NaN checks and checkpoint restore.
 4. Run a true allocated small-model distributed smoke test, then a hardware-gated full-budget TPU/GPU smoke job. Report device, versions, peak HBM, step time, loss/NaN checks and checkpoint restore.
 5. Add corpus provenance/split validation and held-out evaluation before interpreting losses as model quality.
 6. Only after training, benchmark packed inference on target hardware and implement/measure a C++/Rust runtime or custom Triton/Pallas kernel.

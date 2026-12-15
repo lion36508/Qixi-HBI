@@ -20,6 +20,7 @@ def test_compact_model_profiles_have_exact_counts_and_meta_only(tmp_path):
         assert report["exact_parameter_budget_verified"] is True
         assert report["all_parameters_on_meta_device"] is True
         shape = report["tensor_shapes"]
+        assert shape["gradient_checkpointing"] is True
         assert shape["d_model"] == (
             shape["cortex_channels"]
             * shape["cortex_shape"][0]

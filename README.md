@@ -446,3 +446,10 @@ The loader uses torch.load(weights_only=True), verifies the export profile
 when present, and strictly validates tensor keys and shapes. It accepts the
 rank-0 exported .pt file, not a distributed DCP directory. Inference requires
 a real exported checkpoint; the repository does not include trained weights.
+
+
+The three YAML model profiles explicitly set gradient checkpointing on. The
+profile loader forwards the setting into the cortical core, and profile audits
+report it alongside tensor shapes. Checkpointing recomputes the voxel and
+refiner stages only during training; no hardware memory-saving measurement is
+claimed.
