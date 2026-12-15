@@ -795,10 +795,9 @@ class QixiBrain:
             "prediction_error": error, "episode_written": episode_written,
             "event": event, "repair": event.get("repair"),
             "working_memory": self.working.snapshot(), "affect": asdict(self.affect.state),
-            "spiking": {"active_neurons": self.low_power.last_active,
-                        "total_neurons": self.low_power.neuron_count,
-                        "silent_percent": 100.0 * (self.low_power.neuron_count - self.low_power.last_active)
-                                          / self.low_power.neuron_count},
+            "spiking": {"active_neurons": int(cortical_telemetry["active_spikes"]),
+                        "total_neurons": int(cortical_telemetry["total_neuron_units"]),
+                        "silent_percent": float(cortical_telemetry["silent_spike_pct"])},
             "cortical_cube": cortical_telemetry,
         }
         self.last_result = result

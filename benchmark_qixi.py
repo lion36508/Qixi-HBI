@@ -12,6 +12,7 @@ from typing import Any
 from src.qixi import QixiBrain
 from src.qixi.brain import LowPowerEngine
 from src.qixi.world import SpatialLifeWorld
+from src.qixi.cortical_cube_3d import CorticalCube3D
 
 
 def _item(name: str, passed: bool, metrics: dict[str, Any], notes: str = "") -> dict[str, Any]:
@@ -166,10 +167,118 @@ def run_all(output_dir: str | Path = "artifacts", long_steps: int = 10000) -> di
              "unknown_query_abstained": not unknown["grounded"], "unknown_answer": unknown["answer"]}))
         restored.close()
 
+    # H — 3D cortical cube, shortcut propagation, semantic coordinates and integration.
+    cube = CorticalCube3D(shape=(8, 8, 8), channels=16, shortcut_fraction=0.05,
+                          neighborhood=6, threshold=1.0, backend="numpy")
+    active_samples = []
+    for tick in range(16):
+        stimulus = cube.stimulus("sensory", amplitude=0.75) if tick < 3 else None
+        telemetry = cube.step(stimulus)
+        if tick >= 5:
+            active_samples.append(float(telemetry["active_spike_pct"]))
+    mean_active_pct = statistics.mean(active_samples) if active_samples else 0.0
+    start_corner, goal_corner = (0, 0, 0), (7, 7, 7)
+    hops_without = cube.shortest_path_hops(start_corner, goal_corner, include_shortcuts=False)
+    hops_with = cube.shortest_path_hops(start_corner, goal_corner, include_shortcuts=True)
+    dense_columns = cube.columns * cube.columns
+    sparse_columns = cube.sparse_spatial_connections
+    connection_reduction = 100.0 * (1.0 - sparse_columns / dense_columns)
+    parameter_reduction = 100.0 * (1.0 - cube.parameter_count / dense_columns)
+
+    # A QixiBrain world step must now tick the cortical cube.
+    integrated = QixiBrain(":memory:")
+    integrated_world = SpatialLifeWorld()
+    integrated_result = integrated.step(integrated_world, "OBSERVE")
+    integrated_cortex_wired = (
+        integrated_result["cortical_cube"]["tick_count"] == integrated.cortex.tick_count
+        and integrated.cortex.columns == 512
+    )
+    integrated.close()
+
+    # Rule adaptation is checked in the same hidden-rule SpatialLifeWorld fixture.
+    adaptation_brain = QixiBrain(":memory:")
+    adaptation_world = SpatialLifeWorld(
+        start=(1, 0), object_position=(1, 0), initial_rule="hazardous",
+        flip_at=8, energy=0.9
+    )
+    adaptation_steps = None
+    for _ in range(16):
+        before_h = adaptation_world.state()
+        event_h = adaptation_world.step("TEST")
+        after_h = adaptation_world.state()
+        adaptation_brain.world_model.learn("TEST", before_h, after_h)
+        adaptation_brain.cortex.step(
+            adaptation_brain.cortex.encode_observation(event_h["observation"], surprise=0.2)
+        )
+        if adaptation_world.step_count >= adaptation_world.flip_at:
+            actual_h = after_h["energy"] - before_h["energy"]
+            predicted_h = adaptation_brain.world_model.predict_delta("TEST", "energy")
+            if predicted_h is not None and predicted_h * actual_h > 0 and adaptation_steps is None:
+                adaptation_steps = adaptation_world.step_count - adaptation_world.flip_at + 1
+
+    # SQLite semantic coordinates, indexed neighbourhood lookup and sleep promotion.
+    semantic = adaptation_brain.memory
+    semantic.add_fact("hazard-zone", "observed-risk", "energy loss", confidence=0.95,
+                      mx=-0.8, my=0.9, mz="spatial")
+    semantic.add_rule("TEST", {"object": "hazard-zone"}, {"effect": "avoid"},
+                      confidence=0.95, evidence_count=3, mx=-0.9, my=0.8, mz="spatial")
+    nearby = semantic.query_3d_neighborhood((-0.85, 0.85, -1.0), radius=0.3, top_k=10)
+    before_rule_my = semantic.read_rules("TEST")[0]["my"]
+    semantic.consolidate([])
+    after_rule_my = semantic.read_rules("TEST")[0]["my"]
+    semantic_ok = (len(nearby) >= 2 and after_rule_my > before_rule_my
+                   and semantic.stats()["semantic_nodes"] >= 2)
+    adaptation_brain.close()
+
+    hops_ok = hops_with is not None and hops_with <= 5 and hops_without is not None and hops_without >= 20
+    memory_ok = cube.parameter_count < dense_columns and cube.ternary_weight_bytes < cube.dense_baseline_weight_bytes
+    h_pass = (
+        cube.columns == 512
+        and connection_reduction >= 90.0
+        and parameter_reduction >= 90.0
+        and memory_ok
+        and mean_active_pct < 25.0
+        and hops_ok
+        and integrated_cortex_wired
+        and adaptation_steps is not None and adaptation_steps <= 4
+        and semantic_ok
+    )
+    h_metrics = {
+        "lattice": "8x8x8",
+        "cortical_columns": cube.columns,
+        "channels": cube.channels,
+        "tensor_shape": telemetry["tensor_shape"],
+        "dense_2d_column_connections": dense_columns,
+        "local_6_neighbor_edges": cube.local_spatial_edges,
+        "white_matter_shortcuts": len(cube.src_idx),
+        "sparse_spatial_connections_total": sparse_columns,
+        "connection_reduction_percent": round(connection_reduction, 4),
+        "sparse_to_dense_connection_ratio": round(dense_columns / sparse_columns, 3),
+        "shared_ternary_kernel_parameters": int(np.count_nonzero(cube.local_mask) * cube.channels**2),
+        "shortcut_weight_parameters": len(cube.src_idx),
+        "total_parameter_count": cube.parameter_count,
+        "dense_fp32_weight_memory_kb": round(cube.dense_baseline_weight_bytes / 1024, 3),
+        "ternary_2bit_packed_weight_memory_kb": round(cube.ternary_weight_bytes / 1024, 3),
+        "parameter_reduction_percent": round(parameter_reduction, 4),
+        "active_spike_percent_steady_window": round(mean_active_pct, 6),
+        "silent_spike_percent_steady_window": round(100.0 - mean_active_pct, 6),
+        "corner_to_corner_hops_without_shortcuts": hops_without,
+        "corner_to_corner_hops_with_shortcuts": hops_with,
+        "task_rule_adaptation_steps_after_flip": adaptation_steps,
+        "cortical_cube_wired_into_qixibrain": integrated_cortex_wired,
+        "semantic_neighborhood_results": len(nearby),
+        "semantic_graph_nodes": semantic_ok,
+        "rule_certainty_my_before_sleep": before_rule_my,
+        "rule_certainty_my_after_sleep": after_rule_my,
+        "backend": cube.backend,
+    }
+    tests.append(_item("H — 3D cortical cube vs dense 2D baseline", h_pass, h_metrics,
+        "Connection/parameter counts and LIF firing are software proxies. No watts, actual CPU sparse-compute speedup, battery saving or 1 ms lookup guarantee is claimed."))
+
     elapsed = time.perf_counter() - started
     passed = sum(item["passed"] for item in tests)
     report = {
-        "project": "QIXI-HBI", "benchmark_version": 1, "long_horizon_steps": long_steps,
+        "project": "QIXI-HBI", "benchmark_version": 2, "long_horizon_steps": long_steps, "suite": "A-H",
         "tests_passed": passed, "tests_total": len(tests), "all_passed": passed == len(tests),
         "elapsed_seconds": round(elapsed, 4), "tests": tests,
         "interpretation": [
