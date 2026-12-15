@@ -99,7 +99,7 @@ def test_fast_memory_forgets_continuously_and_writes_only_on_surprise():
     written = memory.write_one_shot(key, value, surprise=0.95, threshold=0.8,
                                     forgetting=0.1)
     assert written is True
-    assert memory.write_cursor == 1
+    assert int(memory.write_cursor.item()) == 1
     assert memory.working_slots[0].sum() > 0
 
 
@@ -136,3 +136,15 @@ def test_cortical_functional_zones_and_memory_face_injection():
     firing = output.reshape(1, 1, 4, 8, 8, 8)
     assert firing[..., 6:8].sum() > 0
     assert firing[..., :6].sum() == 0
+
+
+def test_fast_memory_runtime_buffers_are_checkpointed():
+    from src.qixi2b.memory_3layer import ThreeLayerMemory
+
+    memory = ThreeLayerMemory(d_model=32, budget=10_000, fast_budget=6_000,
+                              working_slots=2)
+    state = memory.state_dict()
+    assert "working_slots" in state
+    assert "fast_state" in state
+    assert "write_cursor" in state
+    assert state["fast_state"].dtype == torch.float32
