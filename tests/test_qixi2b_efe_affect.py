@@ -115,3 +115,35 @@ def test_planner_exposes_bounded_environment_supervision_heads():
     for name in ("risk_logits", "ambiguity_logits", "epistemic_logits"):
         assert output[name].shape == (2, 8)
         assert torch.isfinite(output[name]).all()
+
+
+def test_success_signal_reduces_negative_channels_and_couples_benign_humor():
+    planner = PlannerAffect(d_model=64, budget=10_000)
+    thought = torch.zeros(1, 2, 64)
+    previous = torch.tensor([[0.5, 0.5, 0.5, 0.4, 0.5, 0.2, 0.0]])
+    baseline = planner(thought, previous_affect=previous, dt=0.0)
+    success = planner(
+        thought, previous_affect=previous, dt=0.0, success_signal=1.0
+    )
+    for index in (0, 1, 2, 4):
+        assert success["affect"][0, index] < baseline["affect"][0, index]
+    assert torch.equal(success["affect"][:, 3], baseline["affect"][:, 3])
+    assert torch.equal(success["affect"][:, 5], baseline["affect"][:, 5])
+    assert success["affect"][0, 6] > baseline["affect"][0, 6]
+    assert torch.all(success["affect"] >= -1.0)
+    assert torch.all(success["affect"] <= 1.0)
+
+
+def test_obstruction_signal_couples_stress_fear_anger_and_sadness_only():
+    planner = PlannerAffect(d_model=64, budget=10_000)
+    thought = torch.zeros(1, 2, 64)
+    previous = torch.zeros(1, 7)
+    baseline = planner(thought, previous_affect=previous, dt=0.0)
+    blocked = planner(
+        thought, previous_affect=previous, dt=0.0, obstruction_signal=1.0
+    )
+    for index in (0, 1, 2, 4):
+        assert blocked["affect"][0, index] > baseline["affect"][0, index]
+    assert torch.equal(blocked["affect"][:, 3], baseline["affect"][:, 3])
+    assert torch.equal(blocked["affect"][:, 5], baseline["affect"][:, 5])
+    assert torch.equal(blocked["affect"][:, 6], baseline["affect"][:, 6])

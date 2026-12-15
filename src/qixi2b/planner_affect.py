@@ -75,6 +75,8 @@ class PlannerAffect(nn.Module):
         dt: float = 1.0,
         harm_signal: torch.Tensor | float | None = None,
         prosocial_signal: torch.Tensor | float | None = None,
+        success_signal: torch.Tensor | float | None = None,
+        obstruction_signal: torch.Tensor | float | None = None,
         imagined_trajectories: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor | None]:
         if not math.isfinite(float(dt)) or float(dt) < 0:
@@ -156,39 +158,67 @@ class PlannerAffect(nn.Module):
 
         harm = bounded_signal(harm_signal, "harm_signal")
         prosocial = bounded_signal(prosocial_signal, "prosocial_signal")
+        success = bounded_signal(success_signal, "success_signal")
+        obstruction = bounded_signal(obstruction_signal, "obstruction_signal")
         harm_active = harm.gt(0)
         prosocial_active = prosocial.gt(0)
-        any_feedback = harm_active | prosocial_active
-        # Bounded cross-channel appraisal: harm raises stress, fear, anger,
-        # guilt/repair and sadness; prosocial repair softens stress/guilt and
-        # strengthens the social-bond channel. Channels not touched by a signal
-        # retain their exact previous value instead of being needlessly squashed.
+        success_active = success.gt(0)
+        obstruction_active = obstruction.gt(0)
+        any_feedback = (
+            harm_active | prosocial_active | success_active | obstruction_active
+        )
+        # Bounded cross-channel appraisal from four observable event classes:
+        # harm, prosocial behavior, successful goal progress and obstruction.
+        # Untouched channels retain their exact previous value.
         stress = torch.where(
             any_feedback,
-            torch.tanh(affect[:, 0] + 0.20 * harm - 0.10 * prosocial),
+            torch.tanh(
+                affect[:, 0] + 0.20 * harm + 0.14 * obstruction
+                - 0.10 * prosocial - 0.12 * success
+            ),
             affect[:, 0],
         )
         fear = torch.where(
-            harm_active, torch.tanh(affect[:, 1] + 0.10 * harm), affect[:, 1]
+            harm_active | obstruction_active | success_active,
+            torch.tanh(
+                affect[:, 1] + 0.10 * harm + 0.05 * obstruction
+                - 0.06 * success
+            ),
+            affect[:, 1],
         )
         anger = torch.where(
-            harm_active, torch.tanh(affect[:, 2] + 0.05 * harm), affect[:, 2]
+            harm_active | obstruction_active | success_active,
+            torch.tanh(
+                affect[:, 2] + 0.05 * harm + 0.12 * obstruction
+                - 0.05 * success
+            ),
+            affect[:, 2],
         )
         guilt = torch.where(
-            any_feedback,
+            harm_active | prosocial_active,
             torch.tanh(affect[:, 3] + 0.80 * harm - 0.10 * prosocial),
             affect[:, 3],
         )
         sadness = torch.where(
-            harm_active, torch.tanh(affect[:, 4] + 0.15 * harm), affect[:, 4]
+            harm_active | obstruction_active | success_active,
+            torch.tanh(
+                affect[:, 4] + 0.15 * harm + 0.12 * obstruction
+                - 0.12 * success
+            ),
+            affect[:, 4],
         )
         coupled_bond = torch.where(
             prosocial_active,
             torch.tanh(affect[:, 5] + 0.20 * prosocial),
             affect[:, 5],
         )
+        benign_humor = torch.where(
+            success_active,
+            torch.tanh(affect[:, 6] + 0.12 * success),
+            affect[:, 6],
+        )
         affect = torch.stack(
-            (stress, fear, anger, guilt, sadness, coupled_bond, affect[:, 6]),
+            (stress, fear, anger, guilt, sadness, coupled_bond, benign_humor),
             dim=-1,
         )
 
@@ -215,5 +245,7 @@ class PlannerAffect(nn.Module):
             "repair_drive": repair_drive,
             "harm_signal": harm,
             "prosocial_signal": prosocial,
+            "success_signal": success,
+            "obstruction_signal": obstruction,
             "policy_features": features,
         }

@@ -18,6 +18,7 @@ from src.qixi2b.episode_engine import DynamicEpisodeEngine
 from src.qixi2b.sleep_cycle import consolidate_causal_rules
 from src.qixi2b.runtime import (
     apply_verified_memory_shield,
+    appraisal_signals_from_event,
     encode_agent_observation,
     encode_memory_records as encode_runtime_memory_records,
     retrieve_verified_memory,
@@ -499,6 +500,7 @@ def main() -> int:
             action_ids = torch.tensor([selected], dtype=torch.long, device=device)
 
             optimizer.zero_grad(set_to_none=True)
+            appraisal = appraisal_signals_from_event(event)
             outputs = model(
                 current_patches, current_frames, action_ids,
                 next_patches, next_frames,
@@ -506,8 +508,7 @@ def main() -> int:
                 external_memory_frames=memory_frames,
                 previous_affect=affect_state,
                 affect_dt=1.0,
-                harm_signal=1.0 if event.get("self_caused_harm") else 0.0,
-                prosocial_signal=1.0 if event.get("partner_helped") else 0.0,
+                **appraisal,
             )
             jepa_loss = outputs["jepa_loss"]
             if jepa_loss is None:

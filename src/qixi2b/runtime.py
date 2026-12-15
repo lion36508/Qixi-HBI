@@ -194,7 +194,16 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
         "action": action,
         "self_caused_harm": raw_event.get("self_caused_harm") is True,
         "partner_helped": raw_event.get("partner_helped") is True,
-        "obstruction": raw_event.get("obstruction") is True,
+        "obstruction": (
+            raw_event.get("obstruction") is True
+            or raw_event.get("inspection") == "out_of_range"
+            or raw_event.get("test") == "out_of_range"
+        ),
+        "success": (
+            raw_event.get("success") is True
+            or raw_event.get("inspected") not in (None, False, "")
+            or raw_event.get("test") == "energy_increased"
+        ),
         "inspected": raw_event.get("inspected") not in (None, False, ""),
         "rule_changed": raw_event.get("rule_changed") is True,
         "rule_revision": int(raw_event_revision),
@@ -303,6 +312,32 @@ def encode_memory_records(
     ).unsqueeze(1)
     frames = frames.expand(-1, patches.shape[1], -1).contiguous()
     return patches, frames
+
+
+def appraisal_signals_from_event(
+    event: dict[str, Any],
+) -> dict[str, float]:
+    """Project a raw or sanitized world event into bounded affect feedback."""
+    if not isinstance(event, dict):
+        raise TypeError("event must be a dictionary")
+    inspected = event.get("inspected")
+    successful_test = event.get("test") == "energy_increased"
+    success = (
+        event.get("success") is True
+        or inspected not in (None, False, "")
+        or successful_test
+    )
+    obstruction = (
+        event.get("obstruction") is True
+        or event.get("inspection") == "out_of_range"
+        or event.get("test") == "out_of_range"
+    )
+    return {
+        "harm_signal": 1.0 if event.get("self_caused_harm") is True else 0.0,
+        "prosocial_signal": 1.0 if event.get("partner_helped") is True else 0.0,
+        "success_signal": 1.0 if success else 0.0,
+        "obstruction_signal": 1.0 if obstruction else 0.0,
+    }
 
 
 def _in_scope_rule(
@@ -582,6 +617,7 @@ class QixiAgentRuntime:
         try:
             with torch.inference_mode():
                 last_event = public_observation["last_event"]
+                appraisal = appraisal_signals_from_event(last_event)
                 outputs = self.model(
                     patches,
                     frames,
@@ -590,12 +626,7 @@ class QixiAgentRuntime:
                     external_memory_frames=memory_frames,
                     previous_affect=self.affect_state,
                     affect_dt=self.affect_dt,
-                    harm_signal=(
-                        1.0 if last_event.get("self_caused_harm") else 0.0
-                    ),
-                    prosocial_signal=(
-                        1.0 if last_event.get("partner_helped") else 0.0
-                    ),
+                    **appraisal,
                     rollout_horizon=self.rollout_horizon,
                 )
                 probabilities = outputs["action_probabilities"].float()

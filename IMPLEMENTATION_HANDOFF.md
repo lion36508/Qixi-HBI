@@ -203,3 +203,9 @@ This is an initial world-learning improvement, not completion of the full target
 - The EFE evaluator can optionally attach an external semantic SQLite database with `--memory-db`; database contents remain separate from exported neural weights and are read through the same runtime retrieval path.
 
 - Extended EFE evaluation with paired one-step counterfactual branches for every canonical action from the same copied pre-action state. The selected branch is checked against the actual live transition. This removes selected-action-only coverage for immediate synthetic outcomes, but does not model delayed consequences or multi-step action sequences.
+
+## Event-grounded affect cross-coupling (2026-12-15)
+
+- Added a shared event-to-appraisal projection used by Stage-2 training and standalone inference: harm, prosocial, success and obstruction.
+- The seven-channel affect dynamics now couple success and obstruction to stress/fear/anger/sadness/benign-humor channels with bounded tanh updates; untouched channels preserve their previous values.
+- The seven-channel shape and exact module parameter budgets are unchanged. These are deterministic computational appraisals, not felt emotions or a validated OCC implementation.

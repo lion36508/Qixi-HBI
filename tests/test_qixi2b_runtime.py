@@ -43,6 +43,8 @@ class StubModel(torch.nn.Module):
         affect_dt=1.0,
         harm_signal=None,
         prosocial_signal=None,
+        success_signal=None,
+        obstruction_signal=None,
         rollout_horizon=0,
     ):
         self.forward_calls += 1
@@ -478,3 +480,50 @@ def test_public_observation_view_preserves_valid_world_dimensions_and_defaults()
     default_view = _public_observation_view(observation())
     assert default_view["width"] == 8.0
     assert default_view["height"] == 8.0
+
+
+def test_appraisal_signal_projection_handles_success_and_obstruction_outcomes():
+    from src.qixi2b.runtime import appraisal_signals_from_event
+
+    assert appraisal_signals_from_event({
+        "inspected": "object-1",
+    }) == {
+        "harm_signal": 0.0,
+        "prosocial_signal": 0.0,
+        "success_signal": 1.0,
+        "obstruction_signal": 0.0,
+    }
+    assert appraisal_signals_from_event({
+        "test": "energy_increased",
+    })["success_signal"] == 1.0
+    assert appraisal_signals_from_event({
+        "inspection": "out_of_range",
+    })["obstruction_signal"] == 1.0
+    assert appraisal_signals_from_event({
+        "test": "out_of_range",
+    })["obstruction_signal"] == 1.0
+
+
+def test_runtime_passes_sanitized_success_and_obstruction_appraisals():
+    model = StubModel()
+    runtime = QixiAgentRuntime(model)
+    raw = observation()
+    raw["last_event"] = {
+        "action": "INSPECT",
+        "inspected": "object-a",
+        "private_state": "must-not-leak",
+    }
+    runtime.step(raw)
+    assert model.last_success_signal == 1.0
+    assert model.last_obstruction_signal == 0.0
+
+    blocked_model = StubModel()
+    blocked_runtime = QixiAgentRuntime(blocked_model)
+    raw["last_event"] = {
+        "action": "INSPECT",
+        "inspection": "out_of_range",
+        "private_state": "must-not-leak",
+    }
+    blocked_runtime.step(raw)
+    assert blocked_model.last_success_signal == 0.0
+    assert blocked_model.last_obstruction_signal == 1.0

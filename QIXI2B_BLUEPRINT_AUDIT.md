@@ -49,3 +49,10 @@ The profile-level switch covers the 3D voxel stages and their paired dense
 residual-refiner stages only. It is active during gradient-enabled training
 and bypassed during inference. JEPA, memory and planner activations are not
 checkpointed by this flag; no measured TPU memory reduction is claimed.
+
+### Event-grounded affect qualification (2026-12-15)
+
+Affect feedback now uses a shared event projection for harm, prosocial help,
+success and obstruction, with bounded cross-channel updates to the existing
+seven-channel state. This remains a small deterministic appraisal mechanism,
+not a full OCC model or evidence of felt emotion.

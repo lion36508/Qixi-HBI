@@ -202,3 +202,12 @@ is bundled in the repository.
 The evaluator accepts an optional external SQLite database through `--memory-db`.
 That file is separate from the neural exported checkpoint and is attached for
 read/retrieval during evaluation; it is not merged into model weights.
+
+## Event-grounded affect
+
+The seven computational affect channels now respond to four bounded
+environment-feedback classes: self-caused harm, prosocial help, successful
+inspection/safe test and obstruction/out-of-range attempts. Success and
+obstruction have limited cross-channel effects on stress, fear, anger, sadness
+and benign-humor channels. The affect state remains computational and does not
+represent felt emotion or a validated biological/OCC model.

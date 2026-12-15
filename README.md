@@ -510,3 +510,14 @@ The runtime builds one sanitized public-observation view and reuses it for byte
 encoding, semantic-memory retrieval and the harmful-rule action shield. World
 dimensions are retained for frame normalization; unknown/private nested
 fields do not enter retrieval or policy filtering.
+
+
+### Event-grounded affect feedback
+
+The seven-channel affect state receives bounded cross-channel feedback from
+four visible event classes: self-caused harm, prosocial help, successful
+inspection/safe test, and obstruction/out-of-range attempts. Success reduces
+stress/fear/anger/sadness and lifts the benign-humor channel; obstruction raises
+stress/fear/anger/sadness. The existing seven-channel tensor and parameter
+budget are unchanged. These are computational appraisal signals, not evidence
+of felt emotion or a validated OCC model.

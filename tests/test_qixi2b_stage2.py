@@ -90,3 +90,20 @@ def test_grounded_efe_loss_rejects_nonfinite_or_out_of_range_targets():
         grounded_efe_supervision_loss(outputs, 5, float("nan"), {})
     with pytest.raises(ValueError, match="risk target"):
         grounded_efe_supervision_loss(outputs, 5, 0.0, {"risk": 2.0})
+
+
+def test_shared_appraisal_projection_encodes_observed_event_categories():
+    from src.qixi2b.runtime import appraisal_signals_from_event
+
+    assert appraisal_signals_from_event({
+        "self_caused_harm": True,
+    })["harm_signal"] == 1.0
+    assert appraisal_signals_from_event({
+        "partner_helped": True,
+    })["prosocial_signal"] == 1.0
+    assert appraisal_signals_from_event({
+        "inspected": "object-4",
+    })["success_signal"] == 1.0
+    assert appraisal_signals_from_event({
+        "obstruction": True,
+    })["obstruction_signal"] == 1.0

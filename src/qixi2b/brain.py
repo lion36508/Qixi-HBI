@@ -156,6 +156,8 @@ class QixiNet2B(nn.Module):
                 affect_dt: float = 1.0,
                 harm_signal: torch.Tensor | float | None = None,
                 prosocial_signal: torch.Tensor | float | None = None,
+                success_signal: torch.Tensor | float | None = None,
+                obstruction_signal: torch.Tensor | float | None = None,
                 rollout_horizon: int = 0) -> dict[str, torch.Tensor | None]:
         z = self.perception(byte_patches, frames)
         next_z = None
@@ -228,6 +230,8 @@ class QixiNet2B(nn.Module):
             thought["thought"], previous_affect,
             dt=affect_dt, harm_signal=harm_signal,
             prosocial_signal=prosocial_signal,
+            success_signal=success_signal,
+            obstruction_signal=obstruction_signal,
             imagined_trajectories=imagined_trajectories,
         )
         return {
@@ -253,4 +257,8 @@ class QixiNet2B(nn.Module):
             "ambiguity_logits": policy["ambiguity_logits"],
             "epistemic_value": policy["epistemic_value"],
             "epistemic_logits": policy["epistemic_logits"],
+            "harm_signal": policy["harm_signal"],
+            "prosocial_signal": policy["prosocial_signal"],
+            "success_signal": policy["success_signal"],
+            "obstruction_signal": policy["obstruction_signal"],
         }
