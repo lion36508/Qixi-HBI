@@ -393,3 +393,13 @@ preserve it across resume. Stage-2 folds the just-observed outcome into affect
 once during its training update; the next policy preview does not apply that
 same event again. These are engineered state variables, not felt emotions or
 a complete OCC implementation.
+
+
+### Private repository notebook access
+
+The three included notebooks use a private-repository checkout helper. In
+Colab, create a Secret named `GITHUB_TOKEN` with read-only Contents access;
+in local Jupyter, enter the read-only token through a hidden prompt. It is sent
+to Git as a temporary environment header, not embedded in a clone URL or
+notebook output. The zero-to-build notebook is for CPU/meta audits; use the
+guarded compact Colab notebook for optional TPU training.

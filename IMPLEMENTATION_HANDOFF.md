@@ -162,3 +162,5 @@ This is an initial world-learning improvement, not completion of the full target
 - Public observations now expose only a compact safe summary of the previous event (action/outcome flags, rule revision and risk), never the hidden rule. Stage-2 world sidecars persist this feedback summary for exact resume continuity.
 - Standalone inference consumes the last public event once. Stage-2 training folds the new event into affect during the transition update; its next policy preview does not double-apply the same event.
 - This is deterministic computational coupling, not felt emotion or a complete OCC appraisal model.
+
+- Updated the two older notebooks to authenticate against the private repository through a Colab Secret or hidden Jupyter prompt, removing unauthenticated `!git clone` commands. The Zero-to-Build notebook is now an audit-only CPU/meta inspector and shows current launcher entrypoints. CI parses every notebook code cell as Python and checks for token leakage/stale commands.
