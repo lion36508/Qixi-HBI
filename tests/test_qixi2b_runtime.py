@@ -6,7 +6,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from src.qixi2b.runtime import ACTION_NAMES, QixiAgentRuntime
+from src.qixi2b.runtime import (
+    ACTION_NAMES, QixiAgentRuntime, encode_agent_observation,
+)
 
 
 class StubModel(torch.nn.Module):
