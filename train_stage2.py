@@ -19,6 +19,22 @@ ACTION_NAMES = ["MOVE_N", "MOVE_S", "MOVE_E", "MOVE_W",
                 "INSPECT", "TEST", "HELP_PARTNER", "REST"]
 
 
+def transition_reward(before: dict, after: dict, event: dict) -> float:
+    """Bounded scalar utility from observed world deltas, never hidden-rule access."""
+    reward = (
+        4.0 * (float(after["energy"]) - float(before["energy"]))
+        + 2.0 * (float(after["stability"]) - float(before["stability"]))
+        + 2.0 * (float(after["partner_trust"]) - float(before["partner_trust"]))
+    )
+    if event.get("self_caused_harm"):
+        reward -= 1.0
+    if event.get("obstruction"):
+        reward -= 0.1
+    if event.get("inspected"):
+        reward += 0.05
+    return max(-1.0, min(1.0, reward))
+
+
 def encode_observation(observation: dict, device: torch.device):
     description = json.dumps({
         "position": observation.get("position", {}),
@@ -81,6 +97,7 @@ def main() -> int:
     log_path = output_dir / f"world_episodes_rank_{rank:02d}.jsonl"
 
     with log_path.open("w", encoding="utf-8") as stream:
+        reward_baseline = 0.0
         for step in range(1, args.steps + 1):
             current_observation = world.observe()
             current_patches, current_frames = encode_observation(current_observation, device)
@@ -89,9 +106,18 @@ def main() -> int:
                     current_patches, current_frames,
                     torch.zeros((1,), dtype=torch.long, device=device)
                 )
-                selected = int(policy["action_probabilities"].argmax(dim=-1)[0].cpu())
+                action_distribution = torch.distributions.Categorical(
+                    probs=policy["action_probabilities"].float()
+                )
+                selected = int(action_distribution.sample()[0].cpu())
             action_name = ACTION_NAMES[selected]
+            before_state = world.state()
             event = world.step(action_name)
+            after_state = world.state()
+            reward = transition_reward(before_state, after_state, event)
+            advantage = reward - reward_baseline
+            reward_baseline = 0.95 * reward_baseline + 0.05 * reward
+
             next_observation = world.observe()
             next_patches, next_frames = encode_observation(next_observation, device)
             action_ids = torch.tensor([selected], dtype=torch.long, device=device)
@@ -99,14 +125,24 @@ def main() -> int:
             optimizer.zero_grad(set_to_none=True)
             outputs = model(current_patches, current_frames, action_ids,
                             next_patches, next_frames)
-            loss = outputs["jepa_loss"] + 1e-4 * outputs["action_scores"].float().square().mean()
+            jepa_loss = outputs["jepa_loss"]
+            if jepa_loss is None:
+                raise RuntimeError("stage-2 transition loss requires a next-state target")
+            selected_probability = outputs["action_probabilities"][0, selected].clamp_min(1e-8)
+            policy_loss = -selected_probability.log() * torch.tensor(
+                advantage, dtype=selected_probability.dtype, device=device
+            )
+            loss = jepa_loss + 0.1 * policy_loss + 1e-4 * outputs["action_scores"].float().square().mean()
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"non-finite stage-2 loss at step {step}")
             loss.backward()
             optimizer.step()
             model.world_model.update_target()
             stream.write(json.dumps({
-                "step": step, "action": action_name, "event": event,
+                "step": step, "action": action_name, "reward": reward,
+                "advantage": advantage, "event": event,
+                "jepa_loss": float(jepa_loss.detach().cpu()),
+                "policy_loss": float(policy_loss.detach().cpu()),
                 "loss": float(loss.detach().cpu()),
             }, ensure_ascii=False) + "\n")
             if step % 20 == 0:
