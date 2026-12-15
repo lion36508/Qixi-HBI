@@ -26,6 +26,19 @@ parameter_budget:
   planner_affect: 120000000
   total: 2000000000
 
+thought_control:
+  min_ticks: 1
+  max_ticks: 16
+  certainty_target: 0.75
+  halting_note: "Per-sample latent state stops updating once certainty reaches the target; shared loop exits when all samples halt."
+
+planner:
+  action_score: negative_expected_free_energy
+  efe_components: [risk, ambiguity, epistemic_value, preference]
+  affect_channels: [stress, fear, anger, guilt_self_repair, sadness, coupled_bond, benign_humor]
+  affect_dynamics: deterministic_ou_decay
+  memory_note: "EFE components are learned latent heads; environment-grounded calibration remains a training/evaluation task."
+
 memory:
   working_slots: 8
   fast_weights_shape: [2048, 2048]
