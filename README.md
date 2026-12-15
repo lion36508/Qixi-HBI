@@ -26,7 +26,7 @@ Use Python 3.10 or newer.
 ~~~bash
 python run_full_brain.py
 ~~~
-Writes a snapshot, experience log and SQLite store under artifacts/qixi_brain_v1/.
+Writes a snapshot, experience log and SQLite store under artifacts/qixi_brain_v1/. Restore it in Python with QixiBrain.load_snapshot("artifacts/qixi_brain_v1").
 
 ### All seven benchmarks
 ~~~bash

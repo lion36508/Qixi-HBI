@@ -672,7 +672,6 @@ class QixiBrain:
             "negative_locks": sorted([list(v) for v in self.affect.negative_locks]),
             "memory_stats": self.memory.stats(),
         }
-        (folder / "brain_snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
         snapshot["open_questions"] = list(self.thought.open_questions)
         snapshot["thought_ticks"] = self.thought.last_ticks
         snapshot["repair_plan"] = self.affect.repair_plan
