@@ -10,9 +10,15 @@ from torch.nn import functional as F
 
 
 def ternary_ste(weight: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    """Ternary {-1,0,+1} forward values with an identity straight-through gradient."""
+    """Scale-preserving ternary {-scale,0,+scale} values with identity STE gradient.
+
+    The per-tensor mean-absolute scale is applied after symbol quantization.
+    Omitting it turns small randomly initialized dense weights into unit
+    magnitude weights and can make deep residual stacks numerically unstable.
+    """
     scale = weight.detach().abs().mean().clamp_min(eps)
-    quantized = torch.round(weight / scale).clamp(-1.0, 1.0)
+    symbols = torch.round(weight / scale).clamp(-1.0, 1.0)
+    quantized = symbols * scale
     return weight + (quantized - weight).detach()
 
 

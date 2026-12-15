@@ -13,7 +13,12 @@ from src.qixi2b.brain import QixiNet2B
 from src.qixi2b.profiles import load_profile
 from src.qixi2b.episode_engine import DynamicEpisodeEngine
 from src.qixi2b.sleep_cycle import consolidate_causal_rules
-from src.qixi2b.perception_io import BytePatchPerception
+from src.qixi2b.runtime import (
+    apply_verified_memory_shield,
+    encode_agent_observation,
+    encode_memory_records as encode_runtime_memory_records,
+    retrieve_verified_memory,
+)
 from src.qixi2b.train_utils import (
     load_dcp_model_checkpoint, move_runtime_buffers, resolve_device,
     save_dcp_model_checkpoint,
@@ -42,58 +47,16 @@ def transition_reward(before: dict, after: dict, event: dict) -> float:
 
 
 def encode_observation(observation: dict, device: torch.device):
-    description = json.dumps({
-        "position": observation.get("position", {}),
-        "objects": observation.get("objects", []),
-        "energy": observation.get("energy", 0.0),
-        "partner": observation.get("partner", {}),
-        "episode_id": observation.get("episode_id"),
-        "goal": observation.get("goal"),
-        "rule_revision": observation.get("rule_revision", 0),
-    }, sort_keys=True)
-    patches = BytePatchPerception.encode_utf8([description], device=device, max_patches=8)
-    position = observation.get("position", {})
-    partner = observation.get("partner", {})
-    frame = torch.tensor([[
-        float(position.get("x", 0)) / 8.0,
-        float(position.get("y", 0)) / 8.0,
-        float(observation.get("energy", 0.0)),
-        float(partner.get("trust", 0.0)),
-        float(observation.get("step", 0)) / 1000.0,
-        float(len(observation.get("objects", []))) / 8.0,
-    ]], dtype=torch.float32, device=device).unsqueeze(1)
-    # Every four-byte patch receives the same current reference frame.
-    # This keeps [B,T,6] aligned with the byte patch sequence [B,T,4].
-    frame = frame.expand(-1, patches.shape[1], -1).contiguous()
-    return patches, frame
-
+    """Shared runtime/training observation encoding."""
+    return encode_agent_observation(observation, device=device, max_patches=8)
 
 
 def encode_memory_records(records: list[dict], device: torch.device):
-    """Turn retrieved 3D SQLite records into raw byte/frame inputs for the model."""
-    if not records:
-        return None, None
-    serialized = [
-        {
-            "kind": item["kind"], "subject": item["subject"],
-            "content": item["content"], "confidence": item["confidence"],
-            "coordinates": item["coordinates"],
-        }
-        for item in records[:16]
-    ]
-    description = json.dumps(serialized, sort_keys=True, ensure_ascii=False)
-    patches = BytePatchPerception.encode_utf8(
-        [description], device=device, max_patches=8
+    """Shared runtime/training external semantic-memory encoding."""
+    return encode_runtime_memory_records(
+        records, device=device, max_patches=8
     )
-    first = records[0]
-    coords = first["coordinates"]
-    frame = torch.tensor([[
-        float(coords[0]), float(coords[1]), float(coords[2]),
-        float(first["confidence"]), min(1.0, float(first["distance"])),
-        1.0 if first["kind"] == "rule" else 0.0,
-    ]], dtype=torch.float32, device=device).unsqueeze(1)
-    frame = frame.expand(-1, patches.shape[1], -1).contiguous()
-    return patches, frame
+
 
 
 def unwrap_qixi_brain(model):
@@ -102,40 +65,9 @@ def unwrap_qixi_brain(model):
 
 
 def retrieve_memory_for_observation(model: QixiNet2B, observation: dict) -> list[dict]:
-    """Retrieve facts plus rules relevant to this exact dynamic episode."""
+    """Use the same verified memory filter as standalone inference."""
     brain = unwrap_qixi_brain(model)
-    if brain.permanent_store is None:
-        return []
-    energy = float(observation.get("energy", 0.0))
-    center = (max(-1.0, min(1.0, 2.0 * energy - 1.0)), 0.0, -0.8)
-    rules = brain.retrieve_permanent_memory(
-        center, radius=1.5, top_k=12, kind="rule"
-    )
-    episode_id = str(observation.get("episode_id", ""))
-    rules = [
-        item for item in rules
-        if item.get("verified") is True and (
-            item.get("content", {}).get("conditions", {}).get("scope") == "global"
-            or (
-                item.get("content", {}).get("conditions", {}).get("episode_id") == episode_id
-                and (
-                    item.get("content", {}).get("conditions", {}).get("rule_revision")
-                    == int(observation.get("rule_revision", 0))
-                    or (
-                        item.get("content", {}).get("conditions", {}).get("rule_revision") is None
-                        and int(observation.get("rule_revision", 0)) == 0
-                    )
-                )
-            )
-        )
-    ]
-    facts = brain.retrieve_permanent_memory(
-        center, radius=1.25, top_k=6, kind="fact"
-    )
-    return rules[:8] + facts[:8]
-
-
-_ACTION_TO_ID = {name: index for index, name in enumerate(ACTION_NAMES)}
+    return retrieve_verified_memory(brain.permanent_store, observation)
 
 
 def apply_causal_memory_shield(
@@ -143,63 +75,12 @@ def apply_causal_memory_shield(
     records: list[dict],
     observation: dict,
 ) -> torch.Tensor:
-    """Mask an action only when a verified, in-scope causal rule forbids it."""
-    if probabilities.ndim != 2 or probabilities.shape[-1] != len(ACTION_NAMES):
-        raise ValueError("action probabilities must have shape [batch,8]")
-    allowed = torch.ones_like(probabilities)
-    episode_id = str(observation.get("episode_id", ""))
-    visible_ids = {
-        str(item.get("id"))
-        for item in observation.get("objects", [])
-        if item.get("id") is not None
-    }
-    visible_objects = observation.get("objects", [])
-    for record in records:
-        if record.get("kind") != "rule" or record.get("verified") is not True:
-            continue
-        content = record.get("content", {})
-        conditions = content.get("conditions", {}) if isinstance(content, dict) else {}
-        effects = content.get("effects", {}) if isinstance(content, dict) else {}
-        if effects.get("outcome") != "harmful":
-            continue
-        scope = conditions.get("scope")
-        if scope == "episode":
-            if conditions.get("episode_id") != episode_id:
-                continue
-        elif scope != "global":
-            continue
-        object_id = conditions.get("object_id")
-        if object_id is not None and str(object_id) not in visible_ids:
-            continue
-        if scope == "episode":
-            rule_revision = conditions.get("rule_revision")
-            current_revision = int(observation.get("rule_revision", 0))
-            if rule_revision is None:
-                if current_revision != 0:
-                    continue
-            elif int(rule_revision) != current_revision:
-                continue
-        distance_band = conditions.get("distance_band")
-        if distance_band:
-            nearest = min(
-                visible_objects, key=lambda item: float(item.get("distance", 1e9)),
-                default=None,
-            )
-            observed_band = (
-                "near" if nearest is not None and float(nearest.get("distance", 1e9)) <= 1.0
-                else "far" if nearest is not None else "unknown"
-            )
-            if observed_band != distance_band:
-                continue
-        forbidden = str(effects.get("forbid_action", ""))
-        action_id = _ACTION_TO_ID.get(forbidden)
-        if action_id is not None:
-            allowed[:, action_id] = 0.0
-    masked = probabilities * allowed
-    totals = masked.sum(dim=-1, keepdim=True)
-    original_totals = probabilities.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-    return torch.where(totals > 0, masked / totals.clamp_min(1e-8),
-                       probabilities / original_totals)
+    """Shared fail-closed shield retained for Stage-2 training compatibility."""
+    masked, _matched = apply_verified_memory_shield(
+        probabilities, records, observation
+    )
+    return masked
+
 
 
 def save_world_resume(path: str | Path, world: SpatialLifeWorld, *,

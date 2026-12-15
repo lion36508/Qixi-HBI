@@ -135,6 +135,32 @@ def _in_scope_rule(
     return int(recorded_revision) == revision
 
 
+def retrieve_verified_memory(
+    store,
+    observation: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Fetch only digest-verified, in-scope rules and verified facts."""
+    if store is None:
+        return []
+    energy = float(observation.get("energy", 0.0))
+    center = (max(-1.0, min(1.0, 2.0 * energy - 1.0)), 0.0, -0.8)
+    rules = store.query_3d_neighborhood(
+        center, radius=1.5, top_k=12, kind="rule"
+    )
+    rules = [
+        item for item in rules
+        if _in_scope_rule(item, observation)
+    ]
+    facts = store.query_3d_neighborhood(
+        center, radius=1.25, top_k=6, kind="fact"
+    )
+    facts = [
+        item for item in facts
+        if item.get("kind") == "fact" and item.get("verified") is True
+    ]
+    return rules[:8] + facts[:8]
+
+
 def apply_verified_memory_shield(
     probabilities: torch.Tensor,
     records: list[dict[str, Any]],
@@ -297,26 +323,7 @@ class QixiAgentRuntime:
         self.affect_state = restored
 
     def _retrieve(self, observation: dict[str, Any]) -> list[dict[str, Any]]:
-        store = self.memory_store
-        if store is None:
-            return []
-        energy = float(observation.get("energy", 0.0))
-        center = (max(-1.0, min(1.0, 2.0 * energy - 1.0)), 0.0, -0.8)
-        rules = store.query_3d_neighborhood(
-            center, radius=1.5, top_k=12, kind="rule"
-        )
-        rules = [
-            item for item in rules
-            if _in_scope_rule(item, observation)
-        ]
-        facts = store.query_3d_neighborhood(
-            center, radius=1.25, top_k=6, kind="fact"
-        )
-        facts = [
-            item for item in facts
-            if item.get("kind") == "fact" and item.get("verified") is True
-        ]
-        return rules[:8] + facts[:8]
+        return retrieve_verified_memory(self.memory_store, observation)
 
     def step(
         self,

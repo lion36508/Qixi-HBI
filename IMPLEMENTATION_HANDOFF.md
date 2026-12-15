@@ -139,3 +139,4 @@ This is an initial world-learning improvement, not completion of the full target
 - The runtime returns a decision plus diagnostics. It never calls the environment's `step()` and does not claim a trained checkpoint exists.
 - The host can persist/recover affect with `get_state()` / `load_state()` and reset affect per episode with `reset_episode()`.
 - Runtime tests use a small deterministic stub model to validate the API, memory shielding, allowlists and recurrent state; they do not validate trained task performance.
+- Corrected the ternary STE to use per-tensor-scaled `{-s,0,+s}` forward values. The scale is retained so small initialized weights are not replaced by unit-magnitude matrices; the straight-through gradient remains identity. Added exact forward-level/gradient and finite residual-MLP tests.

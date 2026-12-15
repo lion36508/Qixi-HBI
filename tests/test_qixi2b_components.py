@@ -14,12 +14,27 @@ from src.qixi2b.world_jepa import WorldJEPA
 from train_stage2 import encode_observation
 
 
-def test_ternary_ste_values_and_gradient():
+def test_ternary_ste_preserves_scale_and_identity_gradient():
     weight = torch.tensor([[-2.0, -0.1, 0.0, 0.2, 3.0]], requires_grad=True)
     result = ternary_ste(weight)
-    assert set(result.detach().flatten().tolist()).issubset({-1.0, 0.0, 1.0})
+    scale = weight.detach().abs().mean()
+    expected = torch.tensor([[-scale.item(), 0.0, 0.0, 0.0, scale.item()]])
+    assert torch.allclose(result.detach(), expected)
+    allowed_levels = torch.tensor([-scale.item(), 0.0, scale.item()])
+    assert all(
+        torch.isclose(value, allowed_levels, atol=1e-7, rtol=1e-6).any()
+        for value in result.detach().flatten()
+    )
     result.sum().backward()
     assert torch.equal(weight.grad, torch.ones_like(weight))
+
+
+def test_scaled_ternary_budgeted_mlp_stays_finite_on_random_inputs():
+    module = BudgetedMLP(d_model=32, target_params=10_003, depth=4)
+    inputs = torch.randn(2, 3, 32)
+    output = module(inputs)
+    assert torch.isfinite(output).all()
+    assert output.abs().max() < 100.0
 
 
 def test_surrogate_spike_forward_and_gradient():

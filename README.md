@@ -273,8 +273,10 @@ print(decision["action"], decision["action_probabilities"])
 `world.step()` or mutate the environment. Call `agent.reset_episode()` to
 clear recurrent affect at an episode boundary. `agent.get_state()` and
 `agent.load_state()` let the host application persist/recover affect state.
-The model must contain trained or otherwise intentionally initialized weights;
-a meta-device audit is not a usable runtime checkpoint.
+Stage-2 training uses the same observation encoder, verified memory retriever
+and fail-closed action shield as this runtime. The model must contain trained
+or otherwise intentionally initialized weights; a meta-device audit is not a
+usable runtime checkpoint.
 
 ### External 3D semantic memory and honest prototype limits
 
@@ -341,3 +343,12 @@ torch.tpu.distributed.set_tpu_launch_env() before delegating to
 torch.distributed.run. Plain torchrun alone does not configure TPU slice
 topology/worker environment. See the current PyTorch TorchTPU and Hugging Face
 TPU launch documentation linked in REFERENCES.md.
+
+
+### Ternary operator numerical note
+
+The PyTorch STE quantizer uses ternary symbols multiplied by each tensor's
+mean-absolute scale (`{-s,0,+s})), rather than replacing every quantized
+non-zero weight with unit magnitude. This preserves initialization scale while
+retaining an identity straight-through gradient. Operations remain dense
+PyTorch kernels; this is not a sparse-kernel or speedup claim.

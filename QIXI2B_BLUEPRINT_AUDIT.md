@@ -11,7 +11,7 @@
 |---|---|---|
 | Common latent width 2048 and 256-byte input | `2b.yaml`, `perception_io.py` | Implemented as a byte-patch prototype; not a complete language tokenizer/decoder |
 | Exact 2,000,000,000 parameter budget | `brain.py`, `verify_2b.py` | Meta-device count/shape audit; does not allocate or train all weights |
-| Ternary STE projections and surrogate LIF | `ops_3d_lowbit.py`, `thought_core.py` | Implemented with dense PyTorch kernels; no zero-multiply or speedup claim |
+| Scale-preserving ternary STE projections and surrogate LIF | `ops_3d_lowbit.py`, `thought_core.py` | Per-tensor scaled {-s,0,+s} forward values with identity STE gradient; dense PyTorch kernels, no zero-multiply or speedup claim |
 | 24 cortical stages, 8×8×8 voxels, 4 channels | `thought_core.py` | Shape and recurrent lattice implemented; stages process sequence positions as ticks |
 | 666 shortcut links per voxel stage | `thought_core.py` | Deterministic fixed routing; sparse routing does not make the residual refiner sparse |
 | Online/EMA JEPA-style predictor | `world_jepa.py`, `train_stage1.py`, `train_stage2.py`, tests | Online/frozen target and EMA updater exist; both optimizer loops call it each step, with a regression test for gradient-free target and exact EMA update |

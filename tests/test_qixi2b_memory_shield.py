@@ -117,3 +117,25 @@ def test_global_rule_is_revision_independent():
     result = apply_causal_memory_shield(probabilities, records, observation)
     assert result[0, 7].item() == 0.0
     assert result.sum().item() == pytest.approx(1.0)
+
+
+def test_stage2_training_shield_fails_closed_to_rest_when_all_other_actions_are_blocked():
+    from train_stage2 import ACTION_NAMES, apply_causal_memory_shield
+
+    probabilities = torch.full((1, 8), 1.0 / 8.0)
+    records = []
+    for name in ACTION_NAMES[:-1]:
+        records.append({
+            "kind": "rule",
+            "verified": True,
+            "content": {
+                "conditions": {"scope": "global"},
+                "effects": {"outcome": "harmful", "forbid_action": name},
+            },
+        })
+    result = apply_causal_memory_shield(
+        probabilities, records,
+        {"episode_id": "episode-1", "rule_revision": 9, "objects": []},
+    )
+    assert result[0, ACTION_NAMES.index("REST")].item() == 1.0
+    assert result.sum().item() == pytest.approx(1.0)

@@ -93,9 +93,11 @@ can reconstruct an approximate FP32/BF16 state dict. It is not entropy-coded
 The thought-core budget contains a large dense residual refiner MLP in addition
 to the 24 small 3D cortical stages. The lattice's local and long-range edges
 are sparse, but the overall 1.15B thought-core parameter set is not 95% sparse.
-Ternary STE quantization constrains forward weight values to {-1,0,+1}, but
-ordinary dense PyTorch operators are still used in training; no zero-multiply
-hardware speedup or measured battery saving is claimed.
+Ternary STE quantization constrains forward weight values to per-tensor-scaled
+{-s,0,+s}; the scale is retained to preserve initialization magnitude while
+using an identity straight-through gradient. Ordinary dense PyTorch operators
+are still used in training; no zero-multiply hardware speedup or measured
+battery saving is claimed.
 
 The optional SQLite semantic memory stores external records with SHA-256
 checks and 3D coordinates. Stage 2 queries the database in host Python on each
