@@ -69,6 +69,25 @@ def move_runtime_buffers(model, device: torch.device):
     return model
 
 
+def zero_transient_memory_snapshot(model_state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Return a checkpoint view with episode-local memory buffers erased.
+
+    Keep the live in-process buffers untouched so they remain available until
+    Sleep. Checkpoints and exported states must not become a durable fact store.
+    """
+    transient_suffixes = (
+        "memory.working_slots",
+        "memory.fast_state",
+        "memory.write_cursor",
+    )
+    snapshot = dict(model_state)
+    for name, value in model_state.items():
+        canonical_name = str(name).replace("_fsdp_wrapped_module.", "")
+        if canonical_name.endswith(transient_suffixes):
+            snapshot[name] = torch.zeros_like(value)
+    return snapshot
+
+
 def save_dcp_model_checkpoint(model, output: str | Path, step: int,
                               optimizer: torch.optim.Optimizer | None = None) -> Path:
     """Save canonical FSDP2 model and optional optimizer state via PyTorch DCP."""
@@ -83,8 +102,9 @@ def save_dcp_model_checkpoint(model, output: str | Path, step: int,
     destination.mkdir(parents=True, exist_ok=True)
     checkpoint_path = destination / f"step-{int(step):08d}"
     options = StateDictOptions(full_state_dict=False, cpu_offload=False)
+    model_state = get_model_state_dict(model, options=options)
     state = {
-        "model": get_model_state_dict(model, options=options),
+        "model": zero_transient_memory_snapshot(model_state),
         "step": torch.tensor(int(step), dtype=torch.int64),
     }
     if optimizer is not None:

@@ -209,3 +209,12 @@ This is an initial world-learning improvement, not completion of the full target
 - Added a shared event-to-appraisal projection used by Stage-2 training and standalone inference: harm, prosocial, success and obstruction.
 - The seven-channel affect dynamics now couple success and obstruction to stress/fear/anger/sadness/benign-humor channels with bounded tanh updates; untouched channels preserve their previous values.
 - The seven-channel shape and exact module parameter budgets are unchanged. These are deterministic computational appraisals, not felt emotions or a validated OCC implementation.
+
+
+## 2026-12-15 — Episode-local fast-memory lifecycle
+
+- Added an explicit transient-memory clear operation for FP32 fast weights, working slots and their cursor.
+- Stage-2 now clears these buffers after each episode's SQLite Sleep consolidation and after loading any checkpoint, so a resumed run does not silently restore episode facts from a prior run.
+- DCP saves a zeroed snapshot of the three transient buffers while leaving the live in-process buffers unchanged. Their state-dict keys remain present for checkpoint schema compatibility.
+- Added regression coverage for clearing, snapshot isolation, FSDP-wrapped state keys and a one-rank DCP round-trip.
+- Symbolic rule promotion remains based on repeated, context-matched observed interventions in SQLite; it is not a direct decoding of the FP32 fast-weight matrix and is not formal causal identification.

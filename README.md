@@ -291,7 +291,13 @@ identifiers and record subjects from the neural-memory payload, then converts
 the remaining semantic content into byte patches and reference frames. IDs stay
 on the host for SQLite lookup and action shielding; they are not learner tokens.
 Each worker has a separate SQLite file to avoid
-concurrent local-file writes. The database is not included in the neural state_dict.
+concurrent local-file writes. The database is not included in the neural state_dict. FP32 fast weights,
+working slots and their cursor are episode-local runtime memory: Sleep clears
+them at each episode boundary. DCP checkpoints retain the buffer schema for
+backwards compatibility but write zeros for these three fields; resuming a run
+starts with empty transient memory rather than restoring episode facts. The
+checkpoint writer zeroes a snapshot, not the live buffers, so an uninterrupted
+episode can still use its fast memory until Sleep.
 
 After all Stage-2 workers have stopped, merge their rank-local semantic stores
 into one lossless SQLite database (the command verifies every source digest,
@@ -326,6 +332,8 @@ This is a research assembly, not an optimized neuromorphic implementation:
   database query in host Python before the forward pass and passes the retrieved
   byte/frame context into the model. The SQLite query itself is not part of a
   compiled TPU graph.
+- Episode-local FP32 fast weights and working slots are cleared after Sleep and
+  serialized as zero-valued recovery buffers, not preserved as long-term facts.
 - FisherConsolidator uses CPU BF16 anchors and a per-tensor Fisher scalar.
   This is a memory-bounded EWC approximation, not a full diagonal Fisher matrix.
 

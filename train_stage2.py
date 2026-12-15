@@ -370,6 +370,10 @@ def main() -> int:
         0 if checkpoint_path is None
         else load_dcp_model_checkpoint(model, checkpoint_path, optimizer)
     )
+    # Checkpoints are recovery points, not persistent fast-memory archives.
+    # Clear legacy non-zero memory buffers immediately after any resume.
+    if start_step > 0:
+        unwrap_qixi_brain(model).memory.clear_transient()
     # Keep the stage-two learning-rate override while restoring Adam moments.
     for group in optimizer.param_groups:
         group["lr"] = args.learning_rate
@@ -566,6 +570,10 @@ def main() -> int:
                     "episode_id": world.episode_id,
                     **sleep_summary,
                 }, ensure_ascii=False) + "\n")
+                # The repeated intervention evidence has now been offered to
+                # Sleep/SQLite; discard episode-local FP32 fast weights before
+                # introducing the next hidden-rule episode.
+                brain.memory.clear_transient()
                 world = episode_engine.next_episode()
                 reward_baseline = 0.0
                 affect_state = torch.zeros((1, 7), dtype=torch.float32, device=device)

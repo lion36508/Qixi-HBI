@@ -153,16 +153,26 @@ def test_cortical_functional_zones_and_memory_face_injection():
     assert firing[..., :6].sum() == 0
 
 
-def test_fast_memory_runtime_buffers_are_checkpointed():
+def test_fast_memory_runtime_buffers_remain_local_and_can_be_cleared():
     from src.qixi2b.memory_3layer import ThreeLayerMemory
 
     memory = ThreeLayerMemory(d_model=32, budget=10_000, fast_budget=6_000,
                               working_slots=2)
     state = memory.state_dict()
+    # Keep these names in state_dict for backwards-compatible DCP schema,
+    # but the checkpoint writer replaces their values with zeros.
     assert "working_slots" in state
     assert "fast_state" in state
     assert "write_cursor" in state
     assert state["fast_state"].dtype == torch.float32
+
+    memory.fast_state.fill_(0.75)
+    memory.working_slots.fill_(1.0)
+    memory.write_cursor.fill_(9)
+    memory.clear_transient()
+    assert torch.count_nonzero(memory.fast_state).item() == 0
+    assert torch.count_nonzero(memory.working_slots).item() == 0
+    assert memory.write_cursor.item() == 0
 
 
 def test_ema_target_changes_only_via_configured_ema_update():
@@ -248,3 +258,36 @@ def test_cortical_activation_checkpointing_backward_matches_eager_reference():
     assert torch.isfinite(x1.grad).all()
     assert torch.isfinite(x2.grad).all()
     assert torch.allclose(x1.grad, x2.grad, atol=1e-5, rtol=1e-4)
+
+
+
+def test_checkpoint_snapshot_zeroes_only_transient_memory_buffers():
+    from src.qixi2b.train_utils import zero_transient_memory_snapshot
+
+    original = {
+        "perception.weight": torch.full((2, 2), 3.0),
+        "memory.fast_state": torch.full((2, 2), 0.75),
+        "memory.working_slots": torch.full((2, 2), 0.5),
+        "memory.write_cursor": torch.tensor(7),
+    }
+    snapshot = zero_transient_memory_snapshot(original)
+
+    assert torch.equal(snapshot["perception.weight"], original["perception.weight"])
+    assert torch.count_nonzero(snapshot["memory.fast_state"]).item() == 0
+    assert torch.count_nonzero(snapshot["memory.working_slots"]).item() == 0
+    assert snapshot["memory.write_cursor"].item() == 0
+    # The live buffers remain available during the current episode.
+    assert torch.all(original["memory.fast_state"] == 0.75)
+    assert torch.all(original["memory.working_slots"] == 0.5)
+    assert original["memory.write_cursor"].item() == 7
+
+
+def test_checkpoint_snapshot_handles_fsdp_wrapped_memory_keys():
+    from src.qixi2b.train_utils import zero_transient_memory_snapshot
+
+    value = torch.ones(4)
+    snapshot = zero_transient_memory_snapshot({
+        "_fsdp_wrapped_module.memory.fast_state": value,
+    })
+    assert torch.count_nonzero(snapshot["_fsdp_wrapped_module.memory.fast_state"]).item() == 0
+    assert torch.all(value == 1.0)

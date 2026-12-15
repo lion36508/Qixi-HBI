@@ -72,3 +72,10 @@ class ThreeLayerMemory(nn.Module):
     @torch.no_grad()
     def clear_working(self) -> None:
         self.working_slots.zero_()
+
+    @torch.no_grad()
+    def clear_transient(self) -> None:
+        """Erase episode-local fast weights and working slots after Sleep."""
+        self.working_slots.zero_()
+        self.fast_state.zero_()
+        self.write_cursor.zero_()
