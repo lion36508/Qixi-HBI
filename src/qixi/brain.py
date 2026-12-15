@@ -306,12 +306,17 @@ class MemoryController:
                VALUES(?,?,?,?,?,?,?,?,?)""",
             (str(subject), str(predicate), self._json(value), score,
              self._hash(payload), time.time(), stake, certainty, domain))
-        self.connection.execute(
+        deleted = self.connection.execute(
             "DELETE FROM facts WHERE id NOT IN (SELECT id FROM facts ORDER BY confidence DESC,id DESC LIMIT ?)",
             (self.max_facts,))
         self.connection.commit()
         fact_id = int(cur.lastrowid)
-        self._rebuild_graph()
+        if deleted.rowcount:
+            self._rebuild_graph()
+        else:
+            self._graph_add(f"fact:{fact_id}", label=str(subject), mx=stake, my=certainty,
+                            mz=domain, record_type="fact",
+                            content={"predicate": str(predicate), "value": value})
         return fact_id
 
     def update_fact(self, fact_id: int, value: Any, confidence: float | None = None) -> bool:
@@ -354,12 +359,17 @@ class MemoryController:
             (str(action), self._json(conditions), self._json(effects), score,
              max(1, int(evidence_count)), self._hash(payload), time.time(),
              stake, certainty, domain))
-        self.connection.execute(
+        deleted = self.connection.execute(
             "DELETE FROM rules WHERE id NOT IN (SELECT id FROM rules ORDER BY confidence DESC,evidence_count DESC,id DESC LIMIT ?)",
             (self.max_rules,))
         self.connection.commit()
         rule_id = int(cur.lastrowid)
-        self._rebuild_graph()
+        if deleted.rowcount:
+            self._rebuild_graph()
+        else:
+            self._graph_add(f"rule:{rule_id}", label=str(action), mx=stake, my=certainty,
+                            mz=domain, record_type="rule",
+                            content={"conditions": conditions, "effects": effects})
         return rule_id
 
     def read_facts(self, query: str | None = None, limit: int = 100) -> list[dict[str, Any]]:

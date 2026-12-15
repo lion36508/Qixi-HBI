@@ -46,6 +46,9 @@ class CorticalCube3D:
         self.shortcut_fraction = float(shortcut_fraction)
         self.threshold = float(threshold)
         self.beta = float(beta)
+        # Channel normalization prevents runaway recurrent amplification.
+        self.local_gain = 1.0 / max(1, self.channels)
+        self.shortcut_gain = 1.0 / max(1, self.channels)
         self.seed = int(seed)
         self.backend_requested = str(backend).lower()
         if self.backend_requested not in {"numpy", "torch", "auto"}:
@@ -308,7 +311,7 @@ class CorticalCube3D:
                            1 + dz:1 + dz + z_size]
             kernel = self.ternary_weights[:, :, dx + 1, dy + 1, dz + 1]
             output += np.einsum("bcxyz,oc->boxyz", block, kernel, optimize=True)
-        return output
+        return output * self.local_gain
 
     def _numpy_white_matter(self, spikes: np.ndarray) -> np.ndarray:
         if not np.any(spikes) or len(self.src_idx) == 0:
@@ -326,7 +329,7 @@ class CorticalCube3D:
         if negative.any():
             indices = (batch_ids, channel_ids, self.dst_idx[negative][None, None, :])
             np.add.at(output, indices, -flat[:, :, self.src_idx[negative]])
-        return output.reshape((batch, self.channels, *self.shape))
+        return output.reshape((batch, self.channels, *self.shape)) * self.shortcut_gain
 
     def step(self, inputs: np.ndarray | Any | None = None) -> dict[str, Any]:
         if inputs is None:
@@ -338,13 +341,25 @@ class CorticalCube3D:
             if current.shape[1:] != (self.channels, *self.shape):
                 raise ValueError(f"input must have shape (B,{self.channels},{self.shape})")
 
+        if self.backend == "numpy" and not np.any(current) and not np.any(self.spikes):
+            if np.any(self.membrane):
+                self.membrane *= self.beta
+                if float(np.max(np.abs(self.membrane))) < 1e-6:
+                    self.membrane.fill(0.0)
+            self.tick_count += 1
+            self.last_active_columns = 0
+            self.last_active_spike_pct = 0.0
+            self.last_local_ops = 0
+            self.last_shortcut_ops = 0
+            return self.telemetry()
+
         if self.backend == "torch":
             torch = self._torch
             value = torch.as_tensor(current, dtype=torch.float32)
             if value.shape[0] != 1:
                 raise ValueError("torch backend currently supports batch size 1")
             weights = self.ternary_ste_weights()
-            local = self._torch_functional.conv3d(self._torch_spikes, weights, padding=1)
+            local = self._torch_functional.conv3d(self._torch_spikes, weights, padding=1) * self.local_gain
             flat = self._torch_spikes.flatten(2)
             src = torch.as_tensor(self.src_idx, dtype=torch.long)
             dst = torch.as_tensor(self.dst_idx, dtype=torch.long)
@@ -355,7 +370,7 @@ class CorticalCube3D:
                                              torch.zeros_like(gathered)))
             scatter_index = dst.view(1, 1, -1).expand(1, self.channels, -1)
             shortcut_flat = torch.zeros_like(flat).scatter_add(2, scatter_index, signed)
-            shortcut = shortcut_flat.reshape((1, self.channels, *self.shape))
+            shortcut = shortcut_flat.reshape((1, self.channels, *self.shape)) * self.shortcut_gain
             self._torch_membrane = self.beta * self._torch_membrane + value + local + shortcut
             fired = self._torch_membrane.abs() >= self.threshold
             self._torch_spikes = torch.where(fired, torch.sign(self._torch_membrane),
@@ -407,6 +422,8 @@ class CorticalCube3D:
             "dense_fp32_weight_bytes": self.dense_baseline_weight_bytes,
             "local_channel_ops_per_tick_upper_bound": self.last_local_ops,
             "white_matter_channel_ops_per_tick_upper_bound": self.last_shortcut_ops,
+            "local_message_gain": self.local_gain,
+            "white_matter_message_gain": self.shortcut_gain,
             "torch_ste_available": self.backend == "torch",
         }
 
