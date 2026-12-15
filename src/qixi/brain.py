@@ -16,6 +16,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Iterable
 from .world import SpatialLifeWorld
+from .cortical_cube_3d import CorticalCube3D
 
 
 # Part 1 — Spatial / sensorimotor perception
@@ -209,6 +210,14 @@ class EpisodicMemory:
 
 # Part 6 — Independent SQLite memory, integrity hashes and causal rule table
 class MemoryController:
+    """External SQLite store with optional NetworkX mirror and 3D semantic coordinates."""
+
+    DOMAIN_COORDS = {
+        "navigation": -1.0, "spatial": -1.0, "world": -0.5,
+        "general": 0.0, "reasoning": 0.0, "math": 0.5,
+        "social": 1.0, "partner": 1.0,
+    }
+
     def __init__(self, database: str | Path = ":memory:", *, max_facts: int = 256,
                  max_rules: int = 128) -> None:
         self.database = str(database)
@@ -218,14 +227,35 @@ class MemoryController:
         self.connection.executescript("""
         CREATE TABLE IF NOT EXISTS facts(
           id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT NOT NULL, predicate TEXT NOT NULL,
-          value_json TEXT NOT NULL, confidence REAL NOT NULL, digest TEXT NOT NULL, created_at REAL NOT NULL);
+          value_json TEXT NOT NULL, confidence REAL NOT NULL, digest TEXT NOT NULL,
+          created_at REAL NOT NULL, mx REAL NOT NULL DEFAULT 0, my REAL NOT NULL DEFAULT 0,
+          mz REAL NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS facts_subject_predicate ON facts(subject,predicate);
         CREATE TABLE IF NOT EXISTS rules(
           id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, conditions_json TEXT NOT NULL,
           effects_json TEXT NOT NULL, confidence REAL NOT NULL, evidence_count INTEGER NOT NULL,
-          digest TEXT NOT NULL, created_at REAL NOT NULL);
+          digest TEXT NOT NULL, created_at REAL NOT NULL,
+          mx REAL NOT NULL DEFAULT 0, my REAL NOT NULL DEFAULT 0, mz REAL NOT NULL DEFAULT 0);
         """)
+        self._ensure_coordinate_columns()
+        self.connection.execute("CREATE INDEX IF NOT EXISTS facts_xyz ON facts(mx,my,mz)")
+        self.connection.execute("CREATE INDEX IF NOT EXISTS rules_xyz ON rules(mx,my,mz)")
         self.connection.commit()
+        try:
+            import networkx as nx
+            self.semantic_graph = nx.Graph()
+        except ImportError:
+            self.semantic_graph = None
+        self._rebuild_graph()
+
+    def _ensure_coordinate_columns(self) -> None:
+        for table in ("facts", "rules"):
+            present = {row["name"] for row in self.connection.execute(f"PRAGMA table_info({table})")}
+            for column in ("mx", "my", "mz"):
+                if column not in present:
+                    self.connection.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {column} REAL NOT NULL DEFAULT 0"
+                    )
 
     @staticmethod
     def _json(value: Any) -> str:
@@ -235,49 +265,106 @@ class MemoryController:
     def _hash(cls, value: Any) -> str:
         return hashlib.sha256(cls._json(value).encode("utf-8")).hexdigest()
 
-    def add_fact(self, subject: str, predicate: str, value: Any, confidence: float = 1.0) -> int:
+    @classmethod
+    def _domain_value(cls, domain: str | float | int | None) -> float:
+        if isinstance(domain, (int, float)):
+            return max(-1.0, min(1.0, float(domain)))
+        return cls.DOMAIN_COORDS.get(str(domain or "general").lower(), 0.0)
+
+    def _graph_add(self, node_id: str, *, label: str, mx: float, my: float, mz: float,
+                   record_type: str, content: Any) -> None:
+        if self.semantic_graph is not None:
+            self.semantic_graph.add_node(
+                node_id, label=label, mx=float(mx), my=float(my), mz=float(mz),
+                record_type=record_type, content=content
+            )
+
+    def _rebuild_graph(self) -> None:
+        if self.semantic_graph is None:
+            return
+        self.semantic_graph.clear()
+        for row in self.connection.execute("SELECT * FROM facts"):
+            self._graph_add(f"fact:{row['id']}", label=row["subject"], mx=row["mx"],
+                            my=row["my"], mz=row["mz"], record_type="fact",
+                            content={"predicate": row["predicate"], "value": json.loads(row["value_json"])})
+        for row in self.connection.execute("SELECT * FROM rules"):
+            self._graph_add(f"rule:{row['id']}", label=row["action"], mx=row["mx"],
+                            my=row["my"], mz=row["mz"], record_type="rule",
+                            content={"conditions": json.loads(row["conditions_json"]),
+                                     "effects": json.loads(row["effects_json"])})
+
+    def add_fact(self, subject: str, predicate: str, value: Any, confidence: float = 1.0,
+                 mx: float = 0.0, my: float | None = None,
+                 mz: str | float | int | None = None) -> int:
+        score = max(0.0, min(1.0, float(confidence)))
+        stake = max(-1.0, min(1.0, float(mx)))
+        certainty = 2.0 * score - 1.0 if my is None else max(-1.0, min(1.0, float(my)))
+        domain = self._domain_value(mz if mz is not None else predicate)
         payload = {"subject": str(subject), "predicate": str(predicate), "value": value}
         cur = self.connection.execute(
-            "INSERT INTO facts(subject,predicate,value_json,confidence,digest,created_at) VALUES(?,?,?,?,?,?)",
-            (str(subject), str(predicate), self._json(value), max(0.0, min(1.0, float(confidence))),
-             self._hash(payload), time.time()))
+            """INSERT INTO facts(subject,predicate,value_json,confidence,digest,created_at,mx,my,mz)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (str(subject), str(predicate), self._json(value), score,
+             self._hash(payload), time.time(), stake, certainty, domain))
         self.connection.execute(
             "DELETE FROM facts WHERE id NOT IN (SELECT id FROM facts ORDER BY confidence DESC,id DESC LIMIT ?)",
             (self.max_facts,))
         self.connection.commit()
-        return int(cur.lastrowid)
+        fact_id = int(cur.lastrowid)
+        self._graph_add(f"fact:{fact_id}", label=str(subject), mx=stake, my=certainty,
+                        mz=domain, record_type="fact",
+                        content={"predicate": str(predicate), "value": value})
+        return fact_id
 
     def update_fact(self, fact_id: int, value: Any, confidence: float | None = None) -> bool:
-        row = self.connection.execute("SELECT subject,predicate,confidence FROM facts WHERE id=?",
-                                      (int(fact_id),)).fetchone()
+        row = self.connection.execute(
+            "SELECT subject,predicate,confidence,mx,my,mz FROM facts WHERE id=?", (int(fact_id),)
+        ).fetchone()
         if row is None:
             return False
         score = row["confidence"] if confidence is None else max(0.0, min(1.0, float(confidence)))
         payload = {"subject": row["subject"], "predicate": row["predicate"], "value": value}
+        certainty = max(float(row["my"]), 2.0 * score - 1.0)
         self.connection.execute(
-            "UPDATE facts SET value_json=?,confidence=?,digest=?,created_at=? WHERE id=?",
-            (self._json(value), score, self._hash(payload), time.time(), int(fact_id)))
+            "UPDATE facts SET value_json=?,confidence=?,digest=?,created_at=?,my=? WHERE id=?",
+            (self._json(value), score, self._hash(payload), time.time(), certainty, int(fact_id))
+        )
         self.connection.commit()
+        self._rebuild_graph()
         return True
 
     def forget_fact(self, fact_id: int) -> bool:
         cur = self.connection.execute("DELETE FROM facts WHERE id=?", (int(fact_id),))
         self.connection.commit()
+        if self.semantic_graph is not None:
+            self.semantic_graph.remove_nodes_from([f"fact:{int(fact_id)}"])
         return cur.rowcount > 0
 
     def add_rule(self, action: str, conditions: dict[str, Any], effects: dict[str, Any],
-                 confidence: float = 0.5, evidence_count: int = 1) -> int:
+                 confidence: float = 0.5, evidence_count: int = 1,
+                 mx: float = 0.0, my: float | None = None,
+                 mz: str | float | int | None = "reasoning") -> int:
+        score = max(0.0, min(1.0, float(confidence)))
+        stake = max(-1.0, min(1.0, float(mx)))
+        certainty = 2.0 * score - 1.0 if my is None else max(-1.0, min(1.0, float(my)))
+        domain = self._domain_value(mz)
         payload = {"action": action, "conditions": conditions, "effects": effects}
         cur = self.connection.execute(
-            "INSERT INTO rules(action,conditions_json,effects_json,confidence,evidence_count,digest,created_at) VALUES(?,?,?,?,?,?,?)",
-            (str(action), self._json(conditions), self._json(effects),
-             max(0.0, min(1.0, float(confidence))), max(1, int(evidence_count)),
-             self._hash(payload), time.time()))
+            """INSERT INTO rules(action,conditions_json,effects_json,confidence,evidence_count,
+                                 digest,created_at,mx,my,mz)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (str(action), self._json(conditions), self._json(effects), score,
+             max(1, int(evidence_count)), self._hash(payload), time.time(),
+             stake, certainty, domain))
         self.connection.execute(
             "DELETE FROM rules WHERE id NOT IN (SELECT id FROM rules ORDER BY confidence DESC,evidence_count DESC,id DESC LIMIT ?)",
             (self.max_rules,))
         self.connection.commit()
-        return int(cur.lastrowid)
+        rule_id = int(cur.lastrowid)
+        self._graph_add(f"rule:{rule_id}", label=str(action), mx=stake, my=certainty,
+                        mz=domain, record_type="rule",
+                        content={"conditions": conditions, "effects": effects})
+        return rule_id
 
     def read_facts(self, query: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         rows = self.connection.execute(
@@ -293,48 +380,121 @@ class MemoryController:
             subject_terms = set(re.findall(r"[a-z0-9_]+", row["subject"].lower()))
             overlap = terms.intersection(text_terms)
             subject_match = bool(terms.intersection(subject_terms))
-            # Prefer a matching subject; otherwise require multiple independent
-            # query terms so a generic predicate cannot cross-match a different subject.
             minimum_overlap = max(2, (len(terms) + 1) // 2)
             if terms and not subject_match and len(overlap) < minimum_overlap:
                 continue
-            found.append({"id": row["id"], "subject": row["subject"], "predicate": row["predicate"],
-                          "value": value, "confidence": row["confidence"],
-                          "verified": self._hash(payload) == row["digest"]})
+            found.append({
+                "id": row["id"], "subject": row["subject"], "predicate": row["predicate"],
+                "value": value, "confidence": row["confidence"],
+                "coordinates": [row["mx"], row["my"], row["mz"]],
+                "mx": row["mx"], "my": row["my"], "mz": row["mz"],
+                "verified": self._hash(payload) == row["digest"]
+            })
         return found
 
     def read_rules(self, action: str | None = None) -> list[dict[str, Any]]:
         if action is None:
-            rows = self.connection.execute("SELECT * FROM rules ORDER BY confidence DESC LIMIT ?",
-                                           (self.max_rules,)).fetchall()
+            rows = self.connection.execute(
+                "SELECT * FROM rules ORDER BY confidence DESC LIMIT ?", (self.max_rules,)
+            ).fetchall()
         else:
-            rows = self.connection.execute("SELECT * FROM rules WHERE action=? ORDER BY confidence DESC",
-                                           (str(action),)).fetchall()
+            rows = self.connection.execute(
+                "SELECT * FROM rules WHERE action=? ORDER BY confidence DESC", (str(action),)
+            ).fetchall()
         result = []
         for row in rows:
-            conditions, effects = json.loads(row["conditions_json"]), json.loads(row["effects_json"])
+            conditions = json.loads(row["conditions_json"])
+            effects = json.loads(row["effects_json"])
             payload = {"action": row["action"], "conditions": conditions, "effects": effects}
-            result.append({"id": row["id"], "action": row["action"], "conditions": conditions,
-                           "effects": effects, "confidence": row["confidence"],
-                           "evidence_count": row["evidence_count"],
-                           "verified": self._hash(payload) == row["digest"]})
+            result.append({
+                "id": row["id"], "action": row["action"], "conditions": conditions,
+                "effects": effects, "confidence": row["confidence"],
+                "evidence_count": row["evidence_count"],
+                "coordinates": [row["mx"], row["my"], row["mz"]],
+                "mx": row["mx"], "my": row["my"], "mz": row["mz"],
+                "verified": self._hash(payload) == row["digest"]
+            })
         return result
 
     def matching_rules(self, action: str, context: dict[str, Any]) -> list[dict[str, Any]]:
         return [rule for rule in self.read_rules(action)
                 if all(context.get(k) == v for k, v in rule["conditions"].items())]
 
+    def query_3d_neighborhood(self, center: tuple[float, float, float],
+                              radius: float = 0.25, top_k: int = 20) -> list[dict[str, Any]]:
+        """Indexed 3D bounding-box query followed by exact spherical ranking."""
+        if len(center) != 3 or radius < 0:
+            raise ValueError("center must be 3D and radius must be non-negative")
+        cx, cy, cz = (float(v) for v in center)
+        bounds = (cx - radius, cx + radius, cy - radius, cy + radius,
+                  cz - radius, cz + radius)
+        rows: list[dict[str, Any]] = []
+        facts = self.connection.execute(
+            """SELECT id,subject,predicate,value_json,confidence,mx,my,mz
+               FROM facts WHERE mx BETWEEN ? AND ? AND my BETWEEN ? AND ? AND mz BETWEEN ? AND ?""",
+            bounds).fetchall()
+        for row in facts:
+            distance = math.dist((cx, cy, cz), (row["mx"], row["my"], row["mz"]))
+            if distance <= radius:
+                rows.append({"kind": "fact", "id": row["id"], "label": row["subject"],
+                             "predicate": row["predicate"], "value": json.loads(row["value_json"]),
+                             "confidence": row["confidence"], "mx": row["mx"], "my": row["my"],
+                             "mz": row["mz"], "distance": distance})
+        rules = self.connection.execute(
+            """SELECT id,action,conditions_json,effects_json,confidence,evidence_count,mx,my,mz
+               FROM rules WHERE mx BETWEEN ? AND ? AND my BETWEEN ? AND ? AND mz BETWEEN ? AND ?""",
+            bounds).fetchall()
+        for row in rules:
+            distance = math.dist((cx, cy, cz), (row["mx"], row["my"], row["mz"]))
+            if distance <= radius:
+                rows.append({"kind": "rule", "id": row["id"], "label": row["action"],
+                             "conditions": json.loads(row["conditions_json"]),
+                             "effects": json.loads(row["effects_json"]),
+                             "confidence": row["confidence"], "mx": row["mx"], "my": row["my"],
+                             "mz": row["mz"], "distance": distance})
+        rows.sort(key=lambda item: (item["distance"], -item["confidence"]))
+        return rows[:max(1, min(500, int(top_k)))]
+
+    def semantic_nodes(self, limit: int = 512) -> list[dict[str, Any]]:
+        cap = max(1, min(2000, int(limit)))
+        output: list[dict[str, Any]] = []
+        for row in self.connection.execute(
+            "SELECT id,subject,predicate,mx,my,mz,confidence FROM facts ORDER BY id DESC LIMIT ?", (cap,)
+        ):
+            output.append({"id": f"fact:{row['id']}", "label": row["subject"], "kind": "fact",
+                           "mx": row["mx"], "my": row["my"], "mz": row["mz"],
+                           "confidence": row["confidence"], "predicate": row["predicate"]})
+        remaining = max(0, cap - len(output))
+        if remaining:
+            for row in self.connection.execute(
+                "SELECT id,action,mx,my,mz,confidence FROM rules ORDER BY id DESC LIMIT ?", (remaining,)
+            ):
+                output.append({"id": f"rule:{row['id']}", "label": row["action"], "kind": "rule",
+                               "mx": row["mx"], "my": row["my"], "mz": row["mz"],
+                               "confidence": row["confidence"]})
+        return output
+
     def consolidate(self, episodes: Iterable[Episode]) -> int:
         count = 0
         for episode in episodes:
-            self.add_fact(episode.event_id, "lived_experience", episode.content, episode.strength)
+            outcome = episode.content.get("outcome", {})
+            risky = bool(outcome.get("self_caused_harm")) if isinstance(outcome, dict) else False
+            domain = "spatial" if "position_before" in episode.content else "general"
+            self.add_fact(episode.event_id, "lived_experience", episode.content, episode.strength,
+                          mx=-0.7 if risky else 0.1, my=2.0 * episode.strength - 1.0, mz=domain)
             count += 1
+        self.connection.execute(
+            "UPDATE rules SET my=MIN(1.0,my+0.05) WHERE confidence>=0.8 AND evidence_count>=2"
+        )
+        self.connection.commit()
+        self._rebuild_graph()
         return count
 
     def stats(self) -> dict[str, int]:
         facts = self.connection.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
         rules = self.connection.execute("SELECT COUNT(*) FROM rules").fetchone()[0]
-        return {"facts": int(facts), "rules": int(rules),
+        nodes = len(self.semantic_graph) if self.semantic_graph is not None else int(facts + rules)
+        return {"facts": int(facts), "rules": int(rules), "semantic_nodes": int(nodes),
                 "max_facts": self.max_facts, "max_rules": self.max_rules}
 
     def close(self) -> None:
@@ -370,6 +530,7 @@ class FluidThoughtCore:
         self.max_ticks = max(1, min(30, int(max_ticks)))
         self.open_questions: deque[str] = deque(maxlen=max(1, int(question_capacity)))
         self.last_ticks = 0
+        self.cortical_cube: CorticalCube3D | None = None
 
     @staticmethod
     def certainty(probabilities: Iterable[float]) -> float:
@@ -389,6 +550,11 @@ class FluidThoughtCore:
         rejected = []
         for tick, choice in enumerate(choices[:self.max_ticks], 1):
             self.last_ticks = tick
+            if self.cortical_cube is not None:
+                cortical_input = self.cortical_cube.stimulus(
+                    "reasoning", amplitude=min(0.45, 0.15 + 0.02 * tick)
+                )
+                self.cortical_cube.step(cortical_input)
             if check(choice, facts):
                 return {"selected": choice, "ticks": tick, "verified": True, "rejected": rejected}
             rejected.append(choice)
@@ -549,10 +715,12 @@ class QixiBrain:
         self.perception = SensorimotorPerception()
         self.world_model = AbstractWorldModel()
         self.low_power = LowPowerEngine()
+        self.cortex = CorticalCube3D(shape=(8, 8, 8), channels=16, backend="numpy")
         self.working = WorkingMemory(7)
         self.episodic = EpisodicMemory(128)
         self.memory = MemoryController(database)
         self.thought = FluidThoughtCore(30)
+        self.thought.cortical_cube = self.cortex
         self.planner = ActivePlanner()
         self.affect = DriveAffectSystem()
         self.safety = HardSafetyShield()
@@ -574,10 +742,14 @@ class QixiBrain:
         self.lifecycle.wake()
         requested = str(action).upper()
         before = world.state()
-        seen = self.perception.observe(world.observe())
+        observation_before = world.observe()
+        seen = self.perception.observe(observation_before)
         for obj in seen:
             self.working.put(obj["id"], obj, 0.8 if obj["features"] else 0.5)
+        cortex_input = self.cortex.encode_observation(observation_before)
+        cortical_telemetry = self.cortex.step(cortex_input)
         self.low_power.process([before["energy"], before["x"] / world.width, before["y"] / world.height])
+        self.low_power.last_active = int(cortical_telemetry["active_spikes"])
         context = world.object.object_id if requested in {"TEST", "INSPECT"} else ""
         allowed, reason = self.safety.authorize(
             requested, risk=self.affect.state.fear,
@@ -627,6 +799,7 @@ class QixiBrain:
                         "total_neurons": self.low_power.neuron_count,
                         "silent_percent": 100.0 * (self.low_power.neuron_count - self.low_power.last_active)
                                           / self.low_power.neuron_count},
+            "cortical_cube": cortical_telemetry,
         }
         self.last_result = result
         return result
@@ -678,6 +851,13 @@ class QixiBrain:
             "affect": asdict(self.affect.state), "partner_trust": self.affect.partner_trust,
             "negative_locks": sorted([list(v) for v in self.affect.negative_locks]),
             "memory_stats": self.memory.stats(),
+            "cortical_cube": {
+                "backend": self.cortex.backend,
+                "tick_count": self.cortex.tick_count,
+                "active_spike_pct": self.cortex.last_active_spike_pct,
+                "spikes": [[i, float(v)] for i, v in enumerate(self.cortex.spikes.reshape(-1)) if v],
+                "membrane": [[i, float(v)] for i, v in enumerate(self.cortex.membrane.reshape(-1)) if v],
+            },
         }
         snapshot["open_questions"] = list(self.thought.open_questions)
         snapshot["thought_ticks"] = self.thought.last_ticks
@@ -725,6 +905,17 @@ class QixiBrain:
         agent.lifecycle.mode = str(data.get("lifecycle", "WAKE"))
         agent.thought.last_ticks = int(data.get("thought_ticks", 0))
         agent.thought.open_questions.extend(map(str, data.get("open_questions", [])))
+        cortex_state = data.get("cortical_cube", {})
+        agent.cortex.tick_count = int(cortex_state.get("tick_count", 0))
+        flat_spikes = agent.cortex.spikes.reshape(-1)
+        for index, value in cortex_state.get("spikes", []):
+            if 0 <= int(index) < flat_spikes.size:
+                flat_spikes[int(index)] = float(value)
+        flat_membrane = agent.cortex.membrane.reshape(-1)
+        for index, value in cortex_state.get("membrane", []):
+            if 0 <= int(index) < flat_membrane.size:
+                flat_membrane[int(index)] = float(value)
+        agent.cortex.last_active_spike_pct = float(cortex_state.get("active_spike_pct", 0.0))
         return agent
 
     def close(self) -> None:
