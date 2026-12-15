@@ -70,3 +70,7 @@ bundled by this repository.
 - [TorchTitan on TPU](https://github.com/google-pytorch/torchtitan) — reference training recipes and FSDP2-oriented TPU examples.
 - [Cloud TPU v5e specifications](https://docs.cloud.google.com/tpu/docs/v5e) — per-chip HBM and host configuration.
 - [Kaggle TPU v5e-8 announcement](https://www.kaggle.com/discussions/product-announcements/607202) — availability announcement for Kaggle notebooks.
+
+- [PyTorch TorchTPU additional platform guide](https://docs.pytorch.org/get-started/additional-platforms/) — current package installation and native TPU backend.
+- [Hugging Face Transformers TPU guide](https://github.com/huggingface/transformers/blob/main/docs/source/en/google_tpu.md) — documented set_tpu_launch_env wrapper before calling torchrun.
+- [TorchTPU public API index](https://github.com/google-pytorch/torch_tpu/blob/main/docs/public_apis.md) — public set_tpu_launch_env API.
