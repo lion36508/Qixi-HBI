@@ -210,3 +210,22 @@ def test_temperature_never_reintroduces_actions_outside_runtime_allowlist():
     assert result["action"] == "REST"
     assert result["action_probabilities"][ACTION_NAMES.index("MOVE_N")] == 0.0
     assert result["action_probabilities"][ACTION_NAMES.index("REST")] == 1.0
+
+
+def test_real_15m_model_executes_one_cpu_observation_to_action_smoke():
+    from src.qixi2b.brain import QixiNet2B
+    from src.qixi2b.profiles import load_profile
+
+    profile = load_profile("15m")
+    model = QixiNet2B(**profile["model_kwargs"])
+    runtime = QixiAgentRuntime(
+        model, device="cpu", rollout_horizon=0, deterministic=True
+    )
+    decision = runtime.step(observation())
+
+    assert decision["action"] in ACTION_NAMES
+    assert sum(decision["action_probabilities"]) == pytest.approx(1.0, abs=1e-5)
+    assert all(torch.isfinite(torch.tensor(decision["action_probabilities"])))
+    assert decision["thought_ticks"] >= 1
+    assert len(decision["affect"]) == 7
+    assert model.training is True
