@@ -32,3 +32,14 @@ def test_affect_ou_state_and_guilt_repair_drive():
         output["action_probabilities"].sum(dim=-1),
         torch.ones(1),
     )
+
+
+def test_planner_scores_three_step_candidate_world_rollouts():
+    planner = PlannerAffect(d_model=64, budget=10_000)
+    thought = torch.randn(2, 3, 64)
+    trajectories = torch.randn(2, 8, 3, 3, 64)
+    output = planner(thought, imagined_trajectories=trajectories)
+    assert output["rollout_candidate_efe"].shape == (2, 8)
+    assert output["expected_free_energy"].shape == (2, 8)
+    assert output["action_probabilities"].shape == (2, 8)
+    assert torch.isfinite(output["rollout_candidate_efe"]).all()
