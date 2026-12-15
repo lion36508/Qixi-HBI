@@ -155,3 +155,11 @@ coupling for observed self-harm and prosocial partner-help outcomes. The values
 are engineered computational state, not felt emotion or evidence of
 consciousness. Stage-2 sidecars persist the last public event summary and affect
 state, and the training loop applies each transition's event feedback once.
+
+## Exported inference checkpoints
+
+The inference loader accepts only a consolidated exported tensor state file,
+not a distributed DCP directory. It uses PyTorch weights_only=True loading,
+checks the recorded profile when available, and requires strict state key and
+shape equality. A real trained full-state export is not currently included in
+the repository; the loader's stub tests do not prove 2B checkpoint deployment.

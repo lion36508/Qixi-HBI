@@ -170,3 +170,11 @@ This is an initial world-learning improvement, not completion of the full target
 - Wired non-reentrant activation checkpointing into each cortical voxel stage and each dense residual refiner stage.
 - Checkpoint recomputation runs only when the model is training; evaluation/inference does not incur the extra recompute.
 - The 15M CPU forward/backward/AdamW smoke uses this path. It checks finite gradients and updates, not activation-memory savings. No TPU or FSDP2 activation-memory measurement has been performed yet.
+
+## Profile-aware exported inference loader (2026-12-15)
+
+- Added load_exported_qixi_model() and load_qixi_agent_runtime() for rank-0 exported full-state tensor files.
+- Loader uses torch.load(weights_only=True), strict state-dict key/shape matching and profile metadata validation. Profile-less legacy files are accepted only when the caller selects the correct architecture and strict loading succeeds.
+- export_full_state.py now accepts --profile 15m|50m|2b, instantiates the matching architecture and records profile plus format version in the export payload.
+- DCP directories remain a separate training-resume format and are rejected by the inference loader.
+- Tests use a tiny stub module to cover exporter-wrapped/raw/wrapped states, profile mismatch, malformed payloads, shape mismatch, DCP rejection and runtime creation. CI does not load a real 2B checkpoint.

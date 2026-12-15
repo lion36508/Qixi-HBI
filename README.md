@@ -414,3 +414,35 @@ and disabled automatically in evaluation/inference mode. The 15M CPU
 forward/backward/AdamW smoke exercises this path. Activation-memory savings
 have not yet been measured on a TPU or multi-GPU run, and distributed
 FSDP2/TorchTPU compatibility still requires a provisioned hardware smoke test.
+
+
+### Load an exported full-state checkpoint
+
+After a DCP training run, export the consolidated state with the **same
+profile** used for training. Launch export on the same provisioned distributed
+TPU or multi-GPU host:
+
+~~~bash
+python scripts/torchrun_tpu.py --nproc_per_node=8 export_full_state.py \\
+  --backend tpu --profile 15m --checkpoint artifacts/qixi_15m/stage2
+~~~
+
+Applications can then load the exported tensor-only file:
+
+~~~python
+from src.qixi2b import load_qixi_agent_runtime
+
+agent = load_qixi_agent_runtime(
+    "artifacts/qixi_15m/qixi15m-full-state.pt",
+    profile="15m",
+    device="cpu",
+    rollout_horizon=3,
+)
+decision = agent.step(world.observe())
+print(decision["action"])
+~~~
+
+The loader uses torch.load(weights_only=True), verifies the export profile
+when present, and strictly validates tensor keys and shapes. It accepts the
+rank-0 exported .pt file, not a distributed DCP directory. Inference requires
+a real exported checkpoint; the repository does not include trained weights.
