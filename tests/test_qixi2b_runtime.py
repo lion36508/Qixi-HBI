@@ -57,6 +57,8 @@ class StubModel(torch.nn.Module):
         self.last_previous_affect = previous_affect.detach().clone()
         self.last_harm_signal = harm_signal
         self.last_prosocial_signal = prosocial_signal
+        self.last_success_signal = success_signal
+        self.last_obstruction_signal = obstruction_signal
         probs = torch.tensor(
             [self.probabilities], dtype=torch.float32, device=byte_patches.device
         )
