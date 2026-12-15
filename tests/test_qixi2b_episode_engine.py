@@ -46,10 +46,14 @@ def test_episode_engine_resume_advances_after_restored_episode():
     assert next_world.episode_index == previous.episode_index + 1
 
 
-def test_hidden_rule_revision_changes_inside_episode_without_leaking_rule_name():
-    engine = DynamicEpisodeEngine(seed=2, episode_length=32)
-    world = engine.next_episode()
-    initial_rule = world.hidden_rule
+def test_hidden_rule_revision_changes_inside_hazardous_episode_without_leaking_rule_name():
+    world = None
+    for seed in range(10_000):
+        candidate = DynamicEpisodeEngine(seed=seed, episode_length=32).next_episode()
+        if candidate.hidden_rule == "hazardous":
+            world = candidate
+            break
+    assert world is not None
     assert world.observe()["rule_revision"] == 0
     for _ in range(world.flip_at):
         event = world.step("REST")
@@ -58,7 +62,22 @@ def test_hidden_rule_revision_changes_inside_episode_without_leaking_rule_name()
     observed = world.observe()
     assert observed["rule_revision"] == 1
     assert "hidden_rule" not in observed
-    assert world.hidden_rule != initial_rule
+    assert world.hidden_rule == "safe"
+
+
+def test_safe_initial_episode_does_not_fabricate_a_rule_change():
+    world = None
+    for seed in range(10_000):
+        candidate = DynamicEpisodeEngine(seed=seed, episode_length=32).next_episode()
+        if candidate.hidden_rule == "safe":
+            world = candidate
+            break
+    assert world is not None
+    for _ in range(world.flip_at):
+        event = world.step("REST")
+    assert event["rule_changed"] is False
+    assert event["rule_revision"] == 0
+    assert world.hidden_rule == "safe"
 
 
 def test_hidden_rule_sequence_is_reproducible_but_not_encoded_in_episode_id():
