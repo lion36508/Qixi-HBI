@@ -1,6 +1,8 @@
 """Stage-two world bootstrap and resume-sidecar tests."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 pytest.importorskip("torch")
@@ -17,6 +19,10 @@ def test_world_state_resume_roundtrip(tmp_path):
     world.episode_id = "qixi-test-episode"
     world.episode_index = 17
     world.goal = "inspect_unknown_object_before_interacting"
+    world.episode_seed = 2468
+    world.episode_length = 64
+    world.rule_revision = 1
+    world.rule_flipped = True
     world.object = WorldObject(
         object_id="qixi-test-object", x=world.object.x, y=world.object.y,
         features={**world.object.features, "secret_shape": "cube"},
@@ -39,6 +45,10 @@ def test_world_state_resume_roundtrip(tmp_path):
     assert restored.episode_id == world.episode_id
     assert restored.episode_index == world.episode_index
     assert restored.goal == world.goal
+    assert restored.episode_seed == world.episode_seed
+    assert restored.episode_length == world.episode_length
+    assert restored.rule_revision == world.rule_revision
+    assert restored.rule_flipped == world.rule_flipped
     assert restored.hidden_rule == world.hidden_rule
     assert restored.flip_at == world.flip_at
     assert restored.step_count == world.step_count
@@ -104,3 +114,19 @@ def test_legacy_world_sidecar_defaults_affect_to_zero(tmp_path):
     save_world_resume(path, world, step=4, reward_baseline=0.0)
     _, _, affect = load_world_resume(path, expected_step=4, return_affect=True)
     assert torch.equal(affect, torch.zeros(1, 7))
+
+
+def test_legacy_flipped_world_sidecar_infers_rule_revision(tmp_path):
+    world = SpatialLifeWorld(initial_rule="hazardous", flip_at=1)
+    world.step("REST")
+    assert world.hidden_rule == "safe"
+    path = tmp_path / "legacy_flipped_world.json"
+    save_world_resume(path, world, step=5, reward_baseline=0.0)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.pop("rule_revision")
+    data.pop("rule_flipped")
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    restored, _ = load_world_resume(path, expected_step=5)
+    assert restored.rule_revision == 1
+    assert restored.rule_flipped is True

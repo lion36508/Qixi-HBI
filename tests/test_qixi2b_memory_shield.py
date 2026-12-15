@@ -19,12 +19,14 @@ def test_harmful_memory_rule_masks_only_matching_episode_and_object():
                 "episode_id": "episode-1",
                 "object_id": "episode-1-object",
                 "distance_band": "near",
+                "rule_revision": 0,
             },
             "effects": {"outcome": "harmful", "forbid_action": "TEST"},
         },
     }]
     matching = {
         "episode_id": "episode-1",
+        "rule_revision": 0,
         "objects": [{"id": "episode-1-object", "distance": 1}],
     }
     result = apply_causal_memory_shield(probabilities, records, matching)
@@ -50,3 +52,68 @@ def test_safe_or_unverified_rule_never_masks_actions():
     }]
     result = apply_causal_memory_shield(probabilities, records, {"episode_id": "x"})
     assert torch.equal(result, probabilities)
+
+
+def test_old_episode_rule_revision_does_not_block_after_environment_changes():
+    probabilities = torch.full((1, 8), 1.0 / 8.0)
+    records = [{
+        "kind": "rule",
+        "verified": True,
+        "content": {
+            "conditions": {
+                "scope": "episode",
+                "episode_id": "episode-7",
+                "object_id": "episode-7-object",
+                "distance_band": "near",
+                "rule_revision": 0,
+            },
+            "effects": {"outcome": "harmful", "forbid_action": "TEST"},
+        },
+    }]
+    changed = {
+        "episode_id": "episode-7",
+        "rule_revision": 1,
+        "objects": [{"id": "episode-7-object", "distance": 1}],
+    }
+    result = apply_causal_memory_shield(probabilities, records, changed)
+    assert torch.equal(result, probabilities)
+
+
+def test_unversioned_legacy_episode_rule_is_not_used_after_revision_change():
+    probabilities = torch.full((1, 8), 1.0 / 8.0)
+    records = [{
+        "kind": "rule",
+        "verified": True,
+        "content": {
+            "conditions": {
+                "scope": "episode",
+                "episode_id": "episode-8",
+                "object_id": "episode-8-object",
+                "distance_band": "near",
+            },
+            "effects": {"outcome": "harmful", "forbid_action": "TEST"},
+        },
+    }]
+    observation = {
+        "episode_id": "episode-8",
+        "rule_revision": 1,
+        "objects": [{"id": "episode-8-object", "distance": 1}],
+    }
+    result = apply_causal_memory_shield(probabilities, records, observation)
+    assert torch.equal(result, probabilities)
+
+
+def test_global_rule_is_revision_independent():
+    probabilities = torch.full((1, 8), 1.0 / 8.0)
+    records = [{
+        "kind": "rule",
+        "verified": True,
+        "content": {
+            "conditions": {"scope": "global"},
+            "effects": {"outcome": "harmful", "forbid_action": "REST"},
+        },
+    }]
+    observation = {"episode_id": "episode-9", "rule_revision": 3, "objects": []}
+    result = apply_causal_memory_shield(probabilities, records, observation)
+    assert result[0, 7].item() == 0.0
+    assert result.sum().item() == pytest.approx(1.0)

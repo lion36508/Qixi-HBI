@@ -22,12 +22,16 @@ class DynamicEpisodeEngine:
         "maintain_energy_and_stability",
     )
 
-    def __init__(self, seed: int = 1729, *, width: int = 8, height: int = 8) -> None:
+    def __init__(self, seed: int = 1729, *, width: int = 8, height: int = 8,
+                 episode_length: int = 32) -> None:
         if width < 3 or height < 3:
             raise ValueError("dynamic episodes require a world of at least 3x3")
+        if int(episode_length) < 2:
+            raise ValueError("episode_length must be at least two steps")
         self.seed = int(seed)
         self.width = int(width)
         self.height = int(height)
+        self.episode_length = int(episode_length)
         self.next_index = 0
 
     def next_episode(self) -> SpatialLifeWorld:
@@ -45,7 +49,10 @@ class DynamicEpisodeEngine:
             object_position=object_position,
             partner_position=partner_position,
             initial_rule=hidden_rule,
-            flip_at=rng.randint(48, 96),
+            flip_at=rng.randint(
+                max(1, self.episode_length // 2),
+                max(max(1, self.episode_length // 2), self.episode_length - 1),
+            ),
             energy=rng.uniform(0.65, 0.95),
         )
         world.object = WorldObject(
@@ -61,6 +68,8 @@ class DynamicEpisodeEngine:
         )
         world.episode_id = episode_id
         world.episode_index = index
+        world.episode_seed = self.seed
+        world.episode_length = self.episode_length
         world.goal = self.GOALS[index % len(self.GOALS)]
         return world
 
@@ -69,4 +78,8 @@ class DynamicEpisodeEngine:
         index = int(getattr(world, "episode_index", -1))
         if index < 0:
             raise ValueError("restored world has no valid episode_index")
+        if hasattr(world, "episode_seed") and int(world.episode_seed) != self.seed:
+            raise ValueError("episode_seed differs from the restored world sidecar")
+        if hasattr(world, "episode_length") and int(world.episode_length) != self.episode_length:
+            raise ValueError("episode_length differs from the restored world sidecar")
         self.next_index = index + 1

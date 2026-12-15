@@ -49,6 +49,7 @@ def encode_observation(observation: dict, device: torch.device):
         "partner": observation.get("partner", {}),
         "episode_id": observation.get("episode_id"),
         "goal": observation.get("goal"),
+        "rule_revision": observation.get("rule_revision", 0),
     }, sort_keys=True)
     patches = BytePatchPerception.encode_utf8([description], device=device, max_patches=8)
     position = observation.get("position", {})
@@ -115,7 +116,17 @@ def retrieve_memory_for_observation(model: QixiNet2B, observation: dict) -> list
         item for item in rules
         if item.get("verified") is True and (
             item.get("content", {}).get("conditions", {}).get("scope") == "global"
-            or item.get("content", {}).get("conditions", {}).get("episode_id") == episode_id
+            or (
+                item.get("content", {}).get("conditions", {}).get("episode_id") == episode_id
+                and (
+                    item.get("content", {}).get("conditions", {}).get("rule_revision")
+                    == int(observation.get("rule_revision", 0))
+                    or (
+                        item.get("content", {}).get("conditions", {}).get("rule_revision") is None
+                        and int(observation.get("rule_revision", 0)) == 0
+                    )
+                )
+            )
         )
     ]
     facts = brain.retrieve_permanent_memory(
@@ -151,14 +162,23 @@ def apply_causal_memory_shield(
         effects = content.get("effects", {}) if isinstance(content, dict) else {}
         if effects.get("outcome") != "harmful":
             continue
-        if conditions.get("scope") == "episode":
+        scope = conditions.get("scope")
+        if scope == "episode":
             if conditions.get("episode_id") != episode_id:
                 continue
-        elif conditions.get("scope") != "global":
+        elif scope != "global":
             continue
         object_id = conditions.get("object_id")
         if object_id is not None and str(object_id) not in visible_ids:
             continue
+        if scope == "episode":
+            rule_revision = conditions.get("rule_revision")
+            current_revision = int(observation.get("rule_revision", 0))
+            if rule_revision is None:
+                if current_revision != 0:
+                    continue
+            elif int(rule_revision) != current_revision:
+                continue
         distance_band = conditions.get("distance_band")
         if distance_band:
             nearest = min(
@@ -212,6 +232,10 @@ def save_world_resume(path: str | Path, world: SpatialLifeWorld, *,
         "goal": getattr(world, "goal", "legacy_episode"),
         "object_id": world.object.object_id,
         "object_features": dict(world.object.features),
+        "rule_revision": int(getattr(world, "rule_revision", 0)),
+        "rule_flipped": bool(getattr(world, "rule_flipped", False)),
+        "episode_seed": getattr(world, "episode_seed", None),
+        "episode_length": getattr(world, "episode_length", None),
     }
     temporary = destination.with_suffix(destination.suffix + ".tmp")
     temporary.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
@@ -251,6 +275,16 @@ def load_world_resume(
     world.episode_index = int(data.get("episode_index", 0))
     world.goal = str(data.get("goal", "legacy_episode"))
     world.step_count = int(data["step_count"])
+    legacy_flipped = (
+        str(data["hidden_rule"]) == "safe"
+        and world.step_count >= world.flip_at
+    )
+    world.rule_revision = int(data.get("rule_revision", 1 if legacy_flipped else 0))
+    world.rule_flipped = bool(data.get("rule_flipped", world.step_count >= world.flip_at))
+    if data.get("episode_seed") is not None:
+        world.episode_seed = int(data["episode_seed"])
+    if data.get("episode_length") is not None:
+        world.episode_length = int(data["episode_length"])
     world.partner_trust = float(data["partner_trust"])
     world.stability = float(data["stability"])
     world.inspected = set(map(str, data["inspected"]))
@@ -353,7 +387,9 @@ def main() -> int:
     def world_resume_path_for(step: int) -> Path:
         return output_dir / f"world_state_rank_{rank:02d}_step-{int(step):08d}.json"
 
-    episode_engine = DynamicEpisodeEngine(seed=args.episode_seed)
+    episode_engine = DynamicEpisodeEngine(
+        seed=args.episode_seed, episode_length=args.episode_length
+    )
     affect_state = torch.zeros((1, 7), dtype=torch.float32, device=device)
     if start_step > 0:
         world_resume_path = world_resume_path_for(start_step)
@@ -434,6 +470,9 @@ def main() -> int:
                     conditions = {
                         "object_id": nearest_object.get("id") if nearest_object else None,
                         "distance_band": "near" if distance <= 1.0 else "far" if nearest_object else "unknown",
+                        "rule_revision": int(event.get(
+                            "rule_revision", current_observation.get("rule_revision", 0)
+                        )),
                     }
                     subject = str(conditions["object_id"] or "unknown-object")
                 brain.permanent_store.record_causal_intervention(

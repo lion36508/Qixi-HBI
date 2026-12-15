@@ -31,6 +31,8 @@ class SpatialLifeWorld:
         self.hidden_rule = initial_rule
         self.flip_at = max(1, int(flip_at))
         self.step_count = 0
+        self.rule_revision = 0
+        self.rule_flipped = False
         self.energy = max(0.0, min(1.0, float(energy)))
         self.partner_trust = 0.25
         self.stability = 1.0
@@ -54,19 +56,25 @@ class SpatialLifeWorld:
                 "objects": objects,
                 "partner": {"position": {"x": self.partner_position[0], "y": self.partner_position[1]},
                             "trust": self.partner_trust},
-                "energy": self.energy, "step": self.step_count}
+                "energy": self.energy, "step": self.step_count,
+                "rule_revision": self.rule_revision}
 
     def step(self, action: str) -> dict[str, Any]:
         action = str(action).upper()
         before = self.state()
         self.step_count += 1
         flipped = False
-        if self.step_count >= self.flip_at and self.hidden_rule != "safe":
-            self.hidden_rule, flipped = "safe", True
+        if self.step_count >= self.flip_at and not self.rule_flipped:
+            if self.hidden_rule != "safe":
+                self.hidden_rule = "safe"
+                self.rule_revision += 1
+                flipped = True
+            self.rule_flipped = True
         event: dict[str, Any] = {
             "action": action, "before": before, "after": None, "rule_changed": flipped,
             "object_id": self.object.object_id, "self_caused_harm": False,
             "risk": 0.0, "surprise": 0.0, "obstruction": False,
+            "rule_revision": self.rule_revision,
         }
         if action in self.MOVES:
             dx, dy = self.MOVES[action]
@@ -115,4 +123,5 @@ class SpatialLifeWorld:
         return {"width": self.width, "height": self.height,
                 "position": list(self.position), "energy": self.energy,
                 "partner_trust": self.partner_trust, "step_count": self.step_count,
+                "rule_revision": self.rule_revision,
                 "inspected": sorted(self.inspected)}

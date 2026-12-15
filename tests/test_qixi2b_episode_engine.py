@@ -14,6 +14,8 @@ def test_episode_engine_changes_hidden_facts_and_keeps_them_out_of_observation()
     assert first.object.object_id != second.object.object_id
     assert first.hidden_rule != second.hidden_rule
     assert first.goal != second.goal
+    assert 16 <= first.flip_at <= 31
+    assert 16 <= second.flip_at <= 31
     first.position = (first.object.x, first.object.y)
     observed = first.observe()
     assert observed["objects"][0]["features"] == {}
@@ -34,8 +36,23 @@ def test_episode_engine_reproduces_episode_sequence_from_seed():
 
 
 def test_episode_engine_resume_advances_after_restored_episode():
-    engine = DynamicEpisodeEngine(seed=1)
+    engine = DynamicEpisodeEngine(seed=1, episode_length=64)
     previous = engine.next_episode()
     engine.resume_after(previous)
     next_world = engine.next_episode()
     assert next_world.episode_index == previous.episode_index + 1
+
+
+def test_hidden_rule_revision_changes_inside_episode_without_leaking_rule_name():
+    engine = DynamicEpisodeEngine(seed=2, episode_length=32)
+    world = engine.next_episode()
+    initial_rule = world.hidden_rule
+    assert world.observe()["rule_revision"] == 0
+    for _ in range(world.flip_at):
+        event = world.step("REST")
+    assert event["rule_changed"] is True
+    assert event["rule_revision"] == 1
+    observed = world.observe()
+    assert observed["rule_revision"] == 1
+    assert "hidden_rule" not in observed
+    assert world.hidden_rule != initial_rule
