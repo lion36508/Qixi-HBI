@@ -18,6 +18,24 @@ event-driven primitives, bounded memory, external SQLite knowledge, deliberation
 This is **not AGI**, not a biological brain model and not evidence of consciousness.
 Its world is synthetic and its predictor is a small online EMA, not V-JEPA 2.
 
+## One-click Google Colab — single TPU master
+
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/lion36508/Qixi-HBI/blob/main/notebooks/QIXI_2B_Colab_TPU_Master.ipynb)
+
+The master notebook mounts Drive, clones this private repository into
+`MyDrive/QIXI_2B_Hub/repo`, verifies the 2.00B meta-architecture, builds a
+random Step-0 BF16 model bundle, and launches a separate single-device
+PyTorch/XLA runner with six rotating gradient windows. In Colab, sign in to
+GitHub and enable **Include private repos** when prompted; add a read-only
+`GITHUB_TOKEN` as a Colab Secret. The notebook does not replace Colab's
+preinstalled `torch` or `torch_xla` packages.
+
+**Hardware caveat:** Cloud TPU v5e provides 16 GiB physical HBM per chip, but
+the runtime reserves part of it. The notebook measures actual HBM usage and
+does not guarantee a 10–13 GiB peak or that every Colab session will fit or
+remain available. A Step-0 bundle is randomly initialized, not pretrained;
+real training, compile stability and convergence require a live TPU run.
+
 ## One-command runs
 
 Use Python 3.10 or newer.
@@ -172,13 +190,39 @@ without allocating weights or running accelerator training.
 
 ### Colab TPU workflow
 
-A guarded notebook for the private repository is provided at
-`notebooks/QIXI_Compact_Colab_TPU.ipynb`. In Colab, add a Secret named
-`GITHUB_TOKEN` with read-only Contents permission for this repository, select
-a compatible eight-device TPU runtime, and run the profile audit first.
-Training is opt-in inside the notebook and defaults to disabled. The notebook
-checks the TorchTPU launcher API and device count before enabling the Stage-2
-world-first command. It has not been runtime-verified on every Colab plan/runtime.
+The single-chip Colab workflow is
+`notebooks/QIXI_2B_Colab_TPU_Master.ipynb`. It uses the PyTorch/XLA single
+device API, not the eight-chip TorchTPU/FSDP2 launcher. The CPU hosts a
+Minecraft-inspired 3D voxel world with gravity, friction, block interaction,
+resources/hazards and an episodic partner; the TPU runs the BF16 QIXI model.
+Six parameter windows rotate gradient updates while factored Adafactor state
+is kept on CPU. Checkpoints and a seed-reconstructable world sidecar are saved
+to the Drive hub, alongside the external SQLite memory vault.
+
+The Step-0 build and 2.00B meta audit are separate from real training. The
+runner reports runtime HBM limit/usage, XLA compile samples, loss, prior
+signals, active cortical spike fraction, causal-edge count and throughput.
+These runtime figures are not CI-verified; a single-chip 2B training run may
+still exceed the memory/time available in a particular Colab session. The
+master notebook has not been executed on a live Colab TPU by CI.
+
+### Single-device Colab TPU XLA runner
+
+After creating the Step-0 bundle with `scripts/build_xla_step0.py`, launch
+training on one TPU device with:
+
+~~~bash
+python train_stage2_xla.py --hub-dir /content/drive/MyDrive/QIXI_2B_Hub \
+  --profile 2b --steps 500 --checkpoint-minutes 15 \
+  --checkpoint-every-steps 100 --resume
+~~~
+
+This path keeps BF16 model weights resident on the XLA device and rotates
+gradient updates among Sensory/JEPA, Memory/Priors, three cortical stage
+windows, and Planner/Affect. It uses CPU-offloaded factored optimizer state;
+it does not load or swap raw model weights from Drive per step. Use the
+reported HBM `bytes_limit` and `bytes_used` as the source of truth for the
+allocated runtime. Do not treat a planned memory estimate as a fit guarantee.
 
 ### Build and training entrypoints
 

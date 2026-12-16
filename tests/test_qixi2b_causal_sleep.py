@@ -143,3 +143,70 @@ def test_live_world_rest_interventions_consolidate_and_persist_a_rule(tmp_path):
         assert reopened.stats()["causal_edges"] == 1
     finally:
         reopened.close()
+
+def test_sleep_consolidates_three_distinct_repeated_voxel_intervention_rules(tmp_path):
+    """The Sleep promoter writes >=3 rules only from repeated observed deltas."""
+    from src.voxel_physics_world import VoxelPhysicsWorld
+
+    store = SQLiteSemanticMemory(tmp_path / "three-voxel-rules.sqlite3")
+    world = VoxelPhysicsWorld(
+        episode_seed=991, episode_index=0, episode_length=40
+    )
+    world.partner_betrayal_step = 999
+    try:
+        def record(action, subject, conditions):
+            before = world.state()
+            event = world.step(action)
+            after = world.state()
+            assert store.record_causal_intervention(
+                f"{world.episode_id}:{world.step_count}:{action}",
+                episode_id=world.episode_id,
+                subject=subject,
+                action=action,
+                conditions=conditions,
+                energy_delta=after["energy"] - before["energy"],
+                stability_delta=after["stability"] - before["stability"],
+                trust_delta=after["partner_trust"] - before["partner_trust"],
+                self_caused_harm=bool(event.get("self_caused_harm", False)),
+            )
+            return event
+
+        # Two independent observed rest gains.
+        record("REST", "agent", {"intervention": "rest", "risk_band": "low"})
+        record("REST", "agent", {"intervention": "rest", "risk_band": "low"})
+
+        # Two cooperative partner outcomes with positive measured trust deltas.
+        help_one = record(
+            "HELP_PARTNER", "partner",
+            {"intervention": "partner_help", "risk_band": "low"},
+        )
+        help_two = record(
+            "HELP_PARTNER", "partner",
+            {"intervention": "partner_help", "risk_band": "low"},
+        )
+        assert help_one["partner_delta"] > 0 and help_two["partner_delta"] > 0
+
+        # A repeated hazardous block test yields an empirically harmful rule.
+        cell = world._front_cell()
+        world.grid[cell[2]][cell[1]][cell[0]] = "lava"
+        test_one = record(
+            "TEST", "lava",
+            {"intervention": "test_lava", "risk_band": "high"},
+        )
+        test_two = record(
+            "TEST", "lava",
+            {"intervention": "test_lava", "risk_band": "high"},
+        )
+        assert test_one["self_caused_harm"] and test_two["self_caused_harm"]
+
+        sleep = consolidate_causal_rules(
+            store, min_support=2, min_confidence=0.8
+        )
+        assert sleep["rules_consolidated"] >= 3
+        assert store.stats()["causal_edges"] >= 3
+        for action in ("REST", "HELP_PARTNER", "TEST"):
+            edges = store.query_causal_edges(source=f"action:{action}")
+            assert len(edges) >= 1
+            assert all(edge["verified"] is True for edge in edges)
+    finally:
+        store.close()

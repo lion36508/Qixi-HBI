@@ -9,6 +9,7 @@ from torch.nn import functional as F
 
 from .actions import ACTION_NAMES
 from .ops_3d_lowbit import BudgetedMLP
+from .evolutionary_priors import EvolutionaryPriorCore
 
 
 def expected_free_energy(
@@ -57,13 +58,25 @@ class PlannerAffect(nn.Module):
     )
 
     def __init__(self, d_model: int = 2048, budget: int = 120_000_000,
-                 affect_tau: float = 5.0) -> None:
+                 affect_tau: float = 5.0, min_ticks: int = 1,
+                 max_ticks: int = 16) -> None:
         super().__init__()
         if int(d_model) < 39:
             raise ValueError("planner d_model must be at least 39")
         if not math.isfinite(float(affect_tau)) or float(affect_tau) <= 0:
             raise ValueError("affect_tau must be finite and positive")
-        self.policy = BudgetedMLP(d_model, int(budget), depth=4)
+        self.priors = EvolutionaryPriorCore(
+            d_latent=int(d_model), n_actions=len(ACTION_NAMES),
+            min_ticks=min_ticks, max_ticks=max_ticks,
+        )
+        prior_parameters = sum(parameter.numel() for parameter in self.priors.parameters())
+        policy_budget = int(budget) - prior_parameters
+        if policy_budget < 2 * int(d_model) * 4:
+            raise ValueError(
+                f"planner budget {budget} cannot hold evolutionary priors "
+                f"({prior_parameters} parameters) and a depth-4 policy"
+            )
+        self.policy = BudgetedMLP(d_model, policy_budget, depth=4)
         self.shield = HardSafetyShield()
         self.affect_tau = float(affect_tau)
 
@@ -78,6 +91,7 @@ class PlannerAffect(nn.Module):
         success_signal: torch.Tensor | float | None = None,
         obstruction_signal: torch.Tensor | float | None = None,
         imagined_trajectories: torch.Tensor | None = None,
+        prior_outputs: dict[str, torch.Tensor] | None = None,
     ) -> dict[str, torch.Tensor | None]:
         if not math.isfinite(float(dt)) or float(dt) < 0:
             raise ValueError("affect dt must be finite and non-negative")
@@ -93,6 +107,12 @@ class PlannerAffect(nn.Module):
         risk = torch.sigmoid(risk_logits)
         ambiguity = torch.sigmoid(ambiguity_logits)
         epistemic_value = torch.sigmoid(epistemic_logits)
+        curiosity_gain = None
+        if prior_outputs is not None:
+            curiosity_gain = prior_outputs["curiosity_gain"].to(
+                device=epistemic_value.device, dtype=epistemic_value.dtype
+            )
+            epistemic_value = epistemic_value * curiosity_gain.unsqueeze(-1)
         efe = expected_free_energy(preference, risk, ambiguity, epistemic_value)
         rollout_candidate_efe = None
         if imagined_trajectories is not None:
@@ -114,6 +134,8 @@ class PlannerAffect(nn.Module):
             rollout_risk = torch.sigmoid(rollout_features[..., 8:16])
             rollout_ambiguity = torch.sigmoid(rollout_features[..., 16:24])
             rollout_epistemic = torch.sigmoid(rollout_features[..., 24:32])
+            if curiosity_gain is not None:
+                rollout_epistemic = rollout_epistemic * curiosity_gain[:, None, None]
             rollout_matrix = expected_free_energy(
                 rollout_preference, rollout_risk,
                 rollout_ambiguity, rollout_epistemic,
@@ -221,13 +243,31 @@ class PlannerAffect(nn.Module):
             (stress, fear, anger, guilt, sadness, coupled_bond, benign_humor),
             dim=-1,
         )
+        if prior_outputs is not None:
+            trusted_bond = prior_outputs["coupled_bond"].to(
+                device=affect.device, dtype=affect.dtype
+            )
+            affect = torch.cat(
+                (affect[:, :5], (2.0 * trusted_bond - 1.0).unsqueeze(-1), affect[:, 6:]),
+                dim=-1,
+            )
 
         repair_drive = affect[:, 3].clamp_min(0.0)
         # The current action set's seventh index is HELP_PARTNER. The hard
         # allowlist remains a separate final masking layer.
         repair_bias = F.pad(repair_drive.unsqueeze(-1), (6, 1))
         efe = efe - repair_bias
-        action_scores = self.shield.mask_scores(-efe)
+        unmasked_scores = -efe
+        if prior_outputs is not None:
+            reflex_gate = prior_outputs["sys1_gate"].to(
+                device=unmasked_scores.device, dtype=unmasked_scores.dtype
+            )
+            reflex_logits = prior_outputs["reflex_action_logits"].to(
+                device=unmasked_scores.device, dtype=unmasked_scores.dtype
+            )
+            unmasked_scores = unmasked_scores + reflex_gate.unsqueeze(-1) * reflex_logits
+        # This is the final in-model allowlist: System-1 cannot bypass it.
+        action_scores = self.shield.mask_scores(unmasked_scores)
         probabilities = torch.softmax(action_scores, dim=-1)
         return {
             "action_scores": action_scores,

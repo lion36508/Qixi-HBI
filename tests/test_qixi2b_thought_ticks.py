@@ -81,3 +81,21 @@ def test_uncertain_input_uses_all_cortical_stages():
     result = core(torch.zeros(1, 2, 256))
     assert result["cortical_stages_used"].tolist() == [4]
     assert result["cortical_halted"].tolist() == [False]
+
+def test_static_xla_unroll_is_also_stable_during_policy_evaluation():
+    core = CorticalThoughtCore(
+        d_model=256, budget=500_000, stages=4,
+        sparse_banks=4, top_k=2,
+        min_cortical_stages=2, min_thought_ticks=1, max_thought_ticks=8,
+        certainty_target=1.0,
+        cortex_shape=(4, 4, 4), cortex_channels=4,
+        gradient_checkpointing=False,
+    )
+    core.static_training = True
+    core.eval()
+    result = core(
+        torch.zeros(1, 2, 256),
+        tick_budget=torch.tensor([4.0]),
+    )
+    assert result["thought_ticks"].tolist() == [4]
+    assert result["cortical_stages_used"].tolist() == [3]

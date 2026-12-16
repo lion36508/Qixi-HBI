@@ -142,9 +142,13 @@ class CorticalVoxelStage(nn.Module):
 
         kernel = ternary_ste(self.conv_weight) * self.cross_mask.to(self.conv_weight.device)
         edge_weight = ternary_ste(self.white_matter_weights).transpose(0, 1)
-        voltage = torch.zeros_like(sequence[:, 0])
-        previous_spikes = torch.zeros_like(voltage)
+        # Keep LIF membrane potential in FP32 even when the surrounding
+        # QIXI model runs BF16 on a TPU; spikes are cast back for voxel traffic.
+        voltage = torch.zeros_like(sequence[:, 0], dtype=torch.float32)
+        previous_spikes = torch.zeros_like(sequence[:, 0])
         outputs = []
+        spike_total = torch.zeros((), device=x.device, dtype=torch.float32)
+        spike_elements = 0
         for tick in range(steps):
             local = F.conv3d(
                 previous_spikes, kernel.to(dtype=previous_spikes.dtype), padding=1
@@ -161,11 +165,16 @@ class CorticalVoxelStage(nn.Module):
             current = sequence[:, tick] + local + white_matter
             if memory_sequence is not None:
                 current = current + memory_sequence[:, tick]
-            voltage = 0.85 * voltage + current
-            spikes = lif_spike(voltage - 1.0)
-            voltage = voltage - spikes.detach()
-            previous_spikes = spikes
-            outputs.append(sequence[:, tick] + spikes)
+            voltage = 0.85 * voltage + current.float()
+            spikes_fp32 = lif_spike(voltage - 1.0)
+            spike_total = spike_total + spikes_fp32.detach().sum()
+            spike_elements += spikes_fp32.numel()
+            voltage = voltage - spikes_fp32.detach()
+            previous_spikes = spikes_fp32.to(dtype=sequence.dtype)
+            outputs.append(sequence[:, tick] + previous_spikes)
+        self.last_spike_fraction = (
+            spike_total / max(1, spike_elements)
+        ).detach()
         return torch.stack(outputs, dim=1).reshape(batch, steps, width)
 
 class CorticalThoughtCore(nn.Module):
@@ -190,6 +199,8 @@ class CorticalThoughtCore(nn.Module):
         if not isinstance(gradient_checkpointing, bool):
             raise ValueError("gradient_checkpointing must be a boolean")
         self.gradient_checkpointing = gradient_checkpointing
+        self.static_training = False
+        self.train_ticks = 4
         self.cortex_shape = tuple(map(int, cortex_shape))
         self.cortex_channels = int(cortex_channels)
         if math.prod(self.cortex_shape) * self.cortex_channels != self.d_model:
@@ -229,18 +240,67 @@ class CorticalThoughtCore(nn.Module):
         )
         self.fixed_parameter_count = fixed
         self.refiner = BudgetedMLP(self.d_model, int(budget) - fixed, depth=self.stages)
-    def forward(self, latent: torch.Tensor,
-                memory_context: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+    def forward(
+        self,
+        latent: torch.Tensor,
+        memory_context: torch.Tensor | None = None,
+        tick_budget: torch.Tensor | float | None = None,
+    ) -> dict[str, torch.Tensor]:
         x = latent
+        batch = x.shape[0]
         use_checkpoint = (
             self.training and self.gradient_checkpointing and torch.is_grad_enabled()
         )
-        # Confidence-gated cortical exit: easy inputs can stop before all
-        # configured stages. The gate is checked after every stage, but cannot
-        # halt before min_cortical_stages have run.
-        cortical_halted = torch.zeros(x.shape[0], dtype=torch.bool, device=x.device)
-        cortical_stages_used = 0
-        for index in range(self.stages):
+        if tick_budget is None:
+            requested_ticks = torch.full(
+                (batch,), float(self.max_thought_ticks),
+                device=x.device, dtype=torch.float32,
+            )
+        else:
+            requested_ticks = torch.as_tensor(
+                tick_budget, device=x.device, dtype=torch.float32
+            ).reshape(-1)
+            if requested_ticks.numel() == 1:
+                requested_ticks = requested_ticks.expand(batch)
+            if requested_ticks.shape != (batch,) or not torch.isfinite(requested_ticks).all():
+                raise ValueError("tick_budget must be a finite scalar or one value per sample")
+            requested_ticks = requested_ticks.clamp(
+                float(self.min_thought_ticks), float(self.max_thought_ticks)
+            )
+        budget_ticks = requested_ticks.detach().ceil().long().clamp(
+            self.min_thought_ticks, self.max_thought_ticks
+        )
+        if self.static_training:
+            budget_ticks = budget_ticks.clamp_max(
+                min(self.max_thought_ticks, max(self.min_thought_ticks, int(self.train_ticks)))
+            )
+
+        # System-1 shortens both the recurrent tick loop and the number of
+        # expensive cortical stages. A smooth gate still carries gradients
+        # from the prior controller into every executed recurrent update.
+        tick_span = max(1, self.max_thought_ticks - self.min_thought_ticks)
+        stage_fraction = (
+            (requested_ticks - float(self.min_thought_ticks)) / float(tick_span)
+        ).clamp(0.0, 1.0)
+        stage_budget = (
+            self.min_cortical_stages
+            + stage_fraction * (self.stages - self.min_cortical_stages)
+        ).detach().ceil().long().clamp(
+            self.min_cortical_stages, self.stages
+        )
+        global_stage_limit = stage_budget.max().clone()
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(
+                global_stage_limit, op=torch.distributed.ReduceOp.MAX
+            )
+        max_stage_runs = (
+            self.stages if self.static_training
+            else int(global_stage_limit.item())
+        )
+
+        cortical_halted = torch.zeros(batch, dtype=torch.bool, device=x.device)
+        cortical_stages_used = torch.zeros(batch, dtype=torch.long, device=x.device)
+        for index in range(max_stage_runs):
             previous_x = x
             voxel_stage = self.voxel_stages[index]
             stage_memory = memory_context if index == 0 else None
@@ -264,8 +324,13 @@ class CorticalThoughtCore(nn.Module):
                 stage_x = voxel_stage(x, stage_memory)
                 stage_x = self.refiner.forward_stage(index, stage_x)
 
-            # Freeze samples already accepted by the cortical confidence gate.
-            x = torch.where(cortical_halted[:, None, None], previous_x, stage_x)
+            stage_active = (~cortical_halted) & (index < stage_budget)
+            x = torch.where(stage_active[:, None, None], stage_x, previous_x)
+            cortical_stages_used = torch.where(
+                stage_active,
+                torch.full_like(cortical_stages_used, index + 1),
+                cortical_stages_used,
+            )
             stage_scores = self.router(x.mean(dim=1))
             stage_probs = torch.softmax(stage_scores.float(), dim=-1).clamp_min(1e-9)
             stage_entropy = -(stage_probs * stage_probs.log()).sum(dim=-1)
@@ -273,51 +338,59 @@ class CorticalThoughtCore(nn.Module):
                 1.0 - stage_entropy / math.log(self.sparse_banks)
             ).clamp(0.0, 1.0)
             if index + 1 >= self.min_cortical_stages:
-                cortical_halted = (
-                    cortical_halted
-                    | stage_certainty.detach().ge(self.certainty_target)
+                cortical_halted = cortical_halted | (
+                    stage_active & stage_certainty.detach().ge(self.certainty_target)
                 )
-            cortical_stages_used = index + 1
 
-            if index + 1 >= self.min_cortical_stages:
-                local_halted = bool(cortical_halted.all())
-                all_ranks_halted = local_halted
+            if not (self.static_training):
+                local_done = bool(
+                    (cortical_halted | ((index + 1) >= stage_budget)).all()
+                )
+                all_ranks_done = local_done
                 if torch.distributed.is_available() and torch.distributed.is_initialized():
-                    # Every rank participates at every gate boundary to avoid
-                    # divergent FSDP stage calls and collective deadlocks.
-                    halt_flag = torch.tensor(
-                        int(local_halted), dtype=torch.int32, device=x.device
+                    done_flag = torch.tensor(
+                        int(local_done), dtype=torch.int32, device=x.device
                     )
                     torch.distributed.all_reduce(
-                        halt_flag, op=torch.distributed.ReduceOp.MIN
+                        done_flag, op=torch.distributed.ReduceOp.MIN
                     )
-                    all_ranks_halted = bool(halt_flag.item())
-                if all_ranks_halted:
+                    all_ranks_done = bool(done_flag.item())
+                if all_ranks_done:
                     break
 
-        # Recurrent cortical-bank feedback supplies 1..16 adaptive thought
-        # ticks after the confidence-gated 3D cortical stage sequence.
-        halted_at = torch.zeros(x.shape[0], dtype=torch.long, device=x.device)
-        selected = torch.zeros(
-            (x.shape[0], self.top_k), dtype=torch.long, device=x.device
-        )
-        certainty = torch.zeros(x.shape[0], dtype=torch.float32, device=x.device)
+        halted_at = torch.zeros(batch, dtype=torch.long, device=x.device)
+        selected = torch.zeros((batch, self.top_k), dtype=torch.long, device=x.device)
+        certainty = torch.zeros(batch, dtype=torch.float32, device=x.device)
         scores = torch.zeros(
-            (x.shape[0], self.sparse_banks), dtype=x.dtype, device=x.device
+            (batch, self.sparse_banks), dtype=x.dtype, device=x.device
         )
-        for tick in range(self.max_thought_ticks):
+        global_tick_limit = budget_ticks.max().clone()
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(
+                global_tick_limit, op=torch.distributed.ReduceOp.MAX
+            )
+        max_tick_runs = (
+            min(self.max_thought_ticks, max(self.min_thought_ticks, int(self.train_ticks)))
+            if self.static_training
+            else int(global_tick_limit.item())
+        )
+        for tick in range(max_tick_runs):
             pooled = x.mean(dim=1)
             scores = self.router(pooled)
             selected = torch.topk(scores, k=self.top_k, dim=-1).indices
             selected_weights = self.bank_weights.index_select(0, selected.reshape(-1))
             selected_weights = selected_weights.reshape(
-                x.shape[0], self.top_k, self.d_model, self.d_model
+                batch, self.top_k, self.d_model, self.d_model
             )
             ternary_weights = ternary_ste(selected_weights).to(dtype=x.dtype)
             bank_states = torch.einsum("btd,bkdo->bkto", x, ternary_weights)
             update = bank_states.mean(dim=1) / math.sqrt(self.top_k * self.d_model)
-            active = halted_at.eq(0)
-            x = x + torch.where(active[:, None, None], update, torch.zeros_like(update))
+            active = halted_at.eq(0) & (tick < budget_ticks)
+            smooth_tick_gate = torch.sigmoid(
+                6.0 * (requested_ticks - (float(tick) + 0.5))
+            )
+            gated_update = update * smooth_tick_gate[:, None, None].to(update.dtype)
+            x = x + torch.where(active[:, None, None], gated_update, torch.zeros_like(update))
 
             scores = self.router(x.mean(dim=1))
             probs = torch.softmax(scores.float(), dim=-1).clamp_min(1e-9)
@@ -328,20 +401,41 @@ class CorticalThoughtCore(nn.Module):
                 halted_at = torch.where(
                     newly_halted, torch.full_like(halted_at, tick + 1), halted_at
                 )
-            if tick + 1 >= self.min_thought_ticks and bool(halted_at.gt(0).all()):
-                break
 
-        thought_ticks = torch.where(
-            halted_at.gt(0), halted_at,
-            torch.full_like(halted_at, self.max_thought_ticks),
-        )
+            if not (self.static_training):
+                locally_finished = bool(
+                    (halted_at.gt(0) | ((tick + 1) >= budget_ticks)).all()
+                )
+                all_ranks_finished = locally_finished
+                if torch.distributed.is_available() and torch.distributed.is_initialized():
+                    finished_flag = torch.tensor(
+                        int(locally_finished), dtype=torch.int32, device=x.device
+                    )
+                    torch.distributed.all_reduce(
+                        finished_flag, op=torch.distributed.ReduceOp.MIN
+                    )
+                    all_ranks_finished = bool(finished_flag.item())
+                if all_ranks_finished:
+                    break
+
+        thought_ticks = torch.where(halted_at.gt(0), halted_at, budget_ticks)
         critic_uncertainty = 1.0 - certainty
+        spike_fractions = [
+            getattr(stage, "last_spike_fraction", None)
+            for stage in self.voxel_stages[:max_stage_runs]
+        ]
+        spike_fractions = [
+            value.to(device=x.device, dtype=torch.float32)
+            for value in spike_fractions if isinstance(value, torch.Tensor)
+        ]
+        active_spike_fraction = (
+            torch.stack(spike_fractions).mean()
+            if spike_fractions else torch.zeros((), device=x.device, dtype=torch.float32)
+        )
         return {
             "thought": x,
-            "cortical_stages_used": torch.full(
-                (x.shape[0],), cortical_stages_used,
-                dtype=torch.long, device=x.device,
-            ),
+            "active_spike_fraction": active_spike_fraction,
+            "cortical_stages_used": cortical_stages_used,
             "cortical_halted": cortical_halted,
             "bank_scores": scores,
             "selected_banks": selected,
@@ -349,4 +443,5 @@ class CorticalThoughtCore(nn.Module):
             "thought_ticks": thought_ticks,
             "critic_uncertainty": critic_uncertainty,
             "halted": halted_at.gt(0),
+            "tick_budget": requested_ticks,
         }

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+from typing import Any
 
 import torch
 from torch import nn
@@ -13,6 +14,7 @@ from .perception_io import BytePatchPerception
 from .planner_affect import PlannerAffect
 from .thought_core import CorticalThoughtCore
 from .world_jepa import WorldJEPA
+from .evolutionary_priors import PriorState
 from .runtime import model_memory_payload
 
 
@@ -80,7 +82,10 @@ class QixiNet2B(nn.Module):
             white_matter_fraction=white_matter_fraction,
             gradient_checkpointing=gradient_checkpointing,
         )
-        self.planner_affect = PlannerAffect(self.d_model, selected["planner_affect"])
+        self.planner_affect = PlannerAffect(
+            self.d_model, selected["planner_affect"],
+            min_ticks=min_thought_ticks, max_ticks=max_thought_ticks,
+        )
         # External data is deliberately not an nn.Module and never enters state_dict().
         self.permanent_store: SQLiteSemanticMemory | None = None
 
@@ -155,7 +160,11 @@ class QixiNet2B(nn.Module):
                 prosocial_signal: torch.Tensor | float | None = None,
                 success_signal: torch.Tensor | float | None = None,
                 obstruction_signal: torch.Tensor | float | None = None,
-                rollout_horizon: int = 0) -> dict[str, torch.Tensor | None]:
+                rollout_horizon: int = 0,
+                prior_state: PriorState | None = None,
+                update_prior_state: bool = True,
+                partner_delta: torch.Tensor | float | None = None,
+                actual_ok: torch.Tensor | float | None = None) -> dict[str, Any]:
         z = self.perception(byte_patches, frames)
         next_z = None
         if next_byte_patches is not None:
@@ -182,10 +191,7 @@ class QixiNet2B(nn.Module):
             )
         elif external_memory_frames is not None:
             raise ValueError("external_memory_byte_patches is required with external_memory_frames")
-        # Normalize per-sample JEPA prediction error into [0,1]. During training,
-        # only high-surprise transitions write one-shot FP32 fast memory.
-        # These episode-local buffers are not optimizer parameters; Sleep
-        # clears them and the DCP writer serializes a zeroed snapshot.
+        # Normalize per-sample JEPA prediction error before the priors use it.
         surprise_score = None
         fast_memory_write_count = 0
         if world["target"] is not None:
@@ -197,16 +203,110 @@ class QixiNet2B(nn.Module):
             ).clamp_min(1e-6)
             relative_error = prediction_error / target_energy
             surprise_score = relative_error / (1.0 + relative_error)
-            if self.training:
-                for batch_index in range(z.shape[0]):
-                    wrote = self.memory.write_one_shot(
-                        z[batch_index].detach().mean(dim=0),
-                        world["target"][batch_index].detach().mean(dim=0),
-                        float(surprise_score[batch_index].detach().cpu().item()),
-                        threshold=0.8,
-                        forgetting=0.005,
-                    )
-                    fast_memory_write_count += int(wrote)
+        # Evolutionary priors are evaluated on the same JEPA latent and typed
+        # world sensors used by the rest of the model. Stability is the integrity
+        # channel; partner trust is the social-safety channel.
+        prior_core = self.planner_affect.priors
+        if prior_state is None:
+            prior_state = prior_core.init_state(
+                z.shape[0], z.device, dtype=z.dtype
+            )
+        prior_latent = world["latent"].float()
+        latent_mean = prior_latent.mean(dim=1)
+        immune_memory_context = None
+        immune_memory_latent = None
+        if external_memory_context is not None:
+            immune_memory_context = torch.nan_to_num(
+                external_memory_context.float(),
+                nan=0.0, posinf=10.0, neginf=-10.0,
+            ).to(dtype=external_memory_context.dtype)
+            if immune_memory_context.ndim == 2:
+                immune_memory_context = immune_memory_context.unsqueeze(1)
+            if immune_memory_context.ndim != 3 or immune_memory_context.shape[-1] != self.d_model:
+                raise ValueError("external memory context must have shape [B,T,d_model]")
+            if immune_memory_context.shape[0] == 1 and z.shape[0] > 1:
+                immune_memory_context = immune_memory_context.expand(z.shape[0], -1, -1)
+            if immune_memory_context.shape[0] != z.shape[0]:
+                raise ValueError("external memory context batch dimension is not broadcastable")
+            # Score retrieved-memory tokens in the same JEPA latent space as
+            # live observations so the immune gate can reject poisoned records.
+            immune_memory_latent = self.world_model.online_encoder(
+                immune_memory_context
+            )
+        stated_conf = prior_core.predict_confidence(latent_mean)
+        if frames.shape[1] >= 8:
+            energy_need = frames[:, 0, 3].clamp(0.0, 1.0)
+            integrity_need = frames[:, 0, 4].clamp(0.0, 1.0)
+            social_need = frames[:, 5, 2].clamp(0.0, 1.0)
+            partner_features = torch.cat(
+                (frames[:, 1, :], frames[:, 5, 2:3]), dim=-1
+            )
+        else:
+            # Stage-1 text/legacy datasets do not carry the typed eight-frame
+            # environment packet; do not misread prose embeddings as body state.
+            energy_need = torch.ones_like(stated_conf)
+            integrity_need = torch.ones_like(stated_conf)
+            social_need = torch.full_like(stated_conf, 0.70)
+            partner_features = torch.zeros(
+                (z.shape[0], 7), device=z.device, dtype=z.dtype
+            )
+        needs_t = torch.stack(
+            (energy_need, integrity_need, stated_conf, social_need), dim=-1
+        )
+        partner_latent = prior_core.encode_partner(partner_features.float())
+        next_needs = None
+        if world["target"] is not None and next_frames is not None:
+            next_confidence = prior_core.predict_confidence(world["target"].float().mean(dim=1))
+            if next_frames.shape[1] >= 8:
+                next_energy = next_frames[:, 0, 3].clamp(0.0, 1.0)
+                next_integrity = next_frames[:, 0, 4].clamp(0.0, 1.0)
+                next_social = next_frames[:, 5, 2].clamp(0.0, 1.0)
+            else:
+                next_energy = torch.ones_like(next_confidence)
+                next_integrity = torch.ones_like(next_confidence)
+                next_social = torch.full_like(next_confidence, 0.70)
+            next_needs = torch.stack((
+                next_energy, next_integrity, next_confidence, next_social,
+            ), dim=-1)
+        if actual_ok is None and success_signal is not None and action_ids is not None:
+            actual_ok = success_signal
+        prior_outputs, next_prior_state = prior_core(
+            z_t=prior_latent,
+            z_partner=partner_latent,
+            needs_t=needs_t,
+            jepa_error=surprise_score,
+            partner_delta=partner_delta,
+            stated_conf=stated_conf,
+            actual_ok=actual_ok,
+            base_eta=(
+                surprise_score if surprise_score is not None
+                else torch.zeros(z.shape[0], device=z.device, dtype=z.dtype)
+            ),
+            state=prior_state,
+            next_needs=next_needs,
+            contamination_latent=immune_memory_latent,
+            update_state=update_prior_state,
+        )
+        if immune_memory_context is not None:
+            # Gate external SQLite context before it reaches the cortical memory face.
+            external_memory_context = immune_memory_context * (
+                1.0 - prior_outputs["disgust"]
+            ).view(-1, 1, 1)
+        if world["target"] is not None and self.training and update_prior_state:
+            for batch_index in range(z.shape[0]):
+                # The immune gate scales the write signal itself. Poisoned
+                # samples cannot cross the existing one-shot threshold.
+                safe_write_signal = float(
+                    prior_outputs["safe_eta"][batch_index].detach().cpu().item()
+                )
+                wrote = self.memory.write_one_shot(
+                    z[batch_index].detach().mean(dim=0),
+                    world["target"][batch_index].detach().mean(dim=0),
+                    safe_write_signal,
+                    threshold=0.8,
+                    forgetting=0.005,
+                )
+                fast_memory_write_count += int(wrote)
 
         # Keep external data out of the generic working-state pathway; it
         # enters the cortical volume through the explicit memory-interface face.
@@ -222,10 +322,42 @@ class QixiNet2B(nn.Module):
                 external_memory_context = external_memory_context.expand(-1, z.shape[1], -1)
             if external_memory_context.shape != z.shape:
                 raise ValueError("external memory context batch/time dimensions must match the latent")
-        thought = self.thought_core(
-            z + world["prediction"] + memory,
-            memory_context=external_memory_context,
+        reflex_only = (
+            not self.training
+            and bool(prior_outputs["sys1_gate"].detach().ge(0.95).all().item())
         )
+        if reflex_only:
+            # In inference, a high-confidence lethal drive bypasses the slow
+            # cortical volume entirely. The one-tick reflex is still scored by
+            # the planner and passes through its immutable HardSafetyShield.
+            thought = {
+                "thought": z + world["prediction"] + memory,
+                "cortical_stages_used": torch.zeros(
+                    z.shape[0], dtype=torch.long, device=z.device
+                ),
+                "cortical_halted": torch.zeros(
+                    z.shape[0], dtype=torch.bool, device=z.device
+                ),
+                "certainty": prior_outputs["calibrated_conf"],
+                "thought_ticks": torch.full(
+                    (z.shape[0],), self.thought_core.min_thought_ticks,
+                    dtype=torch.long, device=z.device,
+                ),
+                "critic_uncertainty": 1.0 - prior_outputs["calibrated_conf"],
+                "selected_banks": torch.zeros(
+                    (z.shape[0], self.thought_core.top_k),
+                    dtype=torch.long, device=z.device,
+                ),
+                "active_spike_fraction": torch.zeros(
+                    (), dtype=torch.float32, device=z.device
+                ),
+            }
+        else:
+            thought = self.thought_core(
+                z + world["prediction"] + memory,
+                memory_context=external_memory_context,
+                tick_budget=prior_outputs["tick_budget"],
+            )
         policy = self.planner_affect(
             thought["thought"], previous_affect,
             dt=affect_dt, harm_signal=harm_signal,
@@ -233,6 +365,7 @@ class QixiNet2B(nn.Module):
             success_signal=success_signal,
             obstruction_signal=obstruction_signal,
             imagined_trajectories=imagined_trajectories,
+            prior_outputs=prior_outputs,
         )
         return {
             "latent": z,
@@ -243,9 +376,38 @@ class QixiNet2B(nn.Module):
             "cortical_halted": thought["cortical_halted"],
             "certainty": thought["certainty"],
             "thought_ticks": thought["thought_ticks"],
+            "active_spike_pct": thought.get(
+                "active_spike_fraction", torch.zeros((), device=z.device)
+            ) * 100.0,
             "critic_uncertainty": thought["critic_uncertainty"],
             "selected_banks": thought["selected_banks"],
             "surprise_score": surprise_score,
+            "next_prior_state": next_prior_state,
+            "total_drive": prior_outputs["total_drive"],
+            "homeo_reward": prior_outputs["homeo_reward"],
+            "predicted_need_delta": prior_outputs["predicted_need_delta"],
+            "learning_progress": prior_outputs["learning_progress"],
+            "habituation": prior_outputs["habituation"],
+            "boredom": prior_outputs["boredom"],
+            "curiosity_gain": prior_outputs["curiosity_gain"],
+            "ood_energy": prior_outputs["ood_energy"],
+            "disgust": prior_outputs["disgust"],
+            "safe_eta": prior_outputs["safe_eta"],
+            "bayesian_trust": prior_outputs["bayesian_trust"],
+            "coupled_bond": prior_outputs["coupled_bond"],
+            "tom_coop_prob": prior_outputs["tom_coop_prob"],
+            "tom_loss": prior_outputs["tom_loss"],
+            "stated_conf": prior_outputs["stated_conf"],
+            "calib_error": prior_outputs["calib_error"],
+            "calibrated_conf": prior_outputs["calibrated_conf"],
+            "calibration_loss": prior_outputs["calibration_loss"],
+            "sys1_gate": prior_outputs["sys1_gate"],
+            "reflex_action_logits": prior_outputs["reflex_action_logits"],
+            "tick_budget": prior_outputs["tick_budget"],
+            "reflex_only": torch.full(
+                (z.shape[0],), reflex_only, dtype=torch.bool, device=z.device
+            ),
+            "allostasis_loss": prior_outputs["allostasis_loss"],
             "fast_memory_write_count": torch.tensor(
                 fast_memory_write_count, dtype=torch.int64, device=z.device
             ),

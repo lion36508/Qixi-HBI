@@ -79,6 +79,15 @@ def test_15m_profile_completes_finite_forward_backward_adamw_step():
         for parameter in model.parameters()
     )
     assert outputs["fast_memory_write_count"].item() == 1
+    for name in (
+        "total_drive", "homeo_reward", "boredom", "curiosity_gain",
+        "disgust", "safe_eta", "coupled_bond", "tom_coop_prob",
+        "calibrated_conf", "sys1_gate", "reflex_action_logits", "tick_budget",
+    ):
+        assert name in outputs
+        assert torch.isfinite(outputs[name]).all()
+    assert model.parameter_breakdown()["planner_affect"] == profile["model_kwargs"]["budgets"]["planner_affect"]
+    assert outputs["tick_budget"].shape == (1,)
     assert torch.count_nonzero(model.memory.fast_state).item() > 0
     assert torch.count_nonzero(model.memory.working_slots).item() > 0
     assert torch.isfinite(model.memory.fast_state).all()

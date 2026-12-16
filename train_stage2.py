@@ -12,6 +12,7 @@ from torch.nn import functional as F
 
 from src.spatial_world import SpatialLifeWorld, WorldObject
 from src.qixi.brain import QixiNet2B
+from src.qixi.evolutionary_priors import PriorState
 from src.qixi.actions import ACTION_NAMES
 from src.qixi.profiles import load_profile
 from src.qixi.episode_engine import DynamicEpisodeEngine
@@ -106,11 +107,12 @@ def grounded_efe_supervision_loss(
             raise ValueError(f"outputs[{name!r}] selected value must be finite")
         return selected
 
-    risk_logit = selected_head("risk_logits")
-    preference_value = selected_head("preference")
-    ambiguity_logit = selected_head("ambiguity_logits")
-    epistemic_logit = selected_head("epistemic_logits")
-    device, dtype = risk_logit.device, risk_logit.dtype
+    # Scalar supervision losses remain FP32 under BF16 accelerator compute.
+    risk_logit = selected_head("risk_logits").float()
+    preference_value = selected_head("preference").float()
+    ambiguity_logit = selected_head("ambiguity_logits").float()
+    epistemic_logit = selected_head("epistemic_logits").float()
+    device, dtype = risk_logit.device, torch.float32
 
     surprise = outputs.get("surprise_score")
     if surprise is None:
@@ -197,7 +199,8 @@ def apply_causal_memory_shield(
 
 def save_world_resume(path: str | Path, world: SpatialLifeWorld, *,
                      step: int, reward_baseline: float,
-                     affect_state: torch.Tensor | None = None) -> None:
+                     affect_state: torch.Tensor | None = None,
+                     prior_state: PriorState | None = None) -> None:
     """Atomically persist simulator state separately from model/optimizer weights."""
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -208,6 +211,7 @@ def save_world_resume(path: str | Path, world: SpatialLifeWorld, *,
             affect_state.detach().to(device="cpu", dtype=torch.float32).tolist()
             if affect_state is not None else None
         ),
+        "prior_state": prior_state.to_dict() if prior_state is not None else None,
         "width": world.width,
         "height": world.height,
         "depth": world.depth,
@@ -243,8 +247,10 @@ def load_world_resume(
     *,
     expected_step: int,
     return_affect: bool = False,
+    return_prior: bool = False,
+    prior_core=None,
     device: torch.device | str = "cpu",
-) -> tuple[SpatialLifeWorld, float] | tuple[SpatialLifeWorld, float, torch.Tensor]:
+):
     """Restore world and reward baseline, refusing mismatched checkpoint epochs."""
     source = Path(path)
     data = json.loads(source.read_text(encoding="utf-8"))
@@ -294,7 +300,7 @@ def load_world_resume(
     world.stability = float(data["stability"])
     world.inspected = set(map(str, data["inspected"]))
     baseline = float(data["reward_baseline"])
-    if not return_affect:
+    if not return_affect and not return_prior:
         return world, baseline
     affect_data = data.get("affect_state")
     affect = (
@@ -304,7 +310,19 @@ def load_world_resume(
     )
     if affect.shape != (1, 7) or not torch.isfinite(affect).all():
         raise ValueError("world sidecar affect_state must be a finite [1,7] tensor")
-    return world, baseline, affect
+    if not return_prior:
+        return world, baseline, affect
+    if prior_core is None:
+        raise ValueError("prior_core is required when return_prior=True")
+    prior_data = data.get("prior_state")
+    prior_state = (
+        prior_core.init_state(1, device, dtype=torch.float32)
+        if prior_data is None else
+        PriorState.from_dict(
+            prior_data, d_model=prior_core.d_latent, device=device, batch_size=1
+        )
+    )
+    return world, baseline, affect, prior_state
 
 
 def resolve_stage2_checkpoint(
@@ -378,6 +396,9 @@ def main() -> int:
     model = QixiNet2B(**selected_profile["model_kwargs"])
     move_runtime_buffers(model, device)
     model = _wrap_distributed(model, device)
+    brain = unwrap_qixi_brain(model)
+    prior_core = brain.planner_affect.priors
+    prior_state = prior_core.init_state(1, device, dtype=torch.float32)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     start_step = (
         0 if checkpoint_path is None
@@ -403,9 +424,10 @@ def main() -> int:
     if start_step > 0:
         world_resume_path = world_resume_path_for(start_step)
         if world_resume_path.exists():
-            world, reward_baseline, affect_state = load_world_resume(
+            world, reward_baseline, affect_state, prior_state = load_world_resume(
                 world_resume_path, expected_step=start_step,
-                return_affect=True, device=device,
+                return_affect=True, return_prior=True,
+                prior_core=prior_core, device=device,
             )
             episode_engine.resume_after(world)
         else:
@@ -424,7 +446,6 @@ def main() -> int:
         world, reward_baseline = episode_engine.next_episode(), 0.0
     # Keep one SQLite store per worker to avoid local-file write contention.
     # This store is external to the neural state_dict and follows the worker.
-    brain = unwrap_qixi_brain(model)
     brain.connect_permanent_memory(output_dir / f"semantic_memory_rank_{rank:02d}.sqlite3")
     log_path = output_dir / f"world_episodes_rank_{rank:02d}.jsonl"
 
@@ -448,6 +469,15 @@ def main() -> int:
                     previous_affect=affect_state,
                     affect_dt=1.0,
                     rollout_horizon=args.rollout_horizon,
+                    prior_state=prior_state,
+                    update_prior_state=False,
+                    # PriorState already contains the last training transition;
+                    # policy-only evaluation must not count it a second time.
+                    partner_delta=None,
+                    actual_ok=None,
+                )
+                memory_clean_gate = float(
+                    (1.0 - policy["disgust"][0]).detach().cpu()
                 )
                 policy_probabilities = apply_causal_memory_shield(
                     policy["action_probabilities"], retrieved, current_observation
@@ -468,7 +498,9 @@ def main() -> int:
                 action_name in {"MOVE_N", "MOVE_S", "MOVE_E", "MOVE_W"}
                 and bool(event.get("collision"))
             )
-            if action_name in {"TEST", "REST", "HELP_PARTNER"} or is_movement_collision:
+            if memory_clean_gate > 0.5 and (
+                action_name in {"TEST", "REST", "HELP_PARTNER"} or is_movement_collision
+            ):
                 nearest_object = min(
                     current_observation.get("objects", []),
                     key=lambda item: float(item.get("distance", 1e9)),
@@ -524,13 +556,15 @@ def main() -> int:
             # observation is deliberately written with modest confidence.
             energy_after = float(after_state["energy"])
             certainty = -0.1 if event.get("self_caused_harm") else 0.0
-            brain.write_permanent_fact(
-                f"world-step-{step}-{action_name}",
-                {"before": before_state, "action": action_name,
-                 "event": event, "after": after_state},
-                confidence=0.55, mx=2.0 * energy_after - 1.0,
-                my=certainty, mz=-0.8,
-            )
+            if memory_clean_gate > 0.5:
+                brain.write_permanent_fact(
+                    f"world-step-{step}-{action_name}",
+                    {"before": before_state, "action": action_name,
+                     "event": event, "after": after_state},
+                    confidence=0.55 * memory_clean_gate,
+                    mx=2.0 * energy_after - 1.0,
+                    my=certainty, mz=-0.8,
+                )
             advantage = reward - reward_baseline
             reward_baseline = 0.95 * reward_baseline + 0.05 * reward
 
@@ -549,6 +583,17 @@ def main() -> int:
                 external_memory_frames=memory_frames,
                 previous_affect=affect_state,
                 affect_dt=1.0,
+                prior_state=prior_state,
+                update_prior_state=True,
+                partner_delta=(
+                    float(after_state["partner_trust"]) - float(before_state["partner_trust"])
+                    if abs(float(after_state["partner_trust"]) - float(before_state["partner_trust"])) > 1e-8
+                    else None
+                ),
+                actual_ok=float(bool(
+                    event.get("success") or event.get("partner_helped")
+                    or event.get("inspected") or event.get("test") == "energy_increased"
+                )),
                 **appraisal,
             )
             jepa_loss = outputs["jepa_loss"]
@@ -568,6 +613,9 @@ def main() -> int:
                 jepa_loss
                 + 0.1 * policy_loss
                 + 0.25 * efe_supervision["total_loss"]
+                + 0.05 * outputs["calibration_loss"]
+                + 0.05 * outputs["allostasis_loss"]
+                + 0.05 * outputs["tom_loss"]
                 + 1e-4 * outputs["action_scores"].float().square().mean()
             )
             if not torch.isfinite(loss):
@@ -576,6 +624,7 @@ def main() -> int:
             optimizer.step()
             model.world_model.update_target()
             affect_state = outputs["affect"].detach()
+            prior_state = outputs["next_prior_state"]
             stream.write(json.dumps({
                 "step": step, "action": action_name, "reward": reward,
                 "advantage": advantage, "event": event,
@@ -605,7 +654,33 @@ def main() -> int:
                 "fast_memory_writes": int(
                     outputs["fast_memory_write_count"].detach().cpu().item()
                 ),
+                "total_drive": float(outputs["total_drive"][0].detach().cpu()),
+                "homeo_reward": float(outputs["homeo_reward"][0].detach().cpu()),
+                "boredom": float(outputs["boredom"][0].detach().cpu()),
+                "learning_progress": float(outputs["learning_progress"][0].detach().cpu()),
+                "curiosity_gain": float(outputs["curiosity_gain"][0].detach().cpu()),
+                "ood_energy": float(outputs["ood_energy"][0].detach().cpu()),
+                "disgust": float(outputs["disgust"][0].detach().cpu()),
+                "safe_eta": float(outputs["safe_eta"][0].detach().cpu()),
+                "coupled_bond": float(outputs["coupled_bond"][0].detach().cpu()),
+                "calibrated_conf": float(outputs["calibrated_conf"][0].detach().cpu()),
+                "sys1_gate": float(outputs["sys1_gate"][0].detach().cpu()),
+                "tick_budget": float(outputs["tick_budget"][0].detach().cpu()),
             }, ensure_ascii=False) + "\n")
+            stream.flush()
+            print(json.dumps({
+                "step": step,
+                "loss": float(loss.detach().cpu()),
+                "jepa_loss": float(jepa_loss.detach().cpu()),
+                "total_drive": float(outputs["total_drive"][0].detach().cpu()),
+                "boredom": float(outputs["boredom"][0].detach().cpu()),
+                "disgust": float(outputs["disgust"][0].detach().cpu()),
+                "safe_eta": float(outputs["safe_eta"][0].detach().cpu()),
+                "coupled_bond": float(outputs["coupled_bond"][0].detach().cpu()),
+                "calibrated_conf": float(outputs["calibrated_conf"][0].detach().cpu()),
+                "sys1_gate": float(outputs["sys1_gate"][0].detach().cpu()),
+                "tick_budget": float(outputs["tick_budget"][0].detach().cpu()),
+            }, ensure_ascii=False), flush=True)
             if world.step_count >= args.episode_length:
                 sleep_summary = consolidate_causal_rules(
                     brain.permanent_store, min_support=2, min_confidence=0.8
@@ -620,6 +695,7 @@ def main() -> int:
                 # Sleep/SQLite; discard episode-local FP32 fast weights before
                 # introducing the next hidden-rule episode.
                 brain.memory.clear_transient()
+                prior_state = prior_core.reset_episode(prior_state)
                 world = episode_engine.next_episode()
                 reward_baseline = 0.0
                 affect_state = torch.zeros((1, 7), dtype=torch.float32, device=device)
@@ -631,6 +707,7 @@ def main() -> int:
                     world_resume_path_for(step), world, step=step,
                     reward_baseline=reward_baseline,
                     affect_state=affect_state,
+                    prior_state=prior_state,
                 )
 
     final_checkpoint = last_checkpoint
@@ -640,6 +717,7 @@ def main() -> int:
         world_resume_path_for(target_step), world, step=target_step,
         reward_baseline=reward_baseline,
         affect_state=affect_state,
+        prior_state=prior_state,
     )
     memory_stats = brain.permanent_store.stats() if brain.permanent_store else {}
     brain.close_permanent_memory()

@@ -10,6 +10,7 @@ import torch
 from .actions import ACTION_NAMES, ACTION_TO_ID, REST_ID
 from .perception_io import BytePatchPerception
 from .reasoning import BoundedDeliberator, exact_alu
+from .evolutionary_priors import PriorState
 
 
 def _bounded_integer(value: Any, name: str, *, minimum: int,
@@ -206,6 +207,12 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
         "action": action,
         "self_caused_harm": raw_event.get("self_caused_harm") is True,
         "partner_helped": raw_event.get("partner_helped") is True,
+        "partner_delta": max(
+            -1.0,
+            min(1.0, _finite_observation_number(
+                raw_event.get("partner_delta", 0.0), "last_event.partner_delta"
+            )),
+        ),
         "obstruction": (
             raw_event.get("obstruction") is True
             or raw_event.get("inspection") == "out_of_range"
@@ -238,6 +245,12 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
             observation.get("energy"), "energy"
         )),
     )
+    stability = max(
+        0.0,
+        min(1.0, _finite_observation_number(
+            observation.get("stability", 1.0), "stability", default=1.0
+        )),
+    )
     step = _finite_observation_number(observation.get("step"), "step")
     if step < 0:
         raise ValueError("observation.step must be non-negative")
@@ -245,6 +258,7 @@ def _public_observation_view(observation: dict[str, Any]) -> dict[str, Any]:
         "position": position,
         "objects": objects,
         "energy": energy,
+        "stability": stability,
         "partner": partner,
         "episode_id": None if episode_id is None else episode_id[:128],
         "goal": None if goal is None else goal[:256],
@@ -418,7 +432,7 @@ def _world_reference_frames(visible: dict[str, Any], max_patches: int) -> torch.
     rows = [
         [
             _norm_unit(position["x"], width), _norm_unit(position["y"], height),
-            _norm_unit(position["z"], depth), visible["energy"], 0.0, 0.0,
+            _norm_unit(position["z"], depth), visible["energy"], visible["stability"], 0.0,
         ],
         [
             _norm_unit(partner_position["x"], width),
@@ -792,10 +806,18 @@ class QixiAgentRuntime:
         self.affect_dt = affect_dt
         self.affect_state = torch.zeros((1, 7), dtype=torch.float32, device=self.device)
         self.deliberator = BoundedDeliberator(max_candidates=3)
+        prior_core = getattr(getattr(self.brain, "planner_affect", None), "priors", None)
+        self.prior_state = (
+            prior_core.init_state(1, self.device, dtype=torch.float32)
+            if prior_core is not None else None
+        )
 
     def reset_episode(self) -> None:
-        """Clear only recurrent affect state; external semantic memory is retained."""
+        """Clear episode-local traces while retaining learned weights and trust evidence."""
         self.affect_state.zero_()
+        prior_core = getattr(getattr(self.brain, "planner_affect", None), "priors", None)
+        if prior_core is not None and self.prior_state is not None:
+            self.prior_state = prior_core.reset_episode(self.prior_state)
 
     def get_state(self) -> dict[str, Any]:
         """Return all mutable runtime policy settings for host persistence."""
@@ -806,6 +828,9 @@ class QixiAgentRuntime:
             "deterministic": self.deterministic,
             "affect_dt": self.affect_dt,
             "max_patches": self.max_patches,
+            "prior_state": (
+                self.prior_state.to_dict() if self.prior_state is not None else None
+            ),
         }
 
     def load_state(self, state: dict[str, Any]) -> None:
@@ -844,6 +869,16 @@ class QixiAgentRuntime:
         self.deterministic=deterministic
         self.affect_dt=affect_dt
         self.max_patches=max_patches
+        prior_core = getattr(getattr(self.brain, "planner_affect", None), "priors", None)
+        prior_data = state.get("prior_state")
+        self.prior_state = (
+            PriorState.from_dict(
+                prior_data, d_model=self.d_model, device=self.device, batch_size=1
+            )
+            if prior_core is not None and prior_data is not None else
+            prior_core.init_state(1, self.device, dtype=torch.float32)
+            if prior_core is not None else None
+        )
 
     def _retrieve(self, observation: dict[str, Any]) -> list[dict[str, Any]]:
         return retrieve_verified_memory(self.memory_store, observation)
@@ -945,17 +980,37 @@ class QixiAgentRuntime:
             with torch.inference_mode():
                 last_event = public_observation["last_event"]
                 appraisal = appraisal_signals_from_event(last_event)
-                outputs = self.model(
-                    patches,
-                    frames,
-                    None,
-                    external_memory_byte_patches=memory_patches,
-                    external_memory_frames=memory_frames,
-                    previous_affect=self.affect_state,
-                    affect_dt=self.affect_dt,
+                model_kwargs = {
+                    "external_memory_byte_patches": memory_patches,
+                    "external_memory_frames": memory_frames,
+                    "previous_affect": self.affect_state,
+                    "affect_dt": self.affect_dt,
                     **appraisal,
-                    rollout_horizon=self.rollout_horizon,
-                )
+                    "rollout_horizon": self.rollout_horizon,
+                }
+                prior_core = getattr(getattr(self.brain, "planner_affect", None), "priors", None)
+                if prior_core is not None and self.prior_state is not None:
+                    event = public_observation["last_event"]
+                    partner_delta = float(event.get("partner_delta", 0.0))
+                    if partner_delta == 0.0 and event.get("partner_helped"):
+                        partner_delta = 0.10
+                    model_kwargs.update({
+                        "prior_state": self.prior_state,
+                        "update_prior_state": True,
+                        "partner_delta": partner_delta if partner_delta != 0.0 else None,
+                        "actual_ok": (
+                            float(bool(event.get("success", False)))
+                            if event.get("action") is not None else None
+                        ),
+                    })
+                outputs = self.model(patches, frames, None, **model_kwargs)
+                next_prior_state = outputs.get("next_prior_state")
+                if prior_core is not None and isinstance(next_prior_state, PriorState):
+                    with torch.inference_mode(False):
+                        self.prior_state = PriorState(**{
+                            name: getattr(next_prior_state, name).detach().clone()
+                            for name in next_prior_state.__dataclass_fields__
+                        })
                 probabilities = outputs["action_probabilities"].float()
                 if (
                     not torch.isfinite(probabilities).all()
@@ -1035,6 +1090,15 @@ class QixiAgentRuntime:
                     "critic_uncertainty": float(outputs["critic_uncertainty"][0].item()),
                     "affect": self.affect_state[0].detach().cpu().tolist(),
                     "repair_drive": float(outputs["repair_drive"][0].item()),
+                    "total_drive": vector("total_drive")[0] if outputs.get("total_drive") is not None else None,
+                    "boredom": vector("boredom")[0] if outputs.get("boredom") is not None else None,
+                    "curiosity_gain": vector("curiosity_gain")[0] if outputs.get("curiosity_gain") is not None else None,
+                    "disgust": vector("disgust")[0] if outputs.get("disgust") is not None else None,
+                    "safe_eta": vector("safe_eta")[0] if outputs.get("safe_eta") is not None else None,
+                    "coupled_bond": vector("coupled_bond")[0] if outputs.get("coupled_bond") is not None else None,
+                    "calibrated_conf": vector("calibrated_conf")[0] if outputs.get("calibrated_conf") is not None else None,
+                    "sys1_gate": vector("sys1_gate")[0] if outputs.get("sys1_gate") is not None else None,
+                    "tick_budget": vector("tick_budget")[0] if outputs.get("tick_budget") is not None else None,
                     "memory_records": len(records),
                     "matched_harmful_rules": matched_rules,
                     "rule_revision": public_observation["rule_revision"],

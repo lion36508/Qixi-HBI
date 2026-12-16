@@ -136,3 +136,48 @@ def test_legacy_flipped_world_sidecar_infers_rule_revision(tmp_path):
     restored, _ = load_world_resume(path, expected_step=5)
     assert restored.rule_revision == 1
     assert restored.rule_flipped is True
+
+def test_evolutionary_prior_state_roundtrips_with_world_resume(tmp_path):
+    import torch
+
+    from src.qixi.evolutionary_priors import EvolutionaryPriorCore
+
+    world = SpatialLifeWorld()
+    core = EvolutionaryPriorCore(d_latent=64)
+    state = core.init_state(1, "cpu")
+    state.err_fast.fill_(0.31)
+    state.err_slow.fill_(0.52)
+    state.habituation.fill_(0.73)
+    state.trust_alpha.fill_(4.25)
+    state.trust_beta.fill_(2.75)
+    state.calib_error.fill_(0.22)
+    affect = torch.full((1, 7), 0.1)
+    path = tmp_path / "world_prior_state.json"
+    save_world_resume(
+        path, world, step=12, reward_baseline=0.4,
+        affect_state=affect, prior_state=state,
+    )
+
+    _, baseline, restored_affect, restored = load_world_resume(
+        path, expected_step=12, return_affect=True, return_prior=True,
+        prior_core=core, device="cpu",
+    )
+    assert baseline == pytest.approx(0.4)
+    assert torch.equal(restored_affect, affect)
+    for name in state.__dataclass_fields__:
+        assert torch.equal(getattr(restored, name), getattr(state, name))
+
+
+def test_legacy_world_resume_initializes_missing_evolutionary_state(tmp_path):
+    from src.qixi.evolutionary_priors import EvolutionaryPriorCore
+
+    world = SpatialLifeWorld()
+    path = tmp_path / "legacy_prior_state.json"
+    save_world_resume(path, world, step=13, reward_baseline=0.0)
+    core = EvolutionaryPriorCore(d_latent=64)
+    _, _, _, prior = load_world_resume(
+        path, expected_step=13, return_affect=True, return_prior=True,
+        prior_core=core, device="cpu",
+    )
+    assert prior.prev_z.shape == (1, 64)
+    assert prior.trust_alpha.item() == pytest.approx(2.0)
