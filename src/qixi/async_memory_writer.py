@@ -140,8 +140,12 @@ class AsyncSQLiteExperienceWriter:
             },
         )
 
-    def record_causal_intervention(self, **payload: Any) -> None:
-        self._submit("intervention", dict(payload))
+    def record_causal_intervention(
+        self, event_key: str, **payload: Any
+    ) -> None:
+        job = dict(payload)
+        job["event_key"] = str(event_key)
+        self._submit("intervention", job)
 
     def flush(self) -> None:
         """Wait until all queued writes are committed or surface the first error."""
