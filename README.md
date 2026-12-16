@@ -202,9 +202,14 @@ to the Drive hub, alongside the external SQLite memory vault.
 The Step-0 build and 2.00B meta audit are separate from real training. The
 runner reports runtime HBM limit/usage, XLA compile samples, loss, prior
 signals, active cortical spike fraction, causal-edge count and throughput.
-These runtime figures are not CI-verified; a single-chip 2B training run may
-still exceed the memory/time available in a particular Colab session. The
-master notebook has not been executed on a live Colab TPU by CI.
+During XLA training, all 24 cortical stages and four recurrent thought ticks
+use fixed-shape unrolls with differentiable sigmoid continuation masks. The
+ordinary non-XLA inference path keeps adaptive early-exit; high-urgency
+inference can bypass the cortex through the reflex head, still behind the
+hard action shield. These runtime figures are not CI-verified; a single-chip
+2B training run may still exceed the memory/time available in a particular
+Colab session. The master notebook has not been executed on a live Colab TPU
+by CI.
 
 ### Single-device Colab TPU XLA runner
 

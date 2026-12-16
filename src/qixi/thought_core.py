@@ -293,6 +293,10 @@ class CorticalThoughtCore(nn.Module):
 
         cortical_halted = torch.zeros(batch, dtype=torch.bool, device=x.device)
         cortical_stages_used = torch.zeros(batch, dtype=torch.long, device=x.device)
+        cumulative_stage_gate = torch.ones(
+            batch, dtype=x.dtype, device=x.device
+        )
+        stage_gate_trace: list[torch.Tensor] = []
         for index in range(max_stage_runs):
             previous_x = x
             voxel_stage = self.voxel_stages[index]
@@ -317,8 +321,47 @@ class CorticalThoughtCore(nn.Module):
                 stage_x = voxel_stage(x, stage_memory)
                 stage_x = self.refiner.forward_stage(index, stage_x)
 
-            stage_active = (~cortical_halted) & (index < stage_budget)
-            x = torch.where(stage_active[:, None, None], stage_x, previous_x)
+            previous_scores = self.router(previous_x.mean(dim=1))
+            previous_probs = torch.softmax(
+                previous_scores.float(), dim=-1
+            ).clamp_min(1e-9)
+            previous_entropy = -(
+                previous_probs * previous_probs.log()
+            ).sum(dim=-1)
+            previous_certainty = (
+                1.0 - previous_entropy / math.log(self.sparse_banks)
+            ).clamp(0.0, 1.0)
+
+            if index + 1 <= self.min_cortical_stages:
+                stage_gate = torch.ones_like(cumulative_stage_gate)
+            elif self.static_training:
+                # Static XLA shape: use a differentiable continuation
+                # probability, accumulated across stages, rather than a
+                # detached boolean early-exit mask.
+                continuation = torch.sigmoid(
+                    8.0 * (self.certainty_target - previous_certainty)
+                ).to(dtype=x.dtype)
+                cumulative_stage_gate = cumulative_stage_gate * continuation
+                stage_gate = cumulative_stage_gate
+            else:
+                stage_gate = (
+                    (~cortical_halted) & (index < stage_budget)
+                ).to(dtype=x.dtype)
+
+            if self.static_training:
+                x = previous_x + (
+                    stage_x - previous_x
+                ) * stage_gate[:, None, None]
+                stage_active = stage_gate.detach().ge(0.5)
+                cortical_halted = stage_gate.detach().lt(0.5)
+            else:
+                stage_active = (
+                    (~cortical_halted) & (index < stage_budget)
+                )
+                x = torch.where(
+                    stage_active[:, None, None], stage_x, previous_x
+                )
+            stage_gate_trace.append(stage_gate)
             cortical_stages_used = torch.where(
                 stage_active,
                 torch.full_like(cortical_stages_used, index + 1),
@@ -330,7 +373,10 @@ class CorticalThoughtCore(nn.Module):
             stage_certainty = (
                 1.0 - stage_entropy / math.log(self.sparse_banks)
             ).clamp(0.0, 1.0)
-            if index + 1 >= self.min_cortical_stages:
+            if (
+                not self.static_training
+                and index + 1 >= self.min_cortical_stages
+            ):
                 cortical_halted = cortical_halted | (
                     stage_active & stage_certainty.detach().ge(self.certainty_target)
                 )
@@ -378,18 +424,33 @@ class CorticalThoughtCore(nn.Module):
             ternary_weights = ternary_ste(selected_weights).to(dtype=x.dtype)
             bank_states = torch.einsum("btd,bkdo->bkto", x, ternary_weights)
             update = bank_states.mean(dim=1) / math.sqrt(self.top_k * self.d_model)
-            active = halted_at.eq(0) & (tick < budget_ticks)
+            active = (
+                torch.ones_like(halted_at, dtype=torch.bool)
+                if self.static_training
+                else halted_at.eq(0) & (tick < budget_ticks)
+            )
             smooth_tick_gate = torch.sigmoid(
                 6.0 * (requested_ticks - (float(tick) + 0.5))
             )
             gated_update = update * smooth_tick_gate[:, None, None].to(update.dtype)
-            x = x + torch.where(active[:, None, None], gated_update, torch.zeros_like(update))
+            if self.static_training:
+                # Execute every statically unrolled tick; the sigmoid mask
+                # softly suppresses updates beyond the learned compute budget.
+                x = x + gated_update
+            else:
+                x = x + torch.where(
+                    active[:, None, None], gated_update, torch.zeros_like(update)
+                )
 
             scores = self.router(x.mean(dim=1))
             probs = torch.softmax(scores.float(), dim=-1).clamp_min(1e-9)
             entropy = -(probs * probs.log()).sum(dim=-1)
             certainty = (1.0 - entropy / math.log(self.sparse_banks)).clamp(0.0, 1.0)
-            newly_halted = active & certainty.detach().ge(self.certainty_target)
+            newly_halted = (
+                active & certainty.detach().ge(self.certainty_target)
+                if not self.static_training else
+                torch.zeros_like(active)
+            )
             if tick + 1 >= self.min_thought_ticks:
                 halted_at = torch.where(
                     newly_halted, torch.full_like(halted_at, tick + 1), halted_at
@@ -411,7 +472,10 @@ class CorticalThoughtCore(nn.Module):
                 if all_ranks_finished:
                     break
 
-        thought_ticks = torch.where(halted_at.gt(0), halted_at, budget_ticks)
+        thought_ticks = (
+            budget_ticks if self.static_training
+            else torch.where(halted_at.gt(0), halted_at, budget_ticks)
+        )
         critic_uncertainty = 1.0 - certainty
         spike_fractions = [
             getattr(stage, "last_spike_fraction", None)
@@ -427,6 +491,11 @@ class CorticalThoughtCore(nn.Module):
         )
         return {
             "thought": x,
+            "stage_gates": (
+                torch.stack(stage_gate_trace, dim=-1)
+                if stage_gate_trace else
+                torch.empty((batch, 0), device=x.device, dtype=x.dtype)
+            ),
             "active_spike_fraction": active_spike_fraction,
             "cortical_stages_used": cortical_stages_used,
             "cortical_halted": cortical_halted,
@@ -435,6 +504,9 @@ class CorticalThoughtCore(nn.Module):
             "certainty": certainty,
             "thought_ticks": thought_ticks,
             "critic_uncertainty": critic_uncertainty,
-            "halted": halted_at.gt(0),
+            "halted": (
+                torch.zeros_like(halted_at, dtype=torch.bool)
+                if self.static_training else halted_at.gt(0)
+            ),
             "tick_budget": requested_ticks,
         }
