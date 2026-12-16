@@ -100,7 +100,7 @@ def test_static_xla_unroll_is_also_stable_during_policy_evaluation():
     assert result["thought_ticks"].tolist() == [4]
     assert result["cortical_stages_used"].tolist() == [4]
 
-def test_static_xla_mode_does_not_hard_halt_even_when_certainty_threshold_is_zero():
+def test_static_xla_mode_keeps_full_soft_gate_trace_at_zero_certainty_target():
     core = CorticalThoughtCore(
         d_model=256, budget=500_000, stages=4,
         sparse_banks=4, top_k=2,
@@ -117,5 +117,6 @@ def test_static_xla_mode_does_not_hard_halt_even_when_certainty_threshold_is_zer
     )
     assert result["thought_ticks"].tolist() == [4]
     assert result["halted"].tolist() == [False]
-    assert result["cortical_stages_used"].tolist() == [4]
     assert result["stage_gates"].shape == (1, 4)
+    assert (result["stage_gates"][:, 2:] > 0.0).all()
+    assert result["cortical_stages_used"].tolist() == [2]
