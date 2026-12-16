@@ -196,8 +196,10 @@ device API, not the eight-chip TorchTPU/FSDP2 launcher. The CPU hosts a
 Minecraft-inspired 3D voxel world with gravity, friction, block interaction,
 resources/hazards and an episodic partner; the TPU runs the BF16 QIXI model.
 Six parameter windows rotate gradient updates while factored Adafactor state
-is kept on CPU. Checkpoints and a seed-reconstructable world sidecar are saved
-to the Drive hub, alongside the external SQLite memory vault.
+is kept on CPU. A bounded SQLite writer persists facts and intervention
+evidence off the optimizer thread, then drains before Sleep and checkpoints.
+Checkpoints and a seed-reconstructable world sidecar are saved to the Drive hub,
+alongside the external SQLite memory vault.
 
 The Step-0 build and 2.00B meta audit are separate from real training. The
 runner reports runtime HBM limit/usage, XLA compile samples, loss, prior

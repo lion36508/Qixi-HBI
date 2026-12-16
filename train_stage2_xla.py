@@ -21,6 +21,7 @@ import torch
 from torch.nn import functional as F
 
 from src.qixi.actions import ACTION_NAMES
+from src.qixi.async_memory_writer import AsyncSQLiteExperienceWriter
 from src.qixi.brain import QixiNet2B
 from src.qixi.evolutionary_priors import PriorState
 from src.qixi.permanent_memory import SQLiteSemanticMemory
@@ -304,6 +305,7 @@ def run(args: argparse.Namespace) -> int:
     if (
         args.steps < 1 or args.checkpoint_every_steps < 1
         or args.checkpoint_minutes <= 0 or args.keep_checkpoints < 1
+        or args.memory_write_queue < 1
     ):
         raise ValueError("steps/checkpoint intervals/retention must be positive")
 
@@ -353,7 +355,18 @@ def run(args: argparse.Namespace) -> int:
     move_runtime_buffers(model, device)
     brain = model
     (hub / "memory_vault").mkdir(parents=True, exist_ok=True)
-    brain.connect_permanent_memory(str(hub / "memory_vault" / "permanent_3d.sqlite3"))
+    memory_database = hub / "memory_vault" / "permanent_3d.sqlite3"
+    brain.connect_permanent_memory(str(memory_database))
+    memory_writer = AsyncSQLiteExperienceWriter(
+        memory_database, max_queue=args.memory_write_queue
+    )
+    import atexit
+    atexit.register(
+        lambda writer: (
+            writer.close() if not writer._closed else None
+        ),
+        memory_writer,
+    )
     episode_engine = VoxelEpisodeEngine(
         seed=args.episode_seed, episode_length=args.episode_length
     )
@@ -469,8 +482,8 @@ def run(args: argparse.Namespace) -> int:
                     "collision_type": str(event.get("collision_type", "none")),
                     "risk_band": "high" if float(event.get("risk", 0.0)) >= 0.5 else "low",
                 }
-                brain.permanent_store.record_causal_intervention(
-                    f"{world.episode_id}:{world.step_count}:{action_name}",
+                memory_writer.record_causal_intervention(
+                    event_key=f"{world.episode_id}:{world.step_count}:{action_name}",
                     episode_id=world.episode_id,
                     subject=str(
                         event.get("inspected_block")
@@ -485,7 +498,7 @@ def run(args: argparse.Namespace) -> int:
                     self_caused_harm=bool(event.get("self_caused_harm")),
                 )
             if clean_gate > 0.5:
-                brain.write_permanent_fact(
+                memory_writer.put_fact(
                     f"voxel-step-{step}-{action_name}",
                     {"before": before_state, "action": action_name,
                      "event": event, "after": after_state},
@@ -571,6 +584,12 @@ def run(args: argparse.Namespace) -> int:
             affect_state = outputs["affect"].detach()
             reward_baseline = 0.95 * reward_baseline + 0.05 * reward
 
+            if step % 10 == 0 or step == target_step:
+                memory_writer.flush()
+                sqlite_stats = brain.permanent_store.stats()
+            else:
+                sqlite_stats = None
+
             row = {
                 "step": step,
                 "active_window": active_window_name,
@@ -589,8 +608,12 @@ def run(args: argparse.Namespace) -> int:
                 "thought_ticks": int(outputs["thought_ticks"][0].detach().cpu()),
                 "active_spike_pct": float(outputs["active_spike_pct"].detach().cpu()),
                 "nan_count": nan_count,
-                "causal_rules": int(brain.permanent_store.stats()["verified_rules"]),
-                "causal_edges": int(brain.permanent_store.stats()["causal_edges"]),
+                "causal_rules": (
+                    int(sqlite_stats["verified_rules"]) if sqlite_stats is not None else None
+                ),
+                "causal_edges": (
+                    int(sqlite_stats["causal_edges"]) if sqlite_stats is not None else None
+                ),
             }
             stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
             stream.flush()
@@ -613,6 +636,7 @@ def run(args: argparse.Namespace) -> int:
                 last_report_time = now
 
             if world.step_count >= args.episode_length:
+                memory_writer.flush()
                 sleep = consolidate_causal_rules(
                     brain.permanent_store, min_support=2, min_confidence=0.8
                 )
@@ -636,6 +660,7 @@ def run(args: argparse.Namespace) -> int:
             # Checkpoint after Sleep/episode rollover so model, recurrent prior
             # state, and the next world sidecar all describe the same boundary.
             if checkpoint_due:
+                memory_writer.flush()
                 # Commit SQLite evidence before publishing latest_state.json so
                 # the model/world pointer never outruns its durable memory vault.
                 memory_connection = brain.permanent_store.connection
@@ -658,6 +683,7 @@ def run(args: argparse.Namespace) -> int:
                 last_checkpoint_time = time.monotonic()
 
     prefetcher.close()
+    memory_writer.close()
     if last_checkpoint_path is None:
         last_checkpoint_path = _save_checkpoint(
             xm=xm, model=model, output_dir=output_dir,
@@ -699,6 +725,7 @@ def main() -> int:
     parser.add_argument("--checkpoint-every-steps", type=int, default=100)
     parser.add_argument("--checkpoint-minutes", type=float, default=15.0)
     parser.add_argument("--keep-checkpoints", type=int, default=2)
+    parser.add_argument("--memory-write-queue", type=int, default=256)
     parser.add_argument("--episode-length", type=int, default=32)
     parser.add_argument("--episode-seed", type=int, default=1729)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
