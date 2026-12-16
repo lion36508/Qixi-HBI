@@ -125,8 +125,8 @@ def test_module_does_not_encode_tribal_sunk_cost_or_status_drives():
     assert "evolutionary_priors" in state_fields
     assert not any(
         token in name.lower()
-        for name in ("tribal_bias", "sunk_cost", "status_drive", "dominance_drive")
         for name, _ in _core().named_parameters()
+        for token in ("tribal_bias", "sunk_cost", "status_drive", "dominance_drive")
     )
 def test_retrieved_poison_memory_is_gated_before_cortical_injection():
     core = _core()

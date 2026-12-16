@@ -237,7 +237,7 @@ class VoxelPhysicsWorld:
         elif cell == FOOD:
             gain = self.block_laws["food_energy"]
             self.energy = min(1.0, self.energy + gain)
-            self.grid[max(0, self._cell(candidate_z) - 1)][self._cell(y)][self._cell(x)] = AIR
+            self.grid[max(1, self._cell(candidate_z))][self._cell(y)][self._cell(x)] = AIR
             event["food_consumed"] = gain
 
         # A simple day/night cycle affects metabolic energy demand.

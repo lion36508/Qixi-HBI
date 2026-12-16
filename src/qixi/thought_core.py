@@ -275,18 +275,11 @@ class CorticalThoughtCore(nn.Module):
                 min(self.max_thought_ticks, max(self.min_thought_ticks, int(self.train_ticks)))
             )
 
-        # System-1 shortens both the recurrent tick loop and the number of
-        # expensive cortical stages. A smooth gate still carries gradients
-        # from the prior controller into every executed recurrent update.
-        tick_span = max(1, self.max_thought_ticks - self.min_thought_ticks)
-        stage_fraction = (
-            (requested_ticks - float(self.min_thought_ticks)) / float(tick_span)
-        ).clamp(0.0, 1.0)
-        stage_budget = (
-            self.min_cortical_stages
-            + stage_fraction * (self.stages - self.min_cortical_stages)
-        ).detach().ceil().long().clamp(
-            self.min_cortical_stages, self.stages
+        # Cortical depth is calibrated independently from recurrent thought
+        # ticks. Every sample may use the full stack until confidence criteria
+        # stop it; the reflex/tick controller separately budgets inner ticks.
+        stage_budget = torch.full(
+            (batch,), self.stages, dtype=torch.long, device=x.device
         )
         global_stage_limit = stage_budget.max().clone()
         if torch.distributed.is_available() and torch.distributed.is_initialized():

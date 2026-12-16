@@ -98,4 +98,4 @@ def test_static_xla_unroll_is_also_stable_during_policy_evaluation():
         tick_budget=torch.tensor([4.0]),
     )
     assert result["thought_ticks"].tolist() == [4]
-    assert result["cortical_stages_used"].tolist() == [3]
+    assert result["cortical_stages_used"].tolist() == [4]

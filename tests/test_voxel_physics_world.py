@@ -39,6 +39,8 @@ def test_movement_has_velocity_and_friction_damps_momentum():
     world = VoxelPhysicsWorld(episode_seed=9)
     start_y = world.position[1]
     world.grid[1][1][1] = AIR
+    world.grid[1][2][1] = AIR
+    world.block_laws["water_drag"] = 0.35
     world.step("MOVE_N")
     moving_velocity = abs(world.velocity[1])
     moved_y = world.position[1]

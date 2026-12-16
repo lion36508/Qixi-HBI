@@ -355,8 +355,10 @@ class EvolutionaryPriorCore(nn.Module):
         token_disgust = torch.sigmoid(2.5 * (token_ood - 3.2))
         token_disgust_by_sample = token_disgust.reshape(batch, immune_steps)
         disgust = token_disgust_by_sample.amax(dim=-1).to(dtype=dtype)
+        detached_disgust = token_disgust.detach()
         clean_weights = (
-            (1.0 - token_disgust.detach()).clamp(0.0, 1.0)
+            (1.0 - detached_disgust).clamp(0.0, 1.0)
+            * detached_disgust.lt(0.4).to(dtype=torch.float32)
             * immune_valid.reshape(-1).to(dtype=torch.float32)
         )
         clean_tokens = immune_tokens.detach()
@@ -463,7 +465,7 @@ class EvolutionaryPriorCore(nn.Module):
             "habituation": habituation,
             "boredom": boredom,
             "curiosity_gain": curiosity_gain,
-            "ood_energy": token_ood.reshape(batch, steps).amax(dim=-1).to(dtype=dtype),
+            "ood_energy": token_ood.reshape(batch, immune_steps).amax(dim=-1).to(dtype=dtype),
             "disgust": disgust,
             "safe_eta": safe_eta,
             "bayesian_trust": bayesian_trust,
