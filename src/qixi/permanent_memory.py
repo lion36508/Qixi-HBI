@@ -700,11 +700,31 @@ class SQLiteSemanticMemory:
         records = int(self.connection.execute(
             "SELECT COUNT(*) FROM semantic_records"
         ).fetchone()[0])
+        rule_rows = self.connection.execute(
+            """SELECT kind, subject, content_json, confidence,
+                      mx, my, mz, digest
+               FROM semantic_records WHERE kind='rule'"""
+        ).fetchall()
+        verified_rules = 0
+        for row in rule_rows:
+            payload = self._payload(
+                str(row["kind"]),
+                str(row["subject"]),
+                json.loads(row["content_json"]),
+                float(row["confidence"]),
+                float(row["mx"]),
+                float(row["my"]),
+                float(row["mz"]),
+            )
+            if self._digest(payload) == str(row["digest"]):
+                verified_rules += 1
         causal_edges = int(self.connection.execute(
             "SELECT COUNT(*) FROM causal_edges"
         ).fetchone()[0])
         return {
             "records": records,
+            "rules": len(rule_rows),
+            "verified_rules": verified_rules,
             "graph_nodes": len(self.graph) if self.graph is not None else 0,
             "causal_edges": causal_edges,
             "causal_graph_edges": (

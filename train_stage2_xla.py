@@ -589,7 +589,8 @@ def run(args: argparse.Namespace) -> int:
                 "thought_ticks": int(outputs["thought_ticks"][0].detach().cpu()),
                 "active_spike_pct": float(outputs["active_spike_pct"].detach().cpu()),
                 "nan_count": nan_count,
-                "causal_rules": int(brain.permanent_store.stats()["causal_edges"]),
+                "causal_rules": int(brain.permanent_store.stats()["verified_rules"]),
+                "causal_edges": int(brain.permanent_store.stats()["causal_edges"]),
             }
             stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
             stream.flush()
@@ -619,6 +620,9 @@ def run(args: argparse.Namespace) -> int:
                     "event": "sleep",
                     "step": step,
                     "episode_id": world.episode_id,
+                    "verified_causal_rules": int(
+                        brain.permanent_store.stats()["verified_rules"]
+                    ),
                     **sleep,
                 }, ensure_ascii=False) + "\n")
                 stream.flush()

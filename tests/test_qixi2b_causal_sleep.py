@@ -203,6 +203,8 @@ def test_sleep_consolidates_three_distinct_repeated_voxel_intervention_rules(tmp
             store, min_support=2, min_confidence=0.8
         )
         assert sleep["rules_consolidated"] >= 3
+        assert store.stats()["rules"] >= 3
+        assert store.stats()["verified_rules"] >= 3
         assert store.stats()["causal_edges"] >= 3
         for action in ("REST", "HELP_PARTNER", "TEST"):
             edges = store.query_causal_edges(source=f"action:{action}")

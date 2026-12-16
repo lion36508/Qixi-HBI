@@ -201,7 +201,8 @@ to the Drive hub, alongside the external SQLite memory vault.
 
 The Step-0 build and 2.00B meta audit are separate from real training. The
 runner reports runtime HBM limit/usage, XLA compile samples, loss, prior
-signals, active cortical spike fraction, causal-edge count and throughput.
+signals, active cortical spike fraction, digest-verified executable SQLite
+rule count, causal graph-edge count and throughput.
 During XLA training, all 24 cortical stages and four recurrent thought ticks
 use fixed-shape unrolls with differentiable sigmoid continuation masks. The
 ordinary non-XLA inference path keeps adaptive early-exit; high-urgency
