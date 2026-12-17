@@ -22,12 +22,15 @@ Its world is synthetic and its predictor is a small online EMA, not V-JEPA 2.
 
 [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/lion36508/Qixi-HBI/blob/main/notebooks/QIXI_2B_Colab_TPU_Master.ipynb)
 
-The master notebook mounts Drive, clones this public repository anonymously into
-`MyDrive/QIXI_2B_Hub/repo`, verifies the 2.00B meta-architecture, builds a
-random Step-0 BF16 model bundle, and launches a separate single-device
-TorchTPU (`torch_tpu`) runner with six rotating gradient windows. No GitHub login,
-`GITHUB_TOKEN`, or Colab Secret is required. The notebook does not replace
-PyTorch/XLA is not required; the notebook installs the pinned TorchTPU backend.
+The master notebook mounts Drive and clones this public repository anonymously into
+`MyDrive/QIXI_2B_Hub/repo`. When rerun, it first backs up local uncommitted changes
+in a Git stash and preserves local commits on a recovery branch, then syncs to
+the latest public `main`. Backup manifests are stored under
+`MyDrive/QIXI_2B_Hub/repo_local_backups/`. It then verifies the 2.00B
+meta-architecture, builds a random Step-0 BF16 model bundle, and launches a
+single-device TorchTPU (`torch_tpu`) runner with six rotating gradient windows.
+No GitHub login, `GITHUB_TOKEN`, or Colab Secret is required. The notebook
+installs the pinned TorchTPU backend; PyTorch/XLA is not required.
 
 **Hardware caveat:** Cloud TPU v5e provides 16 GiB physical HBM per chip, but
 the runtime reserves part of it. The notebook measures actual HBM usage and
@@ -190,8 +193,8 @@ without allocating weights or running accelerator training.
 ### Colab TPU workflow
 
 The single-chip Colab workflow is
-`notebooks/QIXI_2B_Colab_TPU_Master.ipynb`. It uses the PyTorch/XLA single
-device API, not the eight-chip TorchTPU/FSDP2 launcher. The CPU hosts a
+`notebooks/QIXI_2B_Colab_TPU_Master.ipynb`. It uses the native TorchTPU
+(`torch_tpu`) device API, not the eight-chip distributed launcher. The CPU hosts a
 Minecraft-inspired 3D voxel world with gravity, friction, block interaction,
 resources/hazards and an episodic partner; the TPU runs the BF16 QIXI model.
 Six parameter windows rotate gradient updates while factored Adafactor state
@@ -213,7 +216,7 @@ hard action shield. These runtime figures are not CI-verified; a single-chip
 Colab session. The master notebook has not been executed on a live Colab TPU
 by CI.
 
-### Single-device Colab TPU XLA runner
+### Single-device Colab TPU TorchTPU runner
 
 After creating the Step-0 bundle with `scripts/build_xla_step0.py`, launch
 training on one TPU device with:
