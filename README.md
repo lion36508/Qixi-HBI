@@ -24,7 +24,8 @@ Its world is synthetic and its predictor is a small online EMA, not V-JEPA 2.
 
 The master notebook mounts Drive and clones this public repository anonymously into
 `MyDrive/QIXI_2B_Hub/repo`. When rerun, it first backs up local uncommitted changes
-in a Git stash and preserves local commits on a recovery branch, then syncs to
+in a Git stash and preserves the previous checkout HEAD on a recovery branch,
+then syncs to
 the latest public `main`. Backup manifests are stored under
 `MyDrive/QIXI_2B_Hub/repo_local_backups/`. It then verifies the 2.00B
 meta-architecture, builds a random Step-0 BF16 model bundle, and launches a
