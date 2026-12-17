@@ -59,7 +59,8 @@ def test_colab_master_notebook_is_valid_four_code_cell_workflow():
     assert "stash_result.returncode == 0" not in joined
     assert "git_returncode" in joined
     assert "previous_checkout_recovery_branch" in joined
-    assert "Local changes were not fully captured in the expected Git stash" in joined
+    assert "Git saved backup stash entries" in joined
+    assert "Remaining status:" in joined
     assert "Drive repo has local changes; preserve them before updating main." not in joined
     assert "pip', 'install', '-q', '--upgrade', 'torch'" not in joined
 
