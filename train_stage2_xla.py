@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -45,6 +46,21 @@ from train_stage2 import (
     grounded_efe_supervision_loss,
     transition_reward,
 )
+
+
+@contextmanager
+def adaptive_policy_mode(model: torch.nn.Module):
+    """Enable data-dependent inference gates, then restore static XLA training."""
+    was_training = model.training
+    thought_core = model.thought_core
+    was_static_training = bool(thought_core.static_training)
+    model.eval()
+    thought_core.static_training = False
+    try:
+        yield
+    finally:
+        model.train(was_training)
+        thought_core.static_training = was_static_training
 
 
 def xla_preflight():
@@ -436,8 +452,7 @@ def run(args: argparse.Namespace) -> int:
             # Policy selection is real inference: enable adaptive System-1
             # reflex and cortical early exit, then restore the fixed static
             # training graph for the supervised optimizer forward.
-            model.eval()
-            with torch.no_grad():
+            with adaptive_policy_mode(model), torch.no_grad():
                 last_event = current_observation.get("last_event", {})
                 policy = model(
                     patches, frames, None,
@@ -462,7 +477,6 @@ def run(args: argparse.Namespace) -> int:
                     probs=policy_probabilities.float()
                 )
                 selected_action = int(distribution.sample()[0].cpu())
-            model.train()
 
             action_name = ACTION_NAMES[selected_action]
             before_state = world.state()

@@ -14,6 +14,7 @@ from src.qixi.xla_training import (
     import_optimizer_state,
     set_active_window,
 )
+from train_stage2_xla import adaptive_policy_mode
 
 
 def test_six_rotation_windows_cover_every_trainable_15m_parameter_once():
@@ -143,3 +144,29 @@ def test_checkpoint_retention_keeps_latest_and_previous_full_snapshots(tmp_path)
     assert sorted(path.name for path in tmp_path.glob("world-state-*.json")) == [
         "world-state-00000030.json", "world-state-00000040.json"
     ]
+
+
+
+def test_policy_inference_temporarily_enables_adaptive_gates_and_restores_static_training():
+    from types import SimpleNamespace
+    import torch.nn as nn
+
+    model = nn.Sequential(nn.Linear(2, 2))
+    model.thought_core = SimpleNamespace(static_training=True)
+    assert model.training is True
+    assert model.thought_core.static_training is True
+
+    with adaptive_policy_mode(model):
+        assert model.training is False
+        assert model.thought_core.static_training is False
+
+    assert model.training is True
+    assert model.thought_core.static_training is True
+
+    # Restoration also holds when the previous caller state was evaluation.
+    model.eval()
+    with adaptive_policy_mode(model):
+        assert model.training is False
+        assert model.thought_core.static_training is False
+    assert model.training is False
+    assert model.thought_core.static_training is True
