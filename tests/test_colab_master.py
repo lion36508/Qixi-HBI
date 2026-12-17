@@ -42,8 +42,12 @@ def test_colab_master_notebook_is_valid_four_code_cell_workflow():
     assert "Missing Colab Secret GITHUB_TOKEN" not in joined
     assert "anonymous HTTPS" in joined or "GIT_URL" in joined
     assert "https://github.com/lion36508/Qixi-HBI.git" in joined
+    assert "subprocess.run(['git', 'clone'" in joined
+    assert "cwd=HUB" in joined
     assert "'stash', 'push', '--include-untracked'" in joined
     assert "repo_local_backups" in joined
+    assert "backup/colab-sync-" in joined
+    assert "status_after_stash" in joined
     assert "local_commits_recovery_branch" in joined
     assert "Could not safely preserve every local change" in joined
     assert "Drive repo has local changes; preserve them before updating main." not in joined
