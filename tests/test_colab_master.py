@@ -50,9 +50,12 @@ def test_colab_master_notebook_is_valid_four_code_cell_workflow():
     assert "target_head" in joined
     assert "'stash', 'list', '--format=%H%x09%s', '-1'" in joined
     assert "stash_parts[1].startswith('On ')" in joined
+    assert "'--recurse-submodules'" in joined
+    assert "for stash_attempt in range(1, 4)" in joined
+    assert "status_after_stash" in joined
     assert "stash_parts[1].endswith(f': {message}')" in joined
-    assert "tracked_worktree" in joined
-    assert "tracked_index" in joined
+    assert "['status', '--porcelain=v1', '--untracked-files=all']" in joined
+    assert "local_changes_stashes" in joined
     assert "previous_checkout_recovery_branch" in joined
     assert "Local changes were not fully captured in the expected Git stash" in joined
     assert "Drive repo has local changes; preserve them before updating main." not in joined
