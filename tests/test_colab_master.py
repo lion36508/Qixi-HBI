@@ -48,9 +48,12 @@ def test_colab_master_notebook_is_valid_four_code_cell_workflow():
     assert "repo_local_backups" in joined
     assert "backup/colab-sync-" in joined
     assert "target_head" in joined
-    assert "status_after_stash" in joined
+    assert "stash list" in joined
+    assert "stash_parts[1] == message" in joined
+    assert "tracked_worktree" in joined
+    assert "tracked_index" in joined
     assert "previous_checkout_recovery_branch" in joined
-    assert "Could not safely preserve every local change" in joined
+    assert "Local changes were not fully captured in the expected Git stash" in joined
     assert "Drive repo has local changes; preserve them before updating main." not in joined
     assert "pip', 'install', '-q', '--upgrade', 'torch'" not in joined
 
