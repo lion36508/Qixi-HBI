@@ -37,6 +37,10 @@ def test_colab_master_notebook_is_valid_four_code_cell_workflow():
     assert "runtime.load_state" in joined
     assert "world_sidecar" in joined
     assert "torch_tpu" not in joined
+    assert "userdata.get('GITHUB_TOKEN')" not in joined
+    assert "Missing Colab Secret GITHUB_TOKEN" not in joined
+    assert "anonymous HTTPS" in joined
+    assert "https://github.com/lion36508/Qixi-HBI.git" in joined
     assert "pip', 'install', '-q', '--upgrade', 'torch'" not in joined
 
 

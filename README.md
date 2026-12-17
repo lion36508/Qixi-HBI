@@ -22,13 +22,12 @@ Its world is synthetic and its predictor is a small online EMA, not V-JEPA 2.
 
 [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/lion36508/Qixi-HBI/blob/main/notebooks/QIXI_2B_Colab_TPU_Master.ipynb)
 
-The master notebook mounts Drive, clones this private repository into
+The master notebook mounts Drive, clones this public repository anonymously into
 `MyDrive/QIXI_2B_Hub/repo`, verifies the 2.00B meta-architecture, builds a
 random Step-0 BF16 model bundle, and launches a separate single-device
-PyTorch/XLA runner with six rotating gradient windows. In Colab, sign in to
-GitHub and enable **Include private repos** when prompted; add a read-only
-`GITHUB_TOKEN` as a Colab Secret. The notebook does not replace Colab's
-preinstalled `torch` or `torch_xla` packages.
+PyTorch/XLA runner with six rotating gradient windows. No GitHub login,
+`GITHUB_TOKEN`, or Colab Secret is required. The notebook does not replace
+Colab's preinstalled `torch` or `torch_xla` packages.
 
 **Hardware caveat:** Cloud TPU v5e provides 16 GiB physical HBM per chip, but
 the runtime reserves part of it. The notebook measures actual HBM usage and
