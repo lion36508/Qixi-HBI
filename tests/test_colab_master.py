@@ -48,8 +48,9 @@ def test_colab_master_notebook_is_valid_four_code_cell_workflow():
     assert "repo_local_backups" in joined
     assert "backup/colab-sync-" in joined
     assert "target_head" in joined
-    assert "stash list" in joined
-    assert "stash_parts[1] == message" in joined
+    assert "'stash', 'list', '--format=%H%x09%s', '-1'" in joined
+    assert "stash_parts[1].startswith('On ')" in joined
+    assert "stash_parts[1].endswith(f': {message}')" in joined
     assert "tracked_worktree" in joined
     assert "tracked_index" in joined
     assert "previous_checkout_recovery_branch" in joined
