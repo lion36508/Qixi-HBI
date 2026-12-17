@@ -1,4 +1,4 @@
-"""CPU tests for the single-device XLA rotating-block utilities."""
+"""CPU tests for the single-device TorchTPU rotating-block utilities."""
 from __future__ import annotations
 
 import pytest
@@ -104,10 +104,10 @@ def test_full_2b_model_is_partitioned_across_all_six_rotation_windows_on_meta():
         if parameter.requires_grad
     )
 
-def test_hbm_telemetry_supports_current_and_legacy_torch_xla_schemas():
+def test_hbm_telemetry_reads_torchtpu_memory_counters():
     from train_stage2_xla import _memory_telemetry
 
-    class CurrentXM:
+    class FakeRuntime:
         @staticmethod
         def get_memory_info(device):
             return {
@@ -116,19 +116,63 @@ def test_hbm_telemetry_supports_current_and_legacy_torch_xla_schemas():
                 "peak_bytes_used": 3 * 1024**3,
             }
 
-    current = _memory_telemetry(CurrentXM(), "xla:0")
-    assert current["hbm_used_gib"] == pytest.approx(2.0)
-    assert current["hbm_limit_gib"] == pytest.approx(12.0)
-    assert current["hbm_peak_gib"] == pytest.approx(3.0)
+    result = _memory_telemetry(FakeRuntime(), "tpu:0")
+    assert result["hbm_used_gib"] == pytest.approx(2.0)
+    assert result["hbm_limit_gib"] == pytest.approx(12.0)
+    assert result["hbm_peak_gib"] == pytest.approx(3.0)
 
-    class LegacyXM:
+
+def test_torchtpu_adapter_wraps_supported_accelerator_apis():
+    from types import SimpleNamespace
+    from train_stage2_xla import TorchTPURuntimeAdapter
+
+    class FakeAccelerator:
+        def __init__(self):
+            self.synchronized = False
         @staticmethod
-        def get_memory_info(device):
-            return {"kb_free": 8 * 1024**2, "kb_total": 12 * 1024**2}
+        def current_accelerator(check_available=True):
+            return SimpleNamespace(type="tpu")
+        @staticmethod
+        def device_count():
+            return 1
+        @staticmethod
+        def get_memory_info():
+            return (10 * 1024**3, 12 * 1024**3)
+        @staticmethod
+        def max_memory_allocated():
+            return 3 * 1024**3
+        def synchronize(self):
+            self.synchronized = True
 
-    legacy = _memory_telemetry(LegacyXM(), "xla:0")
-    assert legacy["hbm_used_gib"] == pytest.approx(4.0)
-    assert legacy["hbm_limit_gib"] == pytest.approx(12.0)
+    class FakeDevice:
+        type = "tpu"
+        def __str__(self):
+            return "tpu:0"
+
+    class FakeTorch:
+        accelerator = FakeAccelerator()
+        tpu = SimpleNamespace(
+            get_device_properties=lambda device: SimpleNamespace(name="TPU v5e")
+        )
+        @staticmethod
+        def device(name):
+            assert name == "tpu"
+            return FakeDevice()
+
+    runtime = TorchTPURuntimeAdapter(FakeTorch)
+    device = runtime.device()
+    assert device.type == "tpu"
+    assert runtime.device_type() == "TPU"
+    assert runtime.global_runtime_device_count() == 1
+    assert runtime.addressable_device_count() == 1
+    assert runtime.device_hw(device) == "TPU v5e"
+    assert runtime.get_memory_info(device) == {
+        "bytes_used": 2 * 1024**3,
+        "bytes_limit": 12 * 1024**3,
+        "peak_bytes_used": 3 * 1024**3,
+    }
+    runtime.mark_step()
+    assert FakeTorch.accelerator.synchronized is True
 
 
 def test_checkpoint_retention_keeps_latest_and_previous_full_snapshots(tmp_path):

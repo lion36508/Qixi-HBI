@@ -25,9 +25,9 @@ Its world is synthetic and its predictor is a small online EMA, not V-JEPA 2.
 The master notebook mounts Drive, clones this public repository anonymously into
 `MyDrive/QIXI_2B_Hub/repo`, verifies the 2.00B meta-architecture, builds a
 random Step-0 BF16 model bundle, and launches a separate single-device
-PyTorch/XLA runner with six rotating gradient windows. No GitHub login,
+TorchTPU (`torch_tpu`) runner with six rotating gradient windows. No GitHub login,
 `GITHUB_TOKEN`, or Colab Secret is required. The notebook does not replace
-Colab's preinstalled `torch` or `torch_xla` packages.
+PyTorch/XLA is not required; the notebook installs the pinned TorchTPU backend.
 
 **Hardware caveat:** Cloud TPU v5e provides 16 GiB physical HBM per chip, but
 the runtime reserves part of it. The notebook measures actual HBM usage and
@@ -201,10 +201,10 @@ Checkpoints and a seed-reconstructable world sidecar are saved to the Drive hub,
 alongside the external SQLite memory vault.
 
 The Step-0 build and 2.00B meta audit are separate from real training. The
-runner reports runtime HBM limit/usage, XLA compile samples, loss, prior
+runner reports runtime HBM limit/usage, TorchTPU compile samples (not exposed by stable public API), loss, prior
 signals, active cortical spike fraction, digest-verified executable SQLite
 rule count, causal graph-edge count and throughput.
-During XLA training, all 24 cortical stages and four recurrent thought ticks
+During TorchTPU training, all 24 cortical stages and four recurrent thought ticks
 use fixed-shape unrolls with differentiable sigmoid continuation masks. The
 ordinary non-XLA inference path keeps adaptive early-exit; high-urgency
 inference can bypass the cortex through the reflex head, still behind the
@@ -224,7 +224,7 @@ python train_stage2_xla.py --hub-dir /content/drive/MyDrive/QIXI_2B_Hub \
   --checkpoint-every-steps 100 --resume
 ~~~
 
-This path keeps BF16 model weights resident on the XLA device and rotates
+This path keeps BF16 model weights resident on the TPU device and rotates
 gradient updates among Sensory/JEPA, Memory/Priors, three cortical stage
 windows, and Planner/Affect. It uses CPU-offloaded factored optimizer state;
 it does not load or swap raw model weights from Drive per step. Use the
@@ -475,12 +475,7 @@ a complete OCC implementation.
 
 ### Private repository notebook access
 
-The three included notebooks use a private-repository checkout helper. In
-Colab, create a Secret named `GITHUB_TOKEN` with read-only Contents access;
-in local Jupyter, enter the read-only token through a hidden prompt. It is sent
-to Git as a temporary environment header, not embedded in a clone URL or
-notebook output. The zero-to-build notebook is for CPU/meta audits; use the
-guarded compact Colab notebook for optional TPU training.
+QIXI-HBI is public. The current Colab master notebook clones it anonymously over HTTPS and needs no GitHub token or Colab Secret.
 
 
 ### Activation checkpointing

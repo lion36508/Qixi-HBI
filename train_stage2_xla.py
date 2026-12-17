@@ -1,4 +1,4 @@
-"""Single-chip PyTorch/XLA Stage-2 training with rotating parameter windows.
+"""Single-chip TorchTPU Stage-2 training with rotating parameter windows.
 
 This path targets a single TPU device (for example Colab TPU v5e-1). It keeps
 all BF16 model weights resident, activates gradients for one parameter window,
@@ -13,7 +13,6 @@ from contextlib import contextmanager
 import json
 import math
 import os
-import re
 import time
 from pathlib import Path
 from typing import Any
@@ -63,31 +62,72 @@ def adaptive_policy_mode(model: torch.nn.Module):
         thought_core.static_training = was_static_training
 
 
-def xla_preflight():
+class TorchTPURuntimeAdapter:
+    """Adapter around supported torch.accelerator APIs for a single TPU."""
+
+    def __init__(self, torch_module: Any = torch) -> None:
+        self.torch = torch_module
+
+    def device_type(self) -> str:
+        accelerator = self.torch.accelerator.current_accelerator(check_available=True)
+        return "" if accelerator is None else str(accelerator.type).upper()
+
+    def global_runtime_device_count(self) -> int:
+        return int(self.torch.accelerator.device_count())
+
+    def addressable_device_count(self) -> int:
+        return int(self.torch.accelerator.device_count())
+
+    def device(self) -> torch.device:
+        return self.torch.device("tpu")
+
+    def mark_step(self) -> None:
+        self.torch.accelerator.synchronize()
+
+    def device_hw(self, device: torch.device) -> str:
+        return str(self.torch.tpu.get_device_properties(device).name)
+
+    def get_memory_info(self, device: torch.device) -> dict[str, int]:
+        free_bytes, total_bytes = self.torch.accelerator.get_memory_info()
+        return {
+            "bytes_used": max(0, int(total_bytes) - int(free_bytes)),
+            "bytes_limit": int(total_bytes),
+            "peak_bytes_used": int(self.torch.accelerator.max_memory_allocated()),
+        }
+
+
+def tpu_preflight():
+    """Require TorchTPU and one TPU before allocating the QIXI model."""
     try:
-        import torch_xla
-        import torch_xla.core.xla_model as xm
-        import torch_xla.debug.metrics as xla_metrics
-        import torch_xla.runtime as xr
+        import torch_tpu
     except ImportError as exc:
         raise RuntimeError(
-            "This entrypoint requires the Colab TPU runtime's compatible torch_xla package. "
-            "Do not replace the preinstalled PyTorch/XLA wheel blindly."
+            "TorchTPU is missing. Run Colab Cell 2; it installs torch_tpu==0.2.0. "
+            "This runner does not use the legacy XLA package."
         ) from exc
-
-    device_type = str(xr.device_type() or "").upper()
-    global_count = int(xr.global_runtime_device_count())
-    local_count = int(xr.addressable_device_count())
+    try:
+        runtime = TorchTPURuntimeAdapter(torch)
+        device_type = runtime.device_type()
+        global_count = runtime.global_runtime_device_count()
+        local_count = runtime.addressable_device_count()
+    except Exception as exc:
+        raise RuntimeError(
+            "TorchTPU could not initialize. Select Runtime > Change runtime type > TPU, "
+            "reconnect, and rerun Cell 2. No QIXI model has been allocated."
+        ) from exc
     if device_type != "TPU":
-        raise RuntimeError(f"Expected a TPU XLA runtime, detected {device_type or 'unknown'}.")
+        raise RuntimeError(
+            f"Expected a TPU runtime, detected {device_type or 'no accelerator'}. "
+            "Select Runtime > Change runtime type > TPU, reconnect, then rerun Cell 2."
+        )
     if global_count != 1 or local_count != 1:
         raise RuntimeError(
-            f"Expected one addressable/global TPU device, got local={local_count}, global={global_count}."
+            f"Expected exactly one TPU device, got local={local_count}, global={global_count}."
         )
-    device = xm.xla_device()
-    if device.type != "xla":
-        raise RuntimeError(f"torch_xla returned unexpected device {device!s}.")
-    return torch_xla, xm, xla_metrics, xr, device
+    device = runtime.device()
+    if device.type != "tpu":
+        raise RuntimeError(f"TorchTPU returned unexpected device {device!s}.")
+    return torch_tpu, runtime, None, runtime, device
 
 
 def cast_model_for_single_tpu(model: torch.nn.Module) -> None:
@@ -169,24 +209,13 @@ def _load_world_sidecar(
 
 
 def _compile_samples(metrics) -> int | None:
-    try:
-        data = metrics.metric_data("CompileTime")
-        return int(data[0])
-    except Exception:
-        try:
-            report = metrics.metrics_report()
-            match = re.search(
-                r"Metric:\s*CompileTime\s+TotalSamples:\s*(\d+)",
-                report,
-            )
-            return int(match.group(1)) if match else None
-        except Exception:
-            return None
+    """TorchTPU exposes no stable public scalar equivalent of XLA CompileTime samples."""
+    return None
 
 
-def _memory_telemetry(xm, device) -> dict[str, float | None]:
+def _memory_telemetry(runtime, device) -> dict[str, float | None]:
     try:
-        info = xm.get_memory_info(device)
+        info = runtime.get_memory_info(device)
         # New PyTorch/XLA releases expose byte counters; older releases used
         # kb_free/kb_total. Report the runtime's allocatable limit, not physical
         # silicon HBM, which has reserved runtime capacity.
@@ -199,7 +228,7 @@ def _memory_telemetry(xm, device) -> dict[str, float | None]:
             used = max(0.0, float(info["kb_total"]) - float(info["kb_free"])) * 1024.0
             peak = used
         else:
-            raise KeyError("unrecognized torch_xla memory info schema")
+            raise KeyError("unrecognized TorchTPU memory info schema")
         return {
             "hbm_used_gib": used / (1024.0 ** 3),
             "hbm_limit_gib": limit / (1024.0 ** 3),
@@ -211,7 +240,6 @@ def _memory_telemetry(xm, device) -> dict[str, float | None]:
 
 def _save_checkpoint(
     *,
-    xm,
     model,
     output_dir: Path,
     step: int,
@@ -314,7 +342,7 @@ def _load_latest(
 
 
 def run(args: argparse.Namespace) -> int:
-    torch_xla, xm, xla_metrics, xr, device = xla_preflight()
+    torch_tpu, tpu_runtime, tpu_metrics, runtime_info, device = tpu_preflight()
     profile = load_profile(args.profile)
     if args.profile != "2b" and not args.allow_compact:
         raise ValueError("single-chip Colab master defaults to the 2b profile; pass --allow-compact for tests.")
@@ -412,7 +440,7 @@ def run(args: argparse.Namespace) -> int:
     if not rotation:
         raise RuntimeError("rotation produced no trainable parameter windows")
     target_step = start_step + args.steps
-    log_path = hub / "logs" / "xla-training.jsonl"
+    log_path = hub / "logs" / "tpu-training.jsonl"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_mode = "a" if start_step > 0 else "w"
     checkpoint_interval = float(args.checkpoint_minutes) * 60.0
@@ -468,7 +496,7 @@ def run(args: argparse.Namespace) -> int:
                     partner_delta=None,
                     actual_ok=None,
                 )
-                xm.mark_step()
+                tpu_runtime.mark_step()
                 policy_probabilities = apply_causal_memory_shield(
                     policy["action_probabilities"], records, current_observation
                 )
@@ -555,7 +583,7 @@ def run(args: argparse.Namespace) -> int:
             )
             jepa_loss = outputs["jepa_loss"]
             if jepa_loss is None:
-                raise RuntimeError("XLA world training needs a next-state JEPA target")
+                raise RuntimeError("TorchTPU world training needs a next-state JEPA target")
             train_probabilities = apply_causal_memory_shield(
                 outputs["action_probabilities"], records, current_observation
             )
@@ -583,17 +611,17 @@ def run(args: argparse.Namespace) -> int:
             )
             if any(not bool(torch.isfinite(value).all().detach().cpu()) for value in finite_outputs):
                 nan_count += 1
-                raise FloatingPointError(f"non-finite XLA training value at step {step}")
+                raise FloatingPointError(f"non-finite TorchTPU training value at step {step}")
             loss.backward()
             optimizer.step()
-            xm.mark_step()
+            tpu_runtime.mark_step()
             window_states[active_window_name] = export_optimizer_state(
                 optimizer, active_named_parameters
             )
             del optimizer
             gc.collect()
             model.world_model.update_target()
-            xm.mark_step()
+            tpu_runtime.mark_step()
             prior_state = outputs["next_prior_state"]
             affect_state = outputs["affect"].detach()
             reward_baseline = 0.95 * reward_baseline + 0.05 * reward
@@ -638,12 +666,12 @@ def run(args: argparse.Namespace) -> int:
             checkpoint_due = due_by_steps or due_by_time or step == target_step
 
             if step % 10 == 0 or step == target_step:
-                memory = _memory_telemetry(xm, device)
+                memory = _memory_telemetry(tpu_runtime, device)
                 seconds = max(1e-6, now - last_report_time)
                 report = {
                     **row,
                     **memory,
-                    "xla_compiles": _compile_samples(xla_metrics),
+                    "tpu_compile_samples": _compile_samples(tpu_metrics),
                     "steps_per_sec": 10.0 / seconds if step % 10 == 0 else 1.0 / seconds,
                 }
                 print(json.dumps(report, ensure_ascii=False, allow_nan=False), flush=True)
@@ -684,7 +712,7 @@ def run(args: argparse.Namespace) -> int:
                 except Exception:
                     pass
                 last_checkpoint_path = _save_checkpoint(
-                    xm=xm, model=model, output_dir=output_dir,
+                    model=model, output_dir=output_dir,
                     step=step, profile=args.profile,
                     window_states=window_states,
                     active_window=active_window_name,
@@ -700,7 +728,7 @@ def run(args: argparse.Namespace) -> int:
     memory_writer.close()
     if last_checkpoint_path is None:
         last_checkpoint_path = _save_checkpoint(
-            xm=xm, model=model, output_dir=output_dir,
+            model=model, output_dir=output_dir,
             step=target_step, profile=args.profile,
             window_states=window_states,
             active_window=rotation[(target_step - 1) % len(rotation)][0],
@@ -709,8 +737,8 @@ def run(args: argparse.Namespace) -> int:
         )
     summary = {
         "device": str(device),
-        "runtime_device_type": xr.device_type(),
-        "runtime_global_devices": int(xr.global_runtime_device_count()),
+        "runtime_device_type": runtime_info.device_type(),
+        "runtime_global_devices": int(runtime_info.global_runtime_device_count()),
         "profile": args.profile,
         "steps_this_run": args.steps,
         "total_step": target_step,
@@ -720,7 +748,7 @@ def run(args: argparse.Namespace) -> int:
             parameter.numel() for parameter in model.parameters()
             if parameter.requires_grad
         )),
-        "memory": _memory_telemetry(xm, device),
+        "memory": _memory_telemetry(tpu_runtime, device),
         "sqlite": brain.permanent_store.stats(),
         "voxel_world": world.snapshot(),
         "elapsed_seconds": time.monotonic() - started,

@@ -30,13 +30,14 @@ def test_colab_master_notebook_is_valid_four_code_cell_workflow():
     assert "verify_2b.py" in joined
     assert "scripts/build_xla_step0.py" in joined
     assert "train_stage2_xla.py" in joined
-    assert "torch_xla.core.xla_model" in joined
-    assert "xm.mark_step()" in joined
+    assert "torch_tpu==0.2.0" in joined
+    assert "torch.accelerator" in joined
+    assert "from train_stage2_xla import tpu_preflight" in joined
+    assert "torch_xla" not in joined
     assert "pack_lowbit.py" in joined
     assert "answer_from_experience" in joined
     assert "runtime.load_state" in joined
     assert "world_sidecar" in joined
-    assert "torch_tpu" not in joined
     assert "userdata.get('GITHUB_TOKEN')" not in joined
     assert "Missing Colab Secret GITHUB_TOKEN" not in joined
     assert "anonymous HTTPS" in joined
