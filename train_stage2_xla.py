@@ -21,6 +21,7 @@ import torch
 from torch.nn import functional as F
 
 from src.qixi.actions import ACTION_NAMES
+from src.qixi.hub_layout import step0_path as hub_step0_path, verify_step0_manifest
 from src.qixi.async_memory_writer import AsyncSQLiteExperienceWriter
 from src.qixi.brain import QixiNet2B
 from src.qixi.evolutionary_priors import PriorState
@@ -365,7 +366,7 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("steps/checkpoint intervals/retention must be positive")
 
     hub = Path(args.hub_dir).expanduser().resolve()
-    step0_path = hub / "model_step0_initialized" / "model_step0.pt"
+    step0_path = hub_step0_path(hub)
     if not step0_path.is_file():
         raise FileNotFoundError(
             f"Missing Step-0 model {step0_path}; run the notebook's build cell first."
@@ -390,6 +391,7 @@ def run(args: argparse.Namespace) -> int:
                 f"{output_dir} contains partial checkpoint files without latest_state.json; "
                 "inspect or move them rather than overwriting."
             )
+        verify_step0_manifest(hub)  # SHA-256 gate before trusting Step-0
         initial_payload = torch.load(step0_path, map_location="cpu", weights_only=True)
         if initial_payload.get("profile") != args.profile:
             raise ValueError("Step-0 profile mismatch.")
