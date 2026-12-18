@@ -37,16 +37,33 @@ class FisherConsolidator:
 
     @torch.no_grad()
     def observe_gradients(self, model: nn.Module) -> None:
+        # One stacked device->host transfer for the whole active window.
+        # The previous loop synced per tensor (13-32 host syncs per wake
+        # step at 2B scale, each forcing the accelerator to drain) and
+        # materialized FP32 + squared copies of every gradient. The norm
+        # reduction needs no full-size copy: mean(g^2) = ||g||^2 / numel,
+        # accumulated in FP32 even for BF16 gradients.
+        names: list[str] = []
+        estimates: list[torch.Tensor] = []
         for name, parameter in model.named_parameters():
             if name not in self.fisher or parameter.grad is None:
                 continue
-            gradient = _local_tensor(parameter.grad.detach()).float()
-            estimate = gradient.square().mean().to(device="cpu")
-            if not bool(torch.isfinite(estimate)):
+            gradient = _local_tensor(parameter.grad.detach())
+            values = gradient.coalesce().values() if gradient.is_sparse else gradient
+            norm = torch.linalg.vector_norm(
+                values.reshape(-1), dtype=torch.float32)
+            names.append(name)
+            estimates.append(norm.square() / max(1, gradient.numel()))
+        if not estimates:
+            return
+        observed = torch.stack(estimates).cpu().tolist()
+        for name, estimate in zip(names, observed):
+            if not math.isfinite(estimate):
                 # A NaN/Inf gradient must not poison the Fisher scalar:
                 # once NaN, every later penalty (and idle step) is NaN.
                 continue
-            self.fisher[name].mul_(self.decay).add_(estimate, alpha=1.0 - self.decay)
+            self.fisher[name].mul_(self.decay).add_(
+                estimate, alpha=1.0 - self.decay)
 
     def penalty(self, model: nn.Module, strength: float = 1.0) -> torch.Tensor:
         """EWC penalty over gradient-active tensors with observed Fisher.
