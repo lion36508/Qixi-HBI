@@ -172,9 +172,8 @@ def test_external_memory_encoder_strips_identity_but_keeps_rule_semantics():
     assert "object-a" not in serialized_payload
     assert "causal:" not in serialized_payload
 
-    patches, _ = encode_memory_records(
-        records, device=torch.device("cpu"), max_patches=64
-    )
+    patches, _ = encode_memory_records(records, device=torch.device("cpu"))
+    assert patches.shape == (1, 256, 4)  # 8 slots x 32 patches, static
     encoded_text = bytes(patches[0].reshape(-1).tolist()).decode("utf-8")
     assert "episode-a" not in encoded_text
     assert "object-a" not in encoded_text
