@@ -3,12 +3,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 from pathlib import Path
 
 import torch
-from torch.nn import functional as F
 
 from src.spatial_world import SpatialLifeWorld, WorldObject
 from src.qixi.brain import QixiNet2B
@@ -29,6 +27,7 @@ from src.qixi.train_utils import (
     save_dcp_model_checkpoint,
 )
 from train_stage1 import _wrap_distributed
+from src.qixi.xla_training import grounded_efe_supervision_loss  # noqa: F401  (batched; re-exported)
 
 
 def transition_reward(before: dict, after: dict, event: dict) -> float:
@@ -47,129 +46,18 @@ def transition_reward(before: dict, after: dict, event: dict) -> float:
     return max(-1.0, min(1.0, reward))
 
 
-def grounded_efe_supervision_loss(
-    outputs: dict,
-    action_id: int,
-    reward: float,
-    event: dict,
-) -> dict[str, torch.Tensor]:
-    """Supervise the selected action's EFE heads from observed transition data.
-
-    Targets: observed utility for preference, binary adverse-event occurrence
-    for risk, detached JEPA prediction surprise for ambiguity, and successful
-    inspection for epistemic value. Fractional event risk remains severity
-    metadata, not a fractional binary-classifier target.
-    """
-    if not isinstance(event, dict):
-        raise TypeError("event must be a dictionary")
-    if isinstance(action_id, bool) or not isinstance(action_id, int):
-        raise ValueError("action_id must be an integer in [0,7]")
-    if not 0 <= action_id < len(ACTION_NAMES):
-        raise ValueError("action_id must be an integer in [0,7]")
-
-    if isinstance(reward, bool):
-        raise ValueError("reward target must be finite")
-    try:
-        reward_value = float(reward)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("reward target must be finite") from exc
-    if not math.isfinite(reward_value):
-        raise ValueError("reward target must be finite")
-    raw_risk = event.get("risk", 0.0)
-    if isinstance(raw_risk, bool):
-        raise ValueError("event risk target must be finite and in [0,1]")
-    try:
-        observed_risk = float(0.0 if raw_risk is None else raw_risk)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("event risk target must be finite and in [0,1]") from exc
-    if not math.isfinite(observed_risk) or not 0.0 <= observed_risk <= 1.0:
-        raise ValueError("event risk target must be finite and in [0,1]")
-    # The risk head predicts the probability of any adverse event. Keep the
-    # environment's fractional risk value as severity in the raw event/log,
-    # but train the classifier and its calibration metrics on binary outcomes.
-    risk_occurred = (
-        event.get("self_caused_harm") is True
-        or event.get("obstruction") is True
-        or event.get("collision") is True
-        or observed_risk > 0.0
-    )
-    risk_target_value = 1.0 if risk_occurred else 0.0
-    information_gain = (
-        1.0 if event.get("inspected") not in (None, False, "") else 0.0
-    )
-
-    def selected_head(name: str) -> torch.Tensor:
-        value = outputs.get(name)
-        if not isinstance(value, torch.Tensor) or value.shape != (1, len(ACTION_NAMES)):
-            raise ValueError(f"outputs[{name!r}] must have shape [1,8]")
-        selected = value[0, action_id]
-        if not torch.isfinite(selected):
-            raise ValueError(f"outputs[{name!r}] selected value must be finite")
-        return selected
-
-    # Scalar supervision losses remain FP32 under BF16 accelerator compute.
-    risk_logit = selected_head("risk_logits").float()
-    preference_value = selected_head("preference").float()
-    ambiguity_logit = selected_head("ambiguity_logits").float()
-    epistemic_logit = selected_head("epistemic_logits").float()
-    device, dtype = risk_logit.device, torch.float32
-
-    surprise = outputs.get("surprise_score")
-    if surprise is None:
-        ambiguity_target = torch.zeros((), device=device, dtype=dtype)
-    else:
-        if not isinstance(surprise, torch.Tensor) or surprise.numel() != 1:
-            raise ValueError("surprise_score must be a scalar or one-element tensor")
-        if not torch.isfinite(surprise).all():
-            raise ValueError("surprise_score must be finite")
-        ambiguity_target = (
-            surprise.detach().to(device=device, dtype=dtype)
-            .reshape(()).clamp(0.0, 1.0)
-        )
-
-    risk_target = torch.tensor(risk_target_value, device=device, dtype=dtype)
-    preference_target = torch.tensor(
-        max(-1.0, min(1.0, reward_value)), device=device, dtype=dtype
-    )
-    epistemic_target = torch.tensor(information_gain, device=device, dtype=dtype)
-
-    risk_loss = F.binary_cross_entropy_with_logits(risk_logit, risk_target)
-    preference_loss = F.smooth_l1_loss(preference_value, preference_target)
-    ambiguity_loss = F.binary_cross_entropy_with_logits(
-        ambiguity_logit, ambiguity_target
-    )
-    epistemic_loss = F.binary_cross_entropy_with_logits(
-        epistemic_logit, epistemic_target
-    )
-    total_loss = (
-        0.5 * risk_loss
-        + 0.5 * preference_loss
-        + 0.25 * ambiguity_loss
-        + 0.25 * epistemic_loss
-    )
-    return {
-        "total_loss": total_loss,
-        "risk_loss": risk_loss,
-        "preference_loss": preference_loss,
-        "ambiguity_loss": ambiguity_loss,
-        "epistemic_loss": epistemic_loss,
-        "risk_target": risk_target.detach(),
-        "preference_target": preference_target.detach(),
-        "ambiguity_target": ambiguity_target.detach(),
-        "epistemic_target": epistemic_target.detach(),
-    }
-
-
 def encode_observation(observation: dict, device: torch.device):
     """Shared runtime/training observation encoding."""
     return encode_agent_observation(observation, device=device, max_patches=8)
 
 
 def encode_memory_records(records: list[dict], device: torch.device):
-    """Shared runtime/training external semantic-memory encoding."""
-    return encode_runtime_memory_records(
-        records, device=device, max_patches=8
-    )
+    """Shared runtime/training external semantic-memory encoding.
+
+    Static shape [1,256,4]/[1,256,6]: 8 record slots x 32 patches, zero
+    when nothing was retrieved, so graph shape never depends on retrieval.
+    """
+    return encode_runtime_memory_records(records, device=device)
 
 
 

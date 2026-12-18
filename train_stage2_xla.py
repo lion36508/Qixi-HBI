@@ -1,4 +1,9 @@
-"""Single-chip TorchTPU Stage-2 training with rotating parameter windows.
+"""Single-chip TorchTPU Stage-2 training: batched voxel episodes, rotating windows.
+
+Wake steps B parallel voxel episodes (fixed --batch-size, default 8, static
+shapes) per optimizer step. At episode boundaries: Idle replays the
+highest-surprise unresolved transitions with a Fisher/EWC penalty, then
+Sleep consolidates causal rules and Fisher anchors.
 
 This path targets a single TPU device (for example Colab TPU v5e-1). It keeps
 all BF16 model weights resident, activates gradients for one parameter window,
@@ -27,23 +32,28 @@ from src.qixi.brain import QixiNet2B
 from src.qixi.evolutionary_priors import PriorState
 from src.qixi.permanent_memory import SQLiteSemanticMemory
 from src.qixi.profiles import load_profile
-from src.qixi.sleep_cycle import consolidate_causal_rules
+from src.qixi.sleep_cycle import (
+    FisherConsolidator, ReplayTransition, SurpriseReplayBuffer,
+    consolidate_causal_rules, idle_deliberation,
+)
 from src.qixi.train_utils import move_runtime_buffers
 from src.voxel_physics_world import (
     BatchedEpisodePrefetcher, VoxelEpisodeEngine, VoxelPhysicsWorld,
 )
 from src.qixi.xla_training import (
+    DEFAULT_BATCH_SIZE,
     FactoredAdafactor,
     build_rotation_windows,
     export_optimizer_state,
     import_optimizer_state,
     set_active_window,
+    stack_static,
+    training_objective,
 )
 from train_stage2 import (
     apply_causal_memory_shield,
     encode_memory_records,
     encode_observation,
-    grounded_efe_supervision_loss,
     transition_reward,
 )
 
@@ -164,19 +174,22 @@ def _cpu_state_dict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
 
 def _save_world_sidecar(
     path: Path,
-    world: VoxelPhysicsWorld,
+    worlds: list[VoxelPhysicsWorld],
     *,
     step: int,
-    reward_baseline: float,
+    reward_baselines: list[float],
     affect_state: torch.Tensor,
     prior_state: PriorState,
 ) -> None:
+    if len(worlds) != len(reward_baselines) or not worlds:
+        raise ValueError("sidecar needs one reward baseline per world")
     payload = {
         "step": int(step),
-        "reward_baseline": float(reward_baseline),
+        "batch_size": len(worlds),
+        "reward_baselines": [float(value) for value in reward_baselines],
         "affect_state": affect_state.detach().float().cpu().tolist(),
         "prior_state": prior_state.to_dict(),
-        "voxel_state": world.sidecar_state(),
+        "voxel_states": [world.sidecar_state() for world in worlds],
     }
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(
@@ -186,19 +199,7 @@ def _save_world_sidecar(
     temporary.replace(path)
 
 
-def _load_world_sidecar(
-    path: Path,
-    *,
-    expected_step: int,
-    prior_core,
-    device: torch.device,
-) -> tuple[VoxelPhysicsWorld, float, torch.Tensor, PriorState]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if int(payload.get("step", -1)) != int(expected_step):
-        raise ValueError("world sidecar step does not match the model checkpoint")
-    world_data = payload.get("voxel_state")
-    if not isinstance(world_data, dict):
-        raise ValueError("checkpoint sidecar is missing voxel_state")
+def _restore_world(world_data: dict) -> VoxelPhysicsWorld:
     world = VoxelPhysicsWorld(
         episode_seed=int(world_data["episode_seed"]),
         episode_index=int(world_data["episode_index"]),
@@ -208,16 +209,41 @@ def _load_world_sidecar(
         depth=len(world_data["grid"]),
     )
     world.restore_sidecar_state(world_data)
+    return world
+
+
+def _load_world_sidecar(
+    path: Path,
+    *,
+    expected_step: int,
+    prior_core,
+    device: torch.device,
+) -> tuple[list[VoxelPhysicsWorld], list[float], torch.Tensor, PriorState]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if int(payload.get("step", -1)) != int(expected_step):
+        raise ValueError("world sidecar step does not match the model checkpoint")
+    # Pre-Phase-C sidecars hold one world; they resume as batch_size=1 only.
+    world_datas = payload.get("voxel_states")
+    if world_datas is None and isinstance(payload.get("voxel_state"), dict):
+        world_datas = [payload["voxel_state"]]
+        baselines = [float(payload["reward_baseline"])]
+    else:
+        baselines = [float(value) for value in payload["reward_baselines"]]
+    if not isinstance(world_datas, list) or not world_datas \
+            or len(world_datas) != len(baselines):
+        raise ValueError("checkpoint sidecar is missing voxel_states")
+    worlds = [_restore_world(data) for data in world_datas]
+    batch_size = len(worlds)
     affect = torch.as_tensor(
         payload["affect_state"], device=device, dtype=torch.float32
     )
-    if affect.shape != (1, 7) or not torch.isfinite(affect).all():
-        raise ValueError("checkpoint affect_state must be finite [1,7]")
+    if affect.shape != (batch_size, 7) or not torch.isfinite(affect).all():
+        raise ValueError(f"checkpoint affect_state must be finite [{batch_size},7]")
     prior_state = PriorState.from_dict(
         payload["prior_state"], d_model=prior_core.d_latent,
-        device=device, batch_size=1,
+        device=device, batch_size=batch_size,
     )
-    return world, float(payload["reward_baseline"]), affect, prior_state
+    return worlds, baselines, affect, prior_state
 
 
 def _compile_samples(metrics) -> int | None:
@@ -258,8 +284,8 @@ def _save_checkpoint(
     profile: str,
     window_states: dict[str, dict[str, dict[str, Any]]],
     active_window: str,
-    world: VoxelPhysicsWorld,
-    reward_baseline: float,
+    worlds: list[VoxelPhysicsWorld],
+    reward_baselines: list[float],
     affect_state: torch.Tensor,
     prior_state: PriorState,
 ) -> Path:
@@ -278,7 +304,7 @@ def _save_checkpoint(
     temp_path.replace(checkpoint_path)
     sidecar = output_dir / f"world-state-{int(step):08d}.json"
     _save_world_sidecar(
-        sidecar, world, step=step, reward_baseline=reward_baseline,
+        sidecar, worlds, step=step, reward_baselines=reward_baselines,
         affect_state=affect_state, prior_state=prior_state,
     )
     latest = {
@@ -336,7 +362,7 @@ def _load_latest(
     if int(payload.get("step", -1)) != int(latest["step"]):
         raise ValueError("checkpoint and latest_state step metadata disagree")
     model.load_state_dict(payload["model"], strict=True)
-    world, reward_baseline, affect_state, prior_state = _load_world_sidecar(
+    worlds, reward_baselines, affect_state, prior_state = _load_world_sidecar(
         output_dir / str(latest["world_sidecar"]),
         expected_step=int(latest["step"]),
         prior_core=prior_core,
@@ -344,8 +370,8 @@ def _load_latest(
     )
     return (
         int(payload["step"]),
-        world,
-        reward_baseline,
+        worlds,
+        reward_baselines,
         affect_state,
         prior_state,
         payload.get("optimizer_states", {}),
@@ -358,12 +384,14 @@ def run(args: argparse.Namespace) -> int:
     profile = load_profile(args.profile)
     if args.profile != "2b" and not args.allow_compact:
         raise ValueError("single-chip Colab master defaults to the 2b profile; pass --allow-compact for tests.")
+    batch_size = int(args.batch_size)
     if (
         args.steps < 1 or args.checkpoint_every_steps < 1
         or args.checkpoint_minutes <= 0 or args.keep_checkpoints < 1
-        or args.memory_write_queue < 1
+        or args.memory_write_queue < 1 or batch_size < 1
+        or args.replay_capacity < batch_size or args.fisher_strength < 0
     ):
-        raise ValueError("steps/checkpoint intervals/retention must be positive")
+        raise ValueError("steps/checkpoint intervals/retention/batch must be positive")
 
     hub = Path(args.hub_dir).expanduser().resolve()
     step0_path = hub_step0_path(hub)
@@ -399,13 +427,34 @@ def run(args: argparse.Namespace) -> int:
         del initial_payload
         resumed = None
 
+    episode_engine = VoxelEpisodeEngine(
+        seed=args.episode_seed, episode_length=args.episode_length
+    )
+    if resumed is None:
+        start_step = 0
+        worlds = [episode_engine.next_episode() for _ in range(batch_size)]
+        reward_baselines = [0.0] * batch_size
+        affect_state = torch.zeros((batch_size, 7), dtype=torch.float32)
+        prior_state = model.planner_affect.priors.init_state(
+            batch_size, "cpu", torch.float32)
+        window_states: dict[str, dict[str, dict[str, Any]]] = {}
+    else:
+        (start_step, worlds, reward_baselines, affect_state,
+         prior_state, window_states, _previous_window) = resumed
+        if len(worlds) != batch_size:
+            raise ValueError(
+                f"checkpoint batch_size {len(worlds)} != --batch-size {batch_size}; "
+                "batch size is fixed for a run (static XLA shapes)"
+            )
+        episode_engine.resume_after(
+            max(worlds, key=lambda world: world.episode_index))
+
     model.to(device)
-    if resumed is not None:
-        affect_state = affect_state.to(device=device, dtype=torch.float32)
-        prior_state = PriorState(**{
-            name: getattr(prior_state, name).to(device=device)
-            for name in prior_state.__dataclass_fields__
-        })
+    affect_state = affect_state.to(device=device, dtype=torch.float32)
+    prior_state = PriorState(**{
+        name: getattr(prior_state, name).to(device=device)
+        for name in prior_state.__dataclass_fields__
+    })
     model.train()
     model.thought_core.static_training = True
     model.thought_core.train_ticks = 4
@@ -419,45 +468,31 @@ def run(args: argparse.Namespace) -> int:
     )
     import atexit
     atexit.register(
-        lambda writer: (
-            writer.close() if not writer._closed else None
-        ),
+        lambda writer: (writer.close() if not writer._closed else None),
         memory_writer,
     )
-    episode_engine = VoxelEpisodeEngine(
-        seed=args.episode_seed, episode_length=args.episode_length
-    )
-    if resumed is None:
-        start_step = 0
-        world = episode_engine.next_episode()
-        reward_baseline = 0.0
-        affect_state = torch.zeros((1, 7), device=device, dtype=torch.float32)
-        prior_state = brain.planner_affect.priors.init_state(1, device, torch.float32)
-        window_states: dict[str, dict[str, dict[str, Any]]] = {}
-        previous_window = ""
-    else:
-        (
-            start_step, world, reward_baseline, affect_state,
-            prior_state, window_states, previous_window,
-        ) = resumed
-        episode_engine.resume_after(world)
-
-    # The producer generates the next deterministic worlds on a bounded CPU
-    # queue. SQLite writes and model inference remain on the main thread.
-    prefetcher = BatchedEpisodePrefetcher(episode_engine, max_prefetch=2)
-    import atexit
+    # Producer generates next deterministic worlds on a bounded CPU queue.
+    prefetcher = BatchedEpisodePrefetcher(
+        episode_engine, max_prefetch=max(2, batch_size))
     atexit.register(prefetcher.close)
-    world.persist_hidden_laws(brain.permanent_store)
+    for world in worlds:
+        world.persist_hidden_laws(brain.permanent_store)
     # Capture BEFORE rotation freezes 5/6 of parameters; the summary must
     # report the model's trainable count, not the final active window's.
     design_trainable_parameters = int(sum(
         parameter.numel() for parameter in model.parameters()
         if parameter.requires_grad
     ))
+    # Fisher anchors: CPU BF16 copy of every trainable tensor (~3.8 GB at
+    # 2B). Built before rotation freezes windows. Fisher/anchors reset on
+    # resume (not checkpointed; checkpointing them would add ~3.8 GB).
+    fisher = FisherConsolidator(model)
+    replay_buffer = SurpriseReplayBuffer(capacity=args.replay_capacity)
     windows = build_rotation_windows(model)
     rotation = [(name, entries) for name, entries in windows.items() if entries]
     if not rotation:
         raise RuntimeError("rotation produced no trainable parameter windows")
+    idle_window_cursor = 0
     target_step = start_step + args.steps
     log_path = hub / "logs" / "tpu-training.jsonl"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -469,192 +504,174 @@ def run(args: argparse.Namespace) -> int:
     started = time.monotonic()
     last_report_time = started
 
+    def shield_rows(probabilities, records_per_world, observations):
+        return torch.cat([
+            apply_causal_memory_shield(
+                probabilities[index:index + 1], records_per_world[index],
+                observations[index])
+            for index in range(batch_size)
+        ], dim=0)
+
     with log_path.open(log_mode, encoding="utf-8") as stream:
         for step in range(start_step + 1, target_step + 1):
             window_index = (step - 1) % len(rotation)
             active_window_name, active_named_parameters = rotation[window_index]
             set_active_window(model, windows, active_window_name)
-            active_parameters = [parameter for _, parameter in active_named_parameters]
-            optimizer = FactoredAdafactor(active_parameters, lr=args.learning_rate)
+            optimizer = FactoredAdafactor(
+                [parameter for _, parameter in active_named_parameters],
+                lr=args.learning_rate)
             import_optimizer_state(
-                optimizer,
-                active_named_parameters,
-                window_states.get(active_window_name),
-            )
+                optimizer, active_named_parameters,
+                window_states.get(active_window_name))
 
-            current_observation = world.observe()
-            patches, frames = encode_observation(current_observation, device)
-            records = [
+            observations = [world.observe() for world in worlds]
+            encoded = [encode_observation(obs, device) for obs in observations]
+            patches = stack_static([item[0] for item in encoded], batch_size)
+            frames = stack_static([item[1] for item in encoded], batch_size)
+            records_per_world = [[
                 *brain.permanent_store.query_3d_neighborhood(
-                    tuple(world.position), radius=3.5, top_k=8, kind="rule"
-                ),
+                    tuple(world.position), radius=3.5, top_k=8, kind="rule"),
                 *brain.permanent_store.query_3d_neighborhood(
-                    tuple(world.position), radius=3.5, top_k=8, kind="fact"
-                ),
-            ]
-            memory_patches, memory_frames = encode_memory_records(records, device)
+                    tuple(world.position), radius=3.5, top_k=8, kind="fact"),
+            ] for world in worlds]
+            encoded_memory = [encode_memory_records(records, device)
+                              for records in records_per_world]
+            memory_patches = stack_static(
+                [item[0] for item in encoded_memory], batch_size)
+            memory_frames = stack_static(
+                [item[1] for item in encoded_memory], batch_size)
 
-            # Policy sampling is read-only and uses the same static graph
-            # shapes as the optimizer forward (no adaptive early-exit).
+            # Policy sampling is read-only, same static shapes as training.
             with static_policy_mode(model), torch.no_grad():
-                last_event = current_observation.get("last_event", {})
                 policy = model(
                     patches, frames, None,
                     external_memory_byte_patches=memory_patches,
                     external_memory_frames=memory_frames,
-                    previous_affect=affect_state,
-                    affect_dt=1.0,
-                    rollout_horizon=0,
-                    prior_state=prior_state,
-                    update_prior_state=False,
-                    # The previous transition was already folded into this
-                    # PriorState by the preceding training forward.
-                    partner_delta=None,
-                    actual_ok=None,
+                    previous_affect=affect_state, affect_dt=1.0,
+                    rollout_horizon=0, prior_state=prior_state,
+                    update_prior_state=False, partner_delta=None, actual_ok=None,
                 )
                 tpu_runtime.mark_step()
-                policy_probabilities = apply_causal_memory_shield(
-                    policy["action_probabilities"], records, current_observation
-                )
-                clean_gate = float((1.0 - policy["disgust"][0]).detach().cpu())
-                distribution = torch.distributions.Categorical(
-                    probs=policy_probabilities.float()
-                )
-                selected_action = int(distribution.sample()[0].cpu())
+                policy_probabilities = shield_rows(
+                    policy["action_probabilities"], records_per_world, observations)
+                clean_gates = (1.0 - policy["disgust"]).detach().cpu().tolist()
+                selected_actions = torch.distributions.Categorical(
+                    probs=policy_probabilities.float()).sample().cpu().tolist()
 
-            action_name = ACTION_NAMES[selected_action]
-            before_state = world.state()
-            event = world.step(action_name)
-            after_state = world.state()
-            reward = transition_reward(before_state, after_state, event)
-            observed_collision = (
-                action_name in {"MOVE_N", "MOVE_S", "MOVE_E", "MOVE_W"}
-                and bool(event.get("collision"))
-            )
-            if clean_gate > 0.5 and (
-                action_name in {"INSPECT", "TEST", "HELP_PARTNER", "REST"}
-                or observed_collision
-            ):
-                conditions = {
-                    "block": str(event.get("inspected_block", event.get("test", "unknown"))),
-                    "collision_type": str(event.get("collision_type", "none")),
-                    "risk_band": "high" if float(event.get("risk", 0.0)) >= 0.5 else "low",
-                }
-                memory_writer.record_causal_intervention(
-                    event_key=f"{world.episode_id}:{world.step_count}:{action_name}",
-                    episode_id=world.episode_id,
-                    subject=str(
-                        event.get("inspected_block")
-                        or event.get("collision_type")
-                        or "voxel-world"
-                    ),
-                    action=action_name,
-                    conditions=conditions,
-                    energy_delta=float(after_state["energy"]) - float(before_state["energy"]),
-                    stability_delta=float(after_state["stability"]) - float(before_state["stability"]),
-                    trust_delta=float(after_state["partner_trust"]) - float(before_state["partner_trust"]),
-                    self_caused_harm=bool(event.get("self_caused_harm")),
-                )
-            if clean_gate > 0.5:
-                memory_writer.put_fact(
-                    f"voxel-step-{step}-{action_name}",
-                    {"before": before_state, "action": action_name,
-                     "event": event, "after": after_state},
-                    confidence=0.55 * clean_gate,
-                    mx=2.0 * float(after_state["energy"]) - 1.0,
-                    my=-0.1 if event.get("self_caused_harm") else 0.0,
-                    mz=-0.8,
-                )
+            events, rewards, appraisals = [], [], []
+            partner_deltas, actual_oks = [], []
+            for index, world in enumerate(worlds):
+                action_name = ACTION_NAMES[selected_actions[index]]
+                before_state = world.state()
+                event = world.step(action_name)
+                after_state = world.state()
+                rewards.append(transition_reward(before_state, after_state, event))
+                events.append(event)
+                appraisals.append({
+                    "harm_signal": float(bool(event.get("self_caused_harm"))),
+                    "prosocial_signal": float(bool(event.get("partner_helped"))),
+                    "success_signal": float(bool(event.get("success"))),
+                    "obstruction_signal": float(bool(event.get("obstruction"))),
+                })
+                partner_deltas.append(
+                    float(after_state["partner_trust"])
+                    - float(before_state["partner_trust"]))
+                actual_oks.append(float(bool(
+                    event.get("success") or event.get("partner_helped")
+                    or event.get("inspected")
+                    or event.get("test") == "energy_increased")))
+                observed_collision = (
+                    action_name in {"MOVE_N", "MOVE_S", "MOVE_E", "MOVE_W"}
+                    and bool(event.get("collision")))
+                if clean_gates[index] > 0.5 and (
+                    action_name in {"INSPECT", "TEST", "HELP_PARTNER", "REST"}
+                    or observed_collision
+                ):
+                    memory_writer.record_causal_intervention(
+                        event_key=f"{world.episode_id}:{world.step_count}:{action_name}",
+                        episode_id=world.episode_id,
+                        subject=str(event.get("inspected_block")
+                                    or event.get("collision_type") or "voxel-world"),
+                        action=action_name,
+                        conditions={
+                            "block": str(event.get(
+                                "inspected_block", event.get("test", "unknown"))),
+                            "collision_type": str(event.get("collision_type", "none")),
+                            "risk_band": "high" if float(event.get("risk", 0.0)) >= 0.5 else "low",
+                        },
+                        energy_delta=float(after_state["energy"]) - float(before_state["energy"]),
+                        stability_delta=float(after_state["stability"]) - float(before_state["stability"]),
+                        trust_delta=float(after_state["partner_trust"]) - float(before_state["partner_trust"]),
+                        self_caused_harm=bool(event.get("self_caused_harm")),
+                    )
+                if clean_gates[index] > 0.5:
+                    memory_writer.put_fact(
+                        f"voxel-step-{step}-{index}-{action_name}",
+                        {"before": before_state, "action": action_name,
+                         "event": event, "after": after_state},
+                        confidence=0.55 * clean_gates[index],
+                        mx=2.0 * float(after_state["energy"]) - 1.0,
+                        my=-0.1 if event.get("self_caused_harm") else 0.0,
+                        mz=-0.8,
+                    )
 
-            next_observation = world.observe()
-            next_patches, next_frames = encode_observation(next_observation, device)
-            action_ids = torch.tensor([selected_action], dtype=torch.long, device=device)
-            appraisal = {
-                "harm_signal": float(bool(event.get("self_caused_harm"))),
-                "prosocial_signal": float(bool(event.get("partner_helped"))),
-                "success_signal": float(bool(event.get("success"))),
-                "obstruction_signal": float(bool(event.get("obstruction"))),
+            next_encoded = [encode_observation(world.observe(), device)
+                            for world in worlds]
+            next_patches = stack_static([i[0] for i in next_encoded], batch_size)
+            next_frames = stack_static([i[1] for i in next_encoded], batch_size)
+            appraisal_tensors = {
+                key: torch.tensor([item[key] for item in appraisals], device=device)
+                for key in appraisals[0]
             }
             optimizer.zero_grad(set_to_none=True)
             outputs = model(
-                patches, frames, action_ids,
+                patches, frames,
+                torch.tensor(selected_actions, dtype=torch.long, device=device),
                 next_patches, next_frames,
                 external_memory_byte_patches=memory_patches,
                 external_memory_frames=memory_frames,
-                previous_affect=affect_state,
-                affect_dt=1.0,
-                rollout_horizon=0,
-                prior_state=prior_state,
-                update_prior_state=True,
-                partner_delta=(
-                    float(after_state["partner_trust"]) - float(before_state["partner_trust"])
-                    if abs(float(after_state["partner_trust"]) - float(before_state["partner_trust"])) > 1e-8
-                    else None
-                ),
-                actual_ok=float(bool(
-                    event.get("success") or event.get("partner_helped")
-                    or event.get("inspected") or event.get("test") == "energy_increased"
-                )),
-                **appraisal,
+                previous_affect=affect_state, affect_dt=1.0, rollout_horizon=0,
+                prior_state=prior_state, update_prior_state=True,
+                partner_delta=torch.tensor(partner_deltas, device=device),
+                actual_ok=torch.tensor(actual_oks, device=device),
+                **appraisal_tensors,
             )
-            jepa_loss = outputs["jepa_loss"]
-            if jepa_loss is None:
+            if outputs["jepa_loss"] is None:
                 raise RuntimeError("TorchTPU world training needs a next-state JEPA target")
-            train_probabilities = apply_causal_memory_shield(
-                outputs["action_probabilities"], records, current_observation
-            )
-            selected_probability = train_probabilities[0, selected_action].clamp_min(1e-8)
-            advantage = reward - reward_baseline
-            policy_loss = -selected_probability.log() * torch.tensor(
-                advantage, device=device, dtype=selected_probability.dtype
-            )
-            efe = grounded_efe_supervision_loss(
-                outputs, selected_action, reward, event
-            )
-            loss = (
-                jepa_loss
-                + 0.10 * policy_loss
-                + 0.25 * efe["total_loss"]
-                + 0.05 * outputs["calibration_loss"]
-                + 0.05 * outputs["allostasis_loss"]
-                + 0.05 * outputs["tom_loss"]
-                + 1e-4 * outputs["action_scores"].float().square().mean()
-                + 0.01 * outputs["router_aux_loss"]
-            )
+            objective = training_objective(
+                outputs, action_ids=selected_actions, rewards=rewards,
+                reward_baselines=reward_baselines, events=events,
+                probabilities=shield_rows(
+                    outputs["action_probabilities"], records_per_world, observations))
+            loss = objective["loss"]
             finite_outputs = (
                 loss, outputs["jepa_loss"], outputs["boredom"],
                 outputs["disgust"], outputs["safe_eta"],
                 outputs["sys1_gate"], outputs["tick_budget"],
             )
-            if any(not bool(torch.isfinite(value).all().detach().cpu()) for value in finite_outputs):
+            if any(not bool(torch.isfinite(value).all().detach().cpu())
+                   for value in finite_outputs):
                 nan_count += 1
-                # Weights are still pre-update here. Persist an emergency
-                # checkpoint + event record before stopping, so a NaN never
-                # silently discards the run.
                 memory_writer.flush()
                 _save_checkpoint(
                     model=model, output_dir=output_dir,
                     step=max(start_step, step - 1), profile=args.profile,
-                    window_states=window_states,
-                    active_window=active_window_name,
-                    world=world, reward_baseline=reward_baseline,
-                    affect_state=affect_state, prior_state=prior_state,
-                )
+                    window_states=window_states, active_window=active_window_name,
+                    worlds=worlds, reward_baselines=reward_baselines,
+                    affect_state=affect_state, prior_state=prior_state)
                 stream.write(json.dumps({
                     "event": "non_finite_stop", "step": step,
-                    "nan_count": nan_count,
-                }) + "\n")
+                    "nan_count": nan_count}) + "\n")
                 stream.flush()
                 raise FloatingPointError(
                     f"non-finite TorchTPU training value at step {step}; "
-                    f"emergency checkpoint saved at step {max(start_step, step - 1)}"
-                )
+                    f"emergency checkpoint saved at step {max(start_step, step - 1)}")
             loss.backward()
+            fisher.observe_gradients(model)
             optimizer.step()
             tpu_runtime.mark_step()
             window_states[active_window_name] = export_optimizer_state(
-                optimizer, active_named_parameters
-            )
+                optimizer, active_named_parameters)
             del optimizer
             if step % 10 == 0:
                 gc.collect()
@@ -662,7 +679,23 @@ def run(args: argparse.Namespace) -> int:
             tpu_runtime.mark_step()
             prior_state = outputs["next_prior_state"]
             affect_state = outputs["affect"].detach()
-            reward_baseline = 0.95 * reward_baseline + 0.05 * reward
+            surprises = outputs["surprise_score"].detach().cpu().tolist()
+            for index in range(batch_size):
+                replay_buffer.add(ReplayTransition(
+                    patches=patches[index:index + 1].cpu().clone(),
+                    frames=frames[index:index + 1].cpu().clone(),
+                    next_patches=next_patches[index:index + 1].cpu().clone(),
+                    next_frames=next_frames[index:index + 1].cpu().clone(),
+                    memory_patches=memory_patches[index:index + 1].cpu().clone(),
+                    memory_frames=memory_frames[index:index + 1].cpu().clone(),
+                    action=int(selected_actions[index]), reward=rewards[index],
+                    reward_baseline=reward_baselines[index], event=events[index],
+                    appraisal=appraisals[index],
+                    partner_delta=partner_deltas[index],
+                    actual_ok=actual_oks[index], surprise=float(surprises[index]),
+                ))
+                reward_baselines[index] = (
+                    0.95 * reward_baselines[index] + 0.05 * rewards[index])
 
             if step % 10 == 0 or step == target_step:
                 memory_writer.flush()
@@ -670,79 +703,116 @@ def run(args: argparse.Namespace) -> int:
             else:
                 sqlite_stats = None
 
+            def mean_of(name):
+                return float(outputs[name].detach().float().mean().cpu())
+
             row = {
                 "step": step,
+                "batch_size": batch_size,
+                "transitions_total": step * batch_size,
                 "active_window": active_window_name,
-                "action": action_name,
-                "reward": reward,
+                "actions": [ACTION_NAMES[action] for action in selected_actions],
+                "reward": sum(rewards) / batch_size,
                 "loss": float(loss.detach().cpu()),
-                "jepa_loss": float(jepa_loss.detach().cpu()),
-                "boredom": float(outputs["boredom"][0].detach().cpu()),
-                "learning_progress": float(outputs["learning_progress"][0].detach().cpu()),
-                "disgust": float(outputs["disgust"][0].detach().cpu()),
-                "safe_eta": float(outputs["safe_eta"][0].detach().cpu()),
-                "coupled_bond": float(outputs["coupled_bond"][0].detach().cpu()),
-                "calibrated_conf": float(outputs["calibrated_conf"][0].detach().cpu()),
-                "sys1_gate": float(outputs["sys1_gate"][0].detach().cpu()),
-                "tick_budget": float(outputs["tick_budget"][0].detach().cpu()),
-                "thought_ticks": int(outputs["thought_ticks"][0].detach().cpu()),
+                "jepa_loss": float(outputs["jepa_loss"].detach().cpu()),
+                "surprise": sum(surprises) / batch_size,
+                "boredom": mean_of("boredom"),
+                "learning_progress": mean_of("learning_progress"),
+                "disgust": mean_of("disgust"),
+                "safe_eta": mean_of("safe_eta"),
+                "coupled_bond": mean_of("coupled_bond"),
+                "calibrated_conf": mean_of("calibrated_conf"),
+                "sys1_gate": mean_of("sys1_gate"),
+                "tick_budget": mean_of("tick_budget"),
+                "thought_ticks": int(outputs["thought_ticks"].detach().float().mean().cpu()),
                 "active_spike_pct": float(outputs["active_spike_pct"].detach().cpu()),
                 "nan_count": nan_count,
-                "causal_rules": (
-                    int(sqlite_stats["verified_rules"]) if sqlite_stats is not None else None
-                ),
-                "causal_edges": (
-                    int(sqlite_stats["causal_edges"]) if sqlite_stats is not None else None
-                ),
+                "replay_buffered": len(replay_buffer),
+                "causal_rules": (int(sqlite_stats["verified_rules"])
+                                 if sqlite_stats is not None else None),
+                "causal_edges": (int(sqlite_stats["causal_edges"])
+                                 if sqlite_stats is not None else None),
             }
             stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
             stream.flush()
 
             now = time.monotonic()
-            due_by_steps = step % args.checkpoint_every_steps == 0
-            due_by_time = now - last_checkpoint_time >= checkpoint_interval
-            checkpoint_due = due_by_steps or due_by_time or step == target_step
-
+            checkpoint_due = (
+                step % args.checkpoint_every_steps == 0
+                or now - last_checkpoint_time >= checkpoint_interval
+                or step == target_step)
             if step % 10 == 0 or step == target_step:
                 memory = _memory_telemetry(tpu_runtime, device)
                 seconds = max(1e-6, now - last_report_time)
                 report = {
-                    **row,
-                    **memory,
+                    **row, **memory,
                     "tpu_compile_samples": _compile_samples(tpu_metrics),
                     "steps_per_sec": 10.0 / seconds if step % 10 == 0 else 1.0 / seconds,
+                    "transitions_per_sec": batch_size * (
+                        10.0 / seconds if step % 10 == 0 else 1.0 / seconds),
                 }
                 print(json.dumps(report, ensure_ascii=False, allow_nan=False), flush=True)
                 last_report_time = now
 
-            if world.step_count >= args.episode_length:
+            finished = [index for index, world in enumerate(worlds)
+                        if world.step_count >= args.episode_length]
+            if finished:
+                # Wake -> Idle -> Sleep. Idle replays the highest-surprise
+                # unresolved transitions (no external input) with the
+                # Fisher penalty, rotating its own window cursor so replay
+                # is not locked to whichever windows align with episode
+                # length. Sleep then consolidates causal rules + anchors.
                 memory_writer.flush()
+                idle_name, idle_named = rotation[idle_window_cursor % len(rotation)]
+                idle_window_cursor += 1
+                set_active_window(model, windows, idle_name)
+                idle_optimizer = FactoredAdafactor(
+                    [parameter for _, parameter in idle_named],
+                    lr=args.learning_rate)
+                import_optimizer_state(
+                    idle_optimizer, idle_named, window_states.get(idle_name))
+                idle = idle_deliberation(
+                    model, idle_optimizer, replay_buffer,
+                    batch_size=batch_size, prior_state=prior_state,
+                    affect_state=affect_state, fisher=fisher,
+                    fisher_strength=args.fisher_strength)
+                window_states[idle_name] = export_optimizer_state(
+                    idle_optimizer, idle_named)
+                del idle_optimizer
+                tpu_runtime.mark_step()
+                anchors_updated = fisher.consolidate_anchor(
+                    model, names={name for name, _ in idle_named})
+                if idle.get("ran"):
+                    prior_state = idle["next_prior_state"]
+                    affect_state = idle["affect"]
                 sleep = consolidate_causal_rules(
-                    brain.permanent_store, min_support=2, min_confidence=0.8
-                )
+                    brain.permanent_store, min_support=2, min_confidence=0.8)
                 stream.write(json.dumps({
-                    "event": "sleep",
-                    "step": step,
-                    "episode_id": world.episode_id,
+                    "event": "idle_sleep", "step": step,
+                    "finished_slots": finished, "idle_window": idle_name,
+                    "idle_ran": bool(idle.get("ran")),
+                    "idle_loss": idle.get("loss"),
+                    "fisher_penalty": idle.get("fisher_penalty"),
+                    "fisher_anchors_updated": anchors_updated,
+                    "surprise_before": idle.get("surprise_before"),
+                    "surprise_after": idle.get("surprise_after"),
                     "verified_causal_rules": int(
-                        brain.permanent_store.stats()["verified_rules"]
-                    ),
+                        brain.permanent_store.stats()["verified_rules"]),
                     **sleep,
                 }, ensure_ascii=False) + "\n")
                 stream.flush()
                 brain.memory.clear_transient()
                 prior_state = brain.planner_affect.priors.reset_episode(prior_state)
-                world = prefetcher.get(timeout=120.0)
-                world.persist_hidden_laws(brain.permanent_store)
-                reward_baseline = 0.0
-                affect_state = torch.zeros((1, 7), device=device, dtype=torch.float32)
+                for index in finished:
+                    worlds[index] = prefetcher.get(timeout=120.0)
+                    worlds[index].persist_hidden_laws(brain.permanent_store)
+                    reward_baselines[index] = 0.0
+                    affect_state[index] = 0.0
 
-            # Checkpoint after Sleep/episode rollover so model, recurrent prior
-            # state, and the next world sidecar all describe the same boundary.
+            # Checkpoint after Idle/Sleep rollover so model, recurrent prior
+            # state, and world sidecars describe the same boundary.
             if checkpoint_due:
                 memory_writer.flush()
-                # Commit SQLite evidence before publishing latest_state.json so
-                # the model/world pointer never outruns its durable memory vault.
                 memory_connection = brain.permanent_store.connection
                 memory_connection.commit()
                 try:
@@ -750,43 +820,38 @@ def run(args: argparse.Namespace) -> int:
                 except Exception:
                     pass
                 last_checkpoint_path = _save_checkpoint(
-                    model=model, output_dir=output_dir,
-                    step=step, profile=args.profile,
-                    window_states=window_states,
-                    active_window=active_window_name,
-                    world=world, reward_baseline=reward_baseline,
-                    affect_state=affect_state, prior_state=prior_state,
-                )
-                _prune_checkpoint_history(
-                    output_dir, keep_last=args.keep_checkpoints
-                )
+                    model=model, output_dir=output_dir, step=step,
+                    profile=args.profile, window_states=window_states,
+                    active_window=active_window_name, worlds=worlds,
+                    reward_baselines=reward_baselines,
+                    affect_state=affect_state, prior_state=prior_state)
+                _prune_checkpoint_history(output_dir, keep_last=args.keep_checkpoints)
                 last_checkpoint_time = time.monotonic()
 
     prefetcher.close()
     memory_writer.close()
     if last_checkpoint_path is None:
         last_checkpoint_path = _save_checkpoint(
-            model=model, output_dir=output_dir,
-            step=target_step, profile=args.profile,
-            window_states=window_states,
+            model=model, output_dir=output_dir, step=target_step,
+            profile=args.profile, window_states=window_states,
             active_window=rotation[(target_step - 1) % len(rotation)][0],
-            world=world, reward_baseline=reward_baseline,
-            affect_state=affect_state, prior_state=prior_state,
-        )
+            worlds=worlds, reward_baselines=reward_baselines,
+            affect_state=affect_state, prior_state=prior_state)
     summary = {
         "device": str(device),
         "runtime_device_type": runtime_info.device_type(),
         "runtime_global_devices": int(runtime_info.global_runtime_device_count()),
         "profile": args.profile,
+        "batch_size": batch_size,
         "steps_this_run": args.steps,
+        "transitions_this_run": args.steps * batch_size,
         "total_step": target_step,
         "checkpoint": str(last_checkpoint_path),
-        "model_parameters": int(sum(parameter.numel() for parameter in model.parameters())),
+        "model_parameters": int(sum(p.numel() for p in model.parameters())),
         "trainable_parameters": design_trainable_parameters,
         "memory": _memory_telemetry(tpu_runtime, device),
         "sqlite": brain.permanent_store.stats(),
-        "voxel_world": world.snapshot(),
-        "elapsed_seconds": time.monotonic() - started,
+        "voxel_worlds": [world.snapshot() for world in worlds],
         "warning": "HBM peak and full convergence must be measured on this live runtime; CI cannot certify them.",
     }
     brain.close_permanent_memory()
@@ -799,6 +864,12 @@ def main() -> int:
     parser.add_argument("--hub-dir", required=True)
     parser.add_argument("--profile", choices=("15m", "50m", "2b"), default="2b")
     parser.add_argument("--steps", type=int, default=500)
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE,
+                        help="Parallel voxel episodes per optimizer step; fixed for the run (static XLA shapes).")
+    parser.add_argument("--fisher-strength", type=float, default=1000.0,
+                        help="EWC penalty strength in idle/sleep replay; uncalibrated until a live run logs fisher_penalty.")
+    parser.add_argument("--replay-capacity", type=int, default=256,
+                        help="Highest-surprise transitions retained for idle deliberation.")
     parser.add_argument("--checkpoint-every-steps", type=int, default=100)
     parser.add_argument("--checkpoint-minutes", type=float, default=15.0)
     parser.add_argument("--keep-checkpoints", type=int, default=2)
