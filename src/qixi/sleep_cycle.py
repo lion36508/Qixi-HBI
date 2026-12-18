@@ -1,6 +1,7 @@
 """Sleep replay with CPU-offloaded, per-tensor Fisher protection."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -41,6 +42,10 @@ class FisherConsolidator:
                 continue
             gradient = _local_tensor(parameter.grad.detach()).float()
             estimate = gradient.square().mean().to(device="cpu")
+            if not bool(torch.isfinite(estimate)):
+                # A NaN/Inf gradient must not poison the Fisher scalar:
+                # once NaN, every later penalty (and idle step) is NaN.
+                continue
             self.fisher[name].mul_(self.decay).add_(estimate, alpha=1.0 - self.decay)
 
     def penalty(self, model: nn.Module, strength: float = 1.0) -> torch.Tensor:
@@ -126,6 +131,9 @@ class SurpriseReplayBuffer:
         return len(self._items)
 
     def add(self, transition: ReplayTransition) -> bool:
+        if not math.isfinite(float(transition.surprise)):
+            # NaN surprise corrupts every later sort/eviction comparison.
+            return False
         transition.order = self._counter
         self._counter += 1
         if len(self._items) < self.capacity:
@@ -217,11 +225,21 @@ def idle_deliberation(model, optimizer, buffer: SurpriseReplayBuffer, *,
                    if fisher is not None else torch.zeros((), device=device))
         loss = objective["loss"] + penalty
         if not bool(torch.isfinite(loss).detach().cpu()):
-            raise FloatingPointError("non-finite idle deliberation loss")
+            # Report and skip instead of crashing the trainer: no update
+            # has been applied yet, and Sleep consolidation / episode
+            # rollover must still run. The caller logs the reason.
+            optimizer.zero_grad(set_to_none=True)
+            return {"ran": False, "reason": "non_finite_loss",
+                    "buffered": len(buffer)}
         loss.backward()
         if fisher is not None:
             fisher.observe_gradients(model)
         optimizer.step()
+        if getattr(optimizer, "last_step_skipped_nonfinite", False):
+            optimizer.zero_grad(set_to_none=True)
+            return {"ran": False, "reason": "non_finite_gradients",
+                    "loss": float(loss.detach().cpu()),
+                    "buffered": len(buffer)}
         world_model = getattr(model, "world_model", None)
         if world_model is not None and hasattr(world_model, "update_target"):
             world_model.update_target()
@@ -232,13 +250,17 @@ def idle_deliberation(model, optimizer, buffer: SurpriseReplayBuffer, *,
         model.train(was_training)
     surprise_before = [item.surprise for item in items]
     for item, value in zip(items, surprise_after):
-        item.surprise = float(value)
+        # Never write a non-finite surprise back: it would corrupt the
+        # buffer's ranking. Keep the previous (finite) value instead.
+        if math.isfinite(float(value)):
+            item.surprise = float(value)
     return {
         "ran": True,
         "loss": float(loss.detach().cpu()),
         "fisher_penalty": float(penalty.detach().cpu()),
         "surprise_before": sum(surprise_before) / len(items),
-        "surprise_after": sum(surprise_after) / len(items),
+        # Mean of the stored (finite) surprises after writeback.
+        "surprise_after": sum(item.surprise for item in items) / len(items),
         "next_prior_state": outputs["next_prior_state"],
         "affect": outputs["affect"].detach(),
         "buffered": len(buffer),

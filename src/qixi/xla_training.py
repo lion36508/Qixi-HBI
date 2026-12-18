@@ -140,6 +140,13 @@ class FactoredAdafactor(Optimizer):
             clip_threshold=float(clip_threshold), weight_decay=float(weight_decay),
         )
         super().__init__(params, defaults)
+        # Non-finite gradient guard: a finite loss can still produce NaN/Inf
+        # gradients (sqrt/log derivatives at 0, overflow in a window). One
+        # such step would poison the weights AND the factored state for
+        # every later step, so the whole step is skipped atomically and
+        # reported here instead of being applied.
+        self.skipped_nonfinite_steps = 0
+        self.last_step_skipped_nonfinite = False
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -147,6 +154,17 @@ class FactoredAdafactor(Optimizer):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        self.last_step_skipped_nonfinite = False
+        flags = [
+            (~torch.isfinite(parameter.grad)).any()
+            for group in self.param_groups
+            for parameter in group["params"]
+            if parameter.grad is not None and not parameter.grad.is_sparse
+        ]
+        if flags and bool(torch.stack(flags).any().cpu()):
+            self.skipped_nonfinite_steps += 1
+            self.last_step_skipped_nonfinite = True
+            return loss
         for group in self.param_groups:
             for parameter in group["params"]:
                 gradient = parameter.grad
@@ -331,18 +349,17 @@ def grounded_efe_supervision_loss(outputs, action_id, reward, event):
         value = outputs.get(name)
         if not isinstance(value, torch.Tensor) or value.shape != (batch, 8):
             raise ValueError(f"outputs[{name!r}] must have shape [{batch},8]")
-        picked = value.gather(1, index).squeeze(1).float()
-        if not torch.isfinite(picked).all():
-            raise ValueError(f"outputs[{name!r}] selected values must be finite")
-        return picked
+        # Non-finite internal outputs flow into the loss on purpose:
+        # every caller checks loss finiteness before stepping, so a
+        # poisoned step is skipped there instead of crashing here.
+        return value.gather(1, index).squeeze(1).float()
 
     surprise = outputs.get("surprise_score")
     if surprise is None:
         ambiguity_target = torch.zeros(batch, device=device)
     else:
-        if not isinstance(surprise, torch.Tensor) or surprise.numel() != batch \
-                or not torch.isfinite(surprise).all():
-            raise ValueError("surprise_score must be finite, one per batch item")
+        if not isinstance(surprise, torch.Tensor) or surprise.numel() != batch:
+            raise ValueError("surprise_score must have one value per batch item")
         ambiguity_target = surprise.detach().to(
             device=device, dtype=torch.float32).reshape(batch).clamp(0.0, 1.0)
 

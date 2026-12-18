@@ -202,7 +202,7 @@ class EvolutionaryPriorCore(nn.Module):
     @staticmethod
     def _batch_signal(
         value: torch.Tensor | float | None, batch: int, *, device: torch.device,
-        dtype: torch.dtype, default: float = 0.0,
+        dtype: torch.dtype, default: float = 0.0, require_finite: bool = True,
     ) -> torch.Tensor:
         if value is None:
             result = torch.full((batch,), default, device=device, dtype=dtype)
@@ -210,9 +210,22 @@ class EvolutionaryPriorCore(nn.Module):
             result = torch.as_tensor(value, device=device, dtype=dtype).reshape(-1)
             if result.numel() == 1:
                 result = result.expand(batch)
-        if result.shape != (batch,) or not torch.isfinite(result).all():
-            raise ValueError(f"signal must be finite and scalar or have {batch} values")
-        return result
+        if result.shape != (batch,):
+            raise ValueError(f"signal must be scalar or have {batch} values")
+        if require_finite:
+            # External feedback (partner delta, actual outcome): a
+            # non-finite value is a caller bug and must surface.
+            if not torch.isfinite(result).all():
+                raise ValueError(
+                    f"signal must be finite and scalar or have {batch} values")
+            return result
+        # Internal signals (stated confidence, JEPA error, base eta) can
+        # go non-finite when weights/activations do. Raising here crashed
+        # training before the trainer's non-finite loss check could skip
+        # the step, and poisoned prior state. Sanitize instead; the loss
+        # itself stays non-finite and is handled by the caller.
+        return torch.nan_to_num(
+            result, nan=float(default), posinf=1e6, neginf=-1e6)
 
     def _drive_potential(self, needs: torch.Tensor) -> torch.Tensor:
         deficit = F.relu(self.setpoints.to(needs) - needs)
@@ -263,7 +276,8 @@ class EvolutionaryPriorCore(nn.Module):
             self.predict_confidence(latent_mean)
             if stated_conf is None else
             self._batch_signal(
-                stated_conf, batch, device=device, dtype=dtype
+                stated_conf, batch, device=device, dtype=dtype,
+                require_finite=False,
             ).clamp(0.0, 1.0)
         )
         outcomes = (
@@ -277,7 +291,8 @@ class EvolutionaryPriorCore(nn.Module):
             partner_delta, batch, device=device, dtype=dtype
         ).clamp(-1.0, 1.0)
         eta = self._batch_signal(
-            base_eta, batch, device=device, dtype=dtype
+            base_eta, batch, device=device, dtype=dtype,
+            require_finite=False,
         ).clamp_min(0.0)
 
         # 1/2. Predictive allostasis, homeostatic potential, satiety and
@@ -303,7 +318,8 @@ class EvolutionaryPriorCore(nn.Module):
             err_slow = state.err_slow.to(device=device, dtype=dtype)
         else:
             error = self._batch_signal(
-                jepa_error, batch, device=device, dtype=dtype
+                jepa_error, batch, device=device, dtype=dtype,
+                require_finite=False,
             ).clamp(0.0, 1.0)
             err_fast = 0.70 * state.err_fast.to(device=device, dtype=dtype) + 0.30 * error
             err_slow = 0.95 * state.err_slow.to(device=device, dtype=dtype) + 0.05 * error
