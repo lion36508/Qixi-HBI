@@ -501,6 +501,7 @@ def run(args: argparse.Namespace) -> int:
     last_checkpoint_time = time.monotonic()
     last_checkpoint_path = None
     nan_count = 0
+    consecutive_nonfinite = 0
     started = time.monotonic()
     last_report_time = started
 
@@ -513,6 +514,41 @@ def run(args: argparse.Namespace) -> int:
         ], dim=0)
 
     with log_path.open(log_mode, encoding="utf-8") as stream:
+        def nonfinite_skip(step: int, kind: str) -> bool:
+            """Skip a transient non-finite step; stop only if it persists.
+
+            No optimizer update has been applied for the skipped step, so
+            skipping cannot poison the weights. Three consecutive skips are
+            tolerated (logged, counted); the fourth means the state itself
+            is poisoned, so an emergency checkpoint is saved and the run
+            stops instead of burning the session on NaN steps.
+            """
+            nonlocal nan_count, consecutive_nonfinite
+            nan_count += 1
+            consecutive_nonfinite += 1
+            if consecutive_nonfinite <= 3:
+                stream.write(json.dumps({
+                    "event": "non_finite_skip", "step": step, "kind": kind,
+                    "nan_count": nan_count,
+                    "consecutive": consecutive_nonfinite}) + "\n")
+                stream.flush()
+                return True
+            memory_writer.flush()
+            _save_checkpoint(
+                model=model, output_dir=output_dir,
+                step=max(start_step, step - 1), profile=args.profile,
+                window_states=window_states, active_window=active_window_name,
+                worlds=worlds, reward_baselines=reward_baselines,
+                affect_state=affect_state, prior_state=prior_state)
+            stream.write(json.dumps({
+                "event": "non_finite_stop", "step": step, "kind": kind,
+                "nan_count": nan_count}) + "\n")
+            stream.flush()
+            raise FloatingPointError(
+                f"persistent non-finite TorchTPU training value ({kind}) "
+                f"at step {step}; emergency checkpoint saved at step "
+                f"{max(start_step, step - 1)}")
+
         for step in range(start_step + 1, target_step + 1):
             window_index = (step - 1) % len(rotation)
             active_window_name, active_named_parameters = rotation[window_index]
@@ -555,6 +591,12 @@ def run(args: argparse.Namespace) -> int:
                 policy_probabilities = shield_rows(
                     policy["action_probabilities"], records_per_world, observations)
                 clean_gates = (1.0 - policy["disgust"]).detach().cpu().tolist()
+            if not bool(torch.isfinite(policy_probabilities).all().detach().cpu()):
+                # Sampling from NaN probabilities would crash the run
+                # before the loss check; worlds have not stepped yet.
+                if nonfinite_skip(step, "policy"):
+                    continue
+            with torch.no_grad():
                 selected_actions = torch.distributions.Categorical(
                     probs=policy_probabilities.float()).sample().cpu().tolist()
 
@@ -651,25 +693,19 @@ def run(args: argparse.Namespace) -> int:
             )
             if any(not bool(torch.isfinite(value).all().detach().cpu())
                    for value in finite_outputs):
-                nan_count += 1
-                memory_writer.flush()
-                _save_checkpoint(
-                    model=model, output_dir=output_dir,
-                    step=max(start_step, step - 1), profile=args.profile,
-                    window_states=window_states, active_window=active_window_name,
-                    worlds=worlds, reward_baselines=reward_baselines,
-                    affect_state=affect_state, prior_state=prior_state)
-                stream.write(json.dumps({
-                    "event": "non_finite_stop", "step": step,
-                    "nan_count": nan_count}) + "\n")
-                stream.flush()
-                raise FloatingPointError(
-                    f"non-finite TorchTPU training value at step {step}; "
-                    f"emergency checkpoint saved at step {max(start_step, step - 1)}")
+                if nonfinite_skip(step, "loss"):
+                    continue
             loss.backward()
             fisher.observe_gradients(model)
             optimizer.step()
             tpu_runtime.mark_step()
+            if optimizer.last_step_skipped_nonfinite:
+                # Finite loss, non-finite gradients: the optimizer applied
+                # nothing, so this is a skip, not a poisoned run.
+                del optimizer
+                if nonfinite_skip(step, "gradients"):
+                    continue
+            consecutive_nonfinite = 0
             window_states[active_window_name] = export_optimizer_state(
                 optimizer, active_named_parameters)
             del optimizer
@@ -780,8 +816,12 @@ def run(args: argparse.Namespace) -> int:
                     idle_optimizer, idle_named)
                 del idle_optimizer
                 tpu_runtime.mark_step()
-                anchors_updated = fisher.consolidate_anchor(
-                    model, names={name for name, _ in idle_named})
+                # Only re-anchor after a replay that actually trained;
+                # a skipped (non-finite) idle must not move the anchor.
+                anchors_updated = (
+                    fisher.consolidate_anchor(
+                        model, names={name for name, _ in idle_named})
+                    if idle.get("ran") else 0)
                 if idle.get("ran"):
                     prior_state = idle["next_prior_state"]
                     affect_state = idle["affect"]
@@ -791,6 +831,7 @@ def run(args: argparse.Namespace) -> int:
                     "event": "idle_sleep", "step": step,
                     "finished_slots": finished, "idle_window": idle_name,
                     "idle_ran": bool(idle.get("ran")),
+                    "idle_reason": idle.get("reason"),
                     "idle_loss": idle.get("loss"),
                     "fisher_penalty": idle.get("fisher_penalty"),
                     "fisher_anchors_updated": anchors_updated,
@@ -849,6 +890,7 @@ def run(args: argparse.Namespace) -> int:
         "checkpoint": str(last_checkpoint_path),
         "model_parameters": int(sum(p.numel() for p in model.parameters())),
         "trainable_parameters": design_trainable_parameters,
+        "non_finite_steps_skipped": nan_count,
         "memory": _memory_telemetry(tpu_runtime, device),
         "sqlite": brain.permanent_store.stats(),
         "voxel_worlds": [world.snapshot() for world in worlds],
