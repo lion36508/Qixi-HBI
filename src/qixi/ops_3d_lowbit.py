@@ -9,17 +9,71 @@ from torch import nn
 from torch.nn import functional as F
 
 
+def _ternary_values(weight: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """Detached {-scale,0,+scale} values of ``weight`` (no autograd graph)."""
+    scale = weight.detach().abs().mean().clamp_min(eps)
+    symbols = torch.round(weight.detach() / scale).clamp(-1.0, 1.0)
+    return symbols * scale
+
+
 def ternary_ste(weight: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
     """Scale-preserving ternary {-scale,0,+scale} values with identity STE gradient.
 
     The per-tensor mean-absolute scale is applied after symbol quantization.
     Omitting it turns small randomly initialized dense weights into unit
     magnitude weights and can make deep residual stacks numerically unstable.
+
+    Note: a downstream matmul saves the returned tensor for backward, i.e.
+    a full quantized copy of ``weight``. For the large BudgetedMLP weights
+    use :func:`ternary_linear`, which recomputes the values in backward
+    from the resident parameter instead of retaining that copy.
     """
-    scale = weight.detach().abs().mean().clamp_min(eps)
-    symbols = torch.round(weight / scale).clamp(-1.0, 1.0)
-    quantized = symbols * scale
+    quantized = _ternary_values(weight, eps)
     return weight + (quantized - weight).detach()
+
+
+class _TernaryLinear(torch.autograd.Function):
+    """``F.linear(x, ternary_ste(weight))`` without retaining a weight copy.
+
+    Plain ``F.linear`` saves its weight argument for backward, so every
+    BudgetedMLP stage held a second, quantized copy of each weight until
+    backward -- gigabytes of avoidable HBM on the 16 GB single-chip TPU
+    path for the non-checkpointed organs. Here only ``x`` (a small
+    activation) and a reference to the already-resident parameter are
+    saved; the ternary values are recomputed in backward. The parameter
+    cannot change between forward and backward (the optimizer steps after
+    backward), and ``save_for_backward``'s version check raises if it is
+    mutated in place anyway. Under FSDP2 the saved reference pins the
+    all-gathered weight exactly as the old saved copy did, so sharded
+    memory is no worse; on the single-chip path it costs nothing extra.
+    """
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(x, weight)
+        quantized = _ternary_values(weight).to(dtype=x.dtype)
+        return F.linear(x, quantized)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        grad_x = grad_weight = None
+        if ctx.needs_input_grad[0]:
+            quantized = _ternary_values(weight).to(dtype=grad_output.dtype)
+            grad_x = grad_output @ quantized
+        if ctx.needs_input_grad[1]:
+            # Identity STE: dL/dweight == dL/d(quantized weight).
+            flat_grad = grad_output.reshape(-1, weight.shape[0])
+            flat_x = x.reshape(-1, weight.shape[1])
+            grad_weight = (flat_grad.T @ flat_x.to(dtype=grad_output.dtype)).to(
+                dtype=weight.dtype
+            )
+        return grad_x, grad_weight
+
+
+def ternary_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Linear projection through ternary STE weights, copy-free in backward."""
+    return _TernaryLinear.apply(x, weight)
 
 
 class SurrogateSpike(torch.autograd.Function):
@@ -53,10 +107,8 @@ class BudgetedStage(nn.Module):
         self.residual_scale = float(residual_scale)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w_in = ternary_ste(self.in_proj.weight).to(dtype=x.dtype)
-        w_out = ternary_ste(self.out_proj.weight)
-        hidden = F.gelu(F.linear(x, w_in))
-        update = F.linear(hidden, w_out.to(dtype=hidden.dtype))
+        hidden = F.gelu(ternary_linear(x, self.in_proj.weight))
+        update = ternary_linear(hidden, self.out_proj.weight)
         return x + update * self.residual_scale
 
 
