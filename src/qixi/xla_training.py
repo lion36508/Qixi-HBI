@@ -7,11 +7,15 @@ memory, but does not guarantee a particular TPU HBM peak: measure it on hardware
 """
 from __future__ import annotations
 
+import math
 from collections import OrderedDict
 from typing import Any, Iterable
 
 import torch
+from torch.nn import functional as F
 from torch.optim import Optimizer
+
+from .actions import ACTION_NAMES
 
 
 WINDOW_ORDER = (
@@ -243,3 +247,162 @@ def import_optimizer_state(
             key: value.to(device=parameter.device) if isinstance(value, torch.Tensor) else value
             for key, value in state.items()
         }
+
+
+# ---------------------------------------------------------------------------
+# Batched episode training (Phase C)
+#
+# The trainer previously ran batch=1: two full forwards per single voxel
+# transition. It now steps B parallel voxel episodes per optimizer step
+# with B fixed for the whole run, so every tensor shape is static for XLA
+# (no data-dependent shape changes; empty memory slots are zeros, episode
+# rollover replaces a world in its slot without changing B).
+# ---------------------------------------------------------------------------
+
+
+DEFAULT_BATCH_SIZE = 8
+
+
+def stack_static(items: list[torch.Tensor], batch_size: int) -> torch.Tensor:
+    """Stack exactly ``batch_size`` equally-shaped [1,...] tensors to [B,...]."""
+    if len(items) != int(batch_size):
+        raise ValueError(
+            f"static batch requires exactly {batch_size} items, got {len(items)}"
+        )
+    shapes = {tuple(item.shape) for item in items}
+    if len(shapes) != 1 or next(iter(shapes))[0] != 1:
+        raise ValueError(f"batch items must share one [1,...] shape, got {shapes}")
+    return torch.cat(items, dim=0)
+
+
+def grounded_efe_supervision_loss(outputs, action_id, reward, event):
+    """Supervise selected actions' EFE heads from observed transitions.
+
+    Batched: heads [B,8], one action/reward/event per batch item (scalars
+    and a single event dict are accepted for B=1 callers). Targets:
+    observed utility for preference, binary adverse-event occurrence for
+    risk, detached JEPA surprise for ambiguity, successful inspection for
+    epistemic value.
+    """
+    risk_logits = outputs.get("risk_logits")
+    if not isinstance(risk_logits, torch.Tensor) or risk_logits.ndim != 2 \
+            or risk_logits.shape[1] != len(ACTION_NAMES):
+        raise ValueError("outputs['risk_logits'] must have shape [B,8]")
+    batch = risk_logits.shape[0]
+    if isinstance(action_id, int) and not isinstance(action_id, bool):
+        action_id = [action_id]
+    actions = torch.as_tensor(list(action_id), dtype=torch.long)
+    if actions.shape != (batch,) or bool(((actions < 0) | (actions >= 8)).any()):
+        raise ValueError("action_ids must be integers in [0,7], one per batch item")
+    if isinstance(reward, (int, float)) and not isinstance(reward, bool):
+        reward = [float(reward)]
+    reward_values = [float(value) for value in reward]
+    if len(reward_values) != batch or not all(
+            math.isfinite(value) for value in reward_values):
+        raise ValueError("reward targets must be finite, one per batch item")
+    if isinstance(event, dict):
+        event = [event]
+    events = list(event)
+    if len(events) != batch or not all(isinstance(e, dict) for e in events):
+        raise ValueError("events must be dictionaries, one per batch item")
+
+    risk_target, epistemic_target = [], []
+    for event in events:
+        raw_risk = event.get("risk", 0.0)
+        if isinstance(raw_risk, bool):
+            raise ValueError("event risk target must be finite and in [0,1]")
+        risk_value = float(0.0 if raw_risk is None else raw_risk)
+        if not math.isfinite(risk_value) or not 0.0 <= risk_value <= 1.0:
+            raise ValueError("event risk target must be finite and in [0,1]")
+        risk_target.append(1.0 if (
+            event.get("self_caused_harm") is True
+            or event.get("obstruction") is True
+            or event.get("collision") is True
+            or risk_value > 0.0
+        ) else 0.0)
+        epistemic_target.append(
+            1.0 if event.get("inspected") not in (None, False, "") else 0.0
+        )
+
+    device = risk_logits.device
+    index = actions.to(device).unsqueeze(1)
+
+    def selected(name):
+        value = outputs.get(name)
+        if not isinstance(value, torch.Tensor) or value.shape != (batch, 8):
+            raise ValueError(f"outputs[{name!r}] must have shape [{batch},8]")
+        picked = value.gather(1, index).squeeze(1).float()
+        if not torch.isfinite(picked).all():
+            raise ValueError(f"outputs[{name!r}] selected values must be finite")
+        return picked
+
+    surprise = outputs.get("surprise_score")
+    if surprise is None:
+        ambiguity_target = torch.zeros(batch, device=device)
+    else:
+        if not isinstance(surprise, torch.Tensor) or surprise.numel() != batch \
+                or not torch.isfinite(surprise).all():
+            raise ValueError("surprise_score must be finite, one per batch item")
+        ambiguity_target = surprise.detach().to(
+            device=device, dtype=torch.float32).reshape(batch).clamp(0.0, 1.0)
+
+    risk_t = torch.tensor(risk_target, device=device)
+    preference_t = torch.tensor(
+        [max(-1.0, min(1.0, value)) for value in reward_values], device=device)
+    epistemic_t = torch.tensor(epistemic_target, device=device)
+    risk_loss = F.binary_cross_entropy_with_logits(selected("risk_logits"), risk_t)
+    preference_loss = F.smooth_l1_loss(selected("preference"), preference_t)
+    ambiguity_loss = F.binary_cross_entropy_with_logits(
+        selected("ambiguity_logits"), ambiguity_target)
+    epistemic_loss = F.binary_cross_entropy_with_logits(
+        selected("epistemic_logits"), epistemic_t)
+    return {
+        "total_loss": (0.5 * risk_loss + 0.5 * preference_loss
+                       + 0.25 * ambiguity_loss + 0.25 * epistemic_loss),
+        "risk_loss": risk_loss,
+        "preference_loss": preference_loss,
+        "ambiguity_loss": ambiguity_loss,
+        "epistemic_loss": epistemic_loss,
+        "risk_target": risk_t.detach(),
+        "preference_target": preference_t.detach(),
+        "ambiguity_target": ambiguity_target.detach(),
+        "epistemic_target": epistemic_t.detach(),
+    }
+
+
+def training_objective(outputs, *, action_ids, rewards, reward_baselines,
+                       events, probabilities):
+    """The one scalar objective for wake steps and idle replay alike.
+
+    ``probabilities`` are the shielded action probabilities [B,8]; policy
+    loss is mean REINFORCE with per-episode reward baselines. Keeping a
+    single objective definition means idle deliberation optimizes exactly
+    what wake training optimizes, on replayed transitions.
+    """
+    jepa_loss = outputs.get("jepa_loss")
+    if jepa_loss is None:
+        raise RuntimeError("training objective needs a next-state JEPA target")
+    actions = torch.as_tensor(list(action_ids), dtype=torch.long,
+                                device=probabilities.device)
+    batch = probabilities.shape[0]
+    if actions.shape != (batch,):
+        raise ValueError("action_ids must have one value per batch item")
+    advantage = torch.tensor(
+        [float(r) - float(b) for r, b in zip(rewards, reward_baselines)],
+        device=probabilities.device, dtype=torch.float32)
+    if advantage.shape != (batch,) or not torch.isfinite(advantage).all():
+        raise ValueError("rewards/baselines must be finite, one per batch item")
+    selected = probabilities.gather(1, actions.unsqueeze(1)).squeeze(1)
+    policy_loss = -(selected.clamp_min(1e-8).log().float() * advantage).mean()
+    efe = grounded_efe_supervision_loss(outputs, actions.tolist(), rewards, events)
+    loss = (
+        jepa_loss
+        + 0.10 * policy_loss
+        + 0.25 * efe["total_loss"]
+        + 0.05 * outputs["calibration_loss"]
+        + 0.05 * outputs["allostasis_loss"]
+        + 0.05 * outputs["tom_loss"]
+        + 1e-4 * outputs["action_scores"].float().square().mean()
+        + 0.01 * outputs["router_aux_loss"]
+    )
+    return {"loss": loss, "policy_loss": policy_loss, "efe": efe}

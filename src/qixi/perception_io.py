@@ -1,6 +1,8 @@
 """Structured world-sensor bytes, secondary UTF-8 byte patches and 3D frames."""
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import nn
 
@@ -67,3 +69,47 @@ class BytePatchPerception(nn.Module):
         byte_state = self.byte_embedding(byte_patches).mean(dim=2)
         frame_state = self.frame_projection(frames.to(dtype=byte_state.dtype))
         return self.context(byte_state + frame_state)
+
+    def encode_slots(self, byte_patches: torch.Tensor, frames: torch.Tensor,
+                     *, slots: int) -> torch.Tensor:
+        """Encode ``slots`` records of P patches each into [B,slots,d_model].
+
+        External memory used to serialize every retrieved record into one
+        8-patch (32-byte) text prefix: a keyhole. Now each record owns a
+        slot of P patches (trainer/runtime use P=32, i.e. 128 content bytes
+        per record, 1024 bytes over 8 slots). Patches are pooled before the
+        context MLP, so context compute stays at ``slots`` tokens; a fixed
+        sinusoidal modulation per patch position keeps patch order from
+        collapsing into a pure bag of bytes. This is a positional
+        projection, not attention: order information is preserved only
+        linearly. All-zero (empty) slots encode to exactly zero.
+        """
+        if byte_patches.ndim != 3 or byte_patches.shape[-1] != 4:
+            raise ValueError("byte_patches must have shape [B,T,4]")
+        if frames.shape != (*byte_patches.shape[:2], 6):
+            raise ValueError("frames must have shape [B,T,6]")
+        batch, total, _ = byte_patches.shape
+        slots = int(slots)
+        if slots < 1 or total % slots:
+            raise ValueError("patch count must be a positive multiple of slots")
+        per_slot = total // slots
+        patches = byte_patches.reshape(batch, slots, per_slot, 4)
+        byte_state = self.byte_embedding(patches).mean(dim=3)
+        frame_state = self.frame_projection(
+            frames.reshape(batch, slots, per_slot, 6).to(dtype=byte_state.dtype)
+        )
+        token = byte_state + frame_state
+        if per_slot > 1:
+            positions = torch.arange(
+                1, per_slot + 1, device=token.device, dtype=torch.float32
+            ).view(1, 1, per_slot, 1)
+            dims = torch.arange(
+                1, self.d_model + 1, device=token.device, dtype=torch.float32
+            ).view(1, 1, 1, self.d_model)
+            modulation = 1.0 + 0.5 * torch.sin(
+                2.0 * math.pi * positions * dims / self.d_model
+            )
+            token = token * modulation.to(dtype=token.dtype)
+        pooled = token.sum(dim=2) / math.sqrt(per_slot)
+        present = patches.abs().sum(dim=(2, 3)).gt(0).to(dtype=pooled.dtype)
+        return self.context(pooled * present.unsqueeze(-1))

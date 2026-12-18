@@ -530,31 +530,62 @@ def model_memory_payload(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+MEMORY_SLOTS = 8
+MEMORY_PATCHES_PER_RECORD = 32
+
+
 def encode_memory_records(
     records: list[dict[str, Any]],
     *,
     device: torch.device,
-    max_patches: int = 8,
-) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Encode verified SQLite records through the explicit external-memory input."""
-    if not records:
-        return None, None
-    serialized = model_memory_payload(records[:16])
-    text = json.dumps(serialized, sort_keys=True, ensure_ascii=False)
-    patches = BytePatchPerception.encode_utf8(
-        [text], device=device, max_patches=max_patches
+    slots: int = MEMORY_SLOTS,
+    patches_per_record: int = MEMORY_PATCHES_PER_RECORD,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Encode verified SQLite records, one fixed slot per record.
+
+    Always returns static-shape tensors [1, slots*patches_per_record, 4/6]
+    (empty slots are zero), so the training graph shape never depends on
+    how many records were retrieved. Each record contributes up to
+    ``patches_per_record * 4`` content bytes (128 with defaults; 1024 bytes
+    over 8 slots, versus 32 bytes total before). Numeric fields travel in
+    the frame (coordinates, confidence, distance, is-rule); only the
+    identity-scrubbed content is serialized, effects first so a rule's
+    action consequence is never the part truncated away.
+    """
+    slots = _bounded_integer(slots, "slots", minimum=1, maximum=64)
+    patches_per_record = _bounded_integer(
+        patches_per_record, "patches_per_record", minimum=1, maximum=64
     )
-    first = records[0]
-    coords = first["coordinates"]
-    frame_row = [
-        float(coords[0]), float(coords[1]), float(coords[2]),
-        float(first["confidence"]), min(1.0, float(first["distance"])),
-        1.0 if first["kind"] == "rule" else 0.0,
-    ]
-    frames = torch.tensor(
-        [frame_row], dtype=torch.float32, device=device
-    ).unsqueeze(1)
-    frames = frames.expand(-1, patches.shape[1], -1).contiguous()
+    total = slots * patches_per_record
+    patches = torch.zeros((1, total, 4), dtype=torch.long, device=device)
+    frames = torch.zeros((1, total, 6), dtype=torch.float32, device=device)
+    for slot, record in enumerate(records[:slots]):
+        content = _without_external_identity(record["content"])
+        if isinstance(content, dict):
+            ordered = {
+                key: content[key] for key in ("effects",) if key in content
+            }
+            ordered.update(
+                (key, content[key]) for key in sorted(content)
+                if key not in ordered
+            )
+            content = ordered
+        text = json.dumps(
+            content, ensure_ascii=False, separators=(",", ":")
+        )
+        encoded = BytePatchPerception.encode_utf8(
+            [text], device=device, max_patches=patches_per_record
+        )
+        start = slot * patches_per_record
+        patches[0, start:start + patches_per_record] = encoded[0]
+        coords = record["coordinates"]
+        frame_row = torch.tensor([
+            float(coords[0]), float(coords[1]), float(coords[2]),
+            float(record["confidence"]),
+            min(1.0, float(record.get("distance", 0.0))),
+            1.0 if record["kind"] == "rule" else 0.0,
+        ], dtype=torch.float32, device=device)
+        frames[0, start:start + patches_per_record] = frame_row
     return patches, frames
 
 
@@ -972,7 +1003,7 @@ class QixiAgentRuntime:
         )
         records = self._retrieve(public_observation)
         memory_patches, memory_frames = encode_memory_records(
-            records, device=self.device, max_patches=self.max_patches
+            records, device=self.device, slots=self.max_patches
         )
         was_training = bool(self.model.training)
         self.model.eval()
