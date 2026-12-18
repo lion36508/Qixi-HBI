@@ -1,4 +1,4 @@
-"""Trainable ternary operations and exact-budget dense projections for QIXI-2B."""
+"""Trainable ternary operations and budget-bounded dense projections for QIXI-2B."""
 from __future__ import annotations
 
 import math
@@ -61,11 +61,12 @@ class BudgetedStage(nn.Module):
 
 
 class BudgetedMLP(nn.Module):
-    """Residual MLP whose trainable parameter count is exactly target_params.
+    """Residual MLP with at most ``target_params`` trainable parameters.
 
-    Each inner stage is a real nn.Module so FSDP2 can shard/all-gather it
-    independently. A tiny scalar tail absorbs the integer remainder so arbitrary
-    module budgets can be matched exactly without dead weight matrices.
+    Hidden width is floored to a whole number of stages, so the real count is
+    ``2*d_model*depth*hidden`` and may sit below the requested budget. There is
+    deliberately no remainder/padding tensor: reported counts are honest.
+    Each inner stage is a real nn.Module so FSDP2 can shard it independently.
     """
 
     def __init__(self, d_model: int, target_params: int, depth: int) -> None:
@@ -79,21 +80,16 @@ class BudgetedMLP(nn.Module):
         self.hidden = self.target_params // denominator
         if self.hidden < 1:
             raise ValueError("parameter budget too small for requested depth")
-        base = denominator * self.hidden
-        self.remainder = self.target_params - base
+        self.remainder = self.target_params - denominator * self.hidden
         self.stages = nn.ModuleList(
             BudgetedStage(self.d_model, self.hidden, 1.0 / math.sqrt(self.depth))
             for _ in range(self.depth)
         )
-        self.tail = nn.Parameter(torch.zeros(self.remainder)) if self.remainder else None
 
     def forward_stage(self, index: int, x: torch.Tensor) -> torch.Tensor:
         # Calling the child as a module (rather than accessing its parameters
         # directly) ensures FSDP2's pre/post-forward hooks execute on every tick.
-        x = self.stages[index](x)
-        if index == self.depth - 1 and self.tail is not None:
-            x = x + self.tail.mean().to(dtype=x.dtype)
-        return x
+        return self.stages[index](x)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         for index in range(self.depth):

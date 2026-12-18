@@ -351,6 +351,9 @@ class QixiNet2B(nn.Module):
                 "active_spike_fraction": torch.zeros(
                     (), dtype=torch.float32, device=z.device
                 ),
+                "router_aux_loss": torch.zeros(
+                    (), dtype=torch.float32, device=z.device
+                ),
             }
         else:
             thought = self.thought_core(
@@ -381,6 +384,10 @@ class QixiNet2B(nn.Module):
             ) * 100.0,
             "critic_uncertainty": thought["critic_uncertainty"],
             "selected_banks": thought["selected_banks"],
+            "router_aux_loss": thought.get(
+                "router_aux_loss",
+                torch.zeros((), dtype=torch.float32, device=z.device),
+            ),
             "surprise_score": surprise_score,
             "next_prior_state": next_prior_state,
             "total_drive": prior_outputs["total_drive"],

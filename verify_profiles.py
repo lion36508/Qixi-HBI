@@ -50,9 +50,9 @@ def verify_profiles(
             "fast_weight_state_dtype": str(model.memory.fast_state.dtype),
             "gradient_checkpointing": model.thought_core.gradient_checkpointing,
         }
-        if count != profile["expected_parameters"]:
+        if count > profile["expected_parameters"]:
             raise AssertionError(
-                f"{name}: expected {profile['expected_parameters']:,}, built {count:,}"
+                f"{name}: built {count:,}, over budget {profile['expected_parameters']:,}"
             )
         if non_meta:
             raise AssertionError(f"{name}: allocated non-meta parameters {non_meta[:5]}")
@@ -62,7 +62,7 @@ def verify_profiles(
             "description": profile["description"],
             "parameter_count": count,
             "expected_parameter_count": profile["expected_parameters"],
-            "exact_parameter_budget_verified": True,
+            "within_parameter_budget_verified": True,
             "all_parameters_on_meta_device": True,
             "module_parameter_breakdown": breakdown,
             "tensor_shapes": shapes,

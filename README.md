@@ -27,7 +27,7 @@ The master notebook mounts Drive and clones this public repository anonymously i
 in a Git stash and preserves the previous checkout HEAD on a recovery branch,
 then syncs to
 the latest public `main`. Backup manifests are stored under
-`MyDrive/QIXI_2B_Hub/repo_local_backups/`. It then verifies the 2.00B
+`MyDrive/QIXI_2B_Hub/repo_local_backups/`. It then verifies the ~2B
 meta-architecture, builds a random Step-0 BF16 model bundle, and launches a
 single-device TorchTPU (`torch_tpu`) runner with six rotating gradient windows.
 No GitHub login, `GITHUB_TOKEN`, or Colab Secret is required. The notebook
@@ -118,20 +118,26 @@ The benchmark is synthetic and should be read with MODEL_CARD.md.
 
 ## QIXI-2B — direct model assembly
 
-The optional QIXI-2B package is a separate 2.00B-parameter PyTorch assembly.
+The optional QIXI-2B package is a separate ~2B-parameter (1,999,922,562) PyTorch assembly.
 It does not replace the lightweight QIXI-HBI simulator, and no pretrained
 weights or trained checkpoint are included.
 
-### Exact model budget
+### Model budget (honest count, no padding)
 
-| Module | Declared parameters |
+Module budgets are ceilings (60M/240M/430M/1,150M/120M). Hidden widths are
+floored to whole stages and there are no remainder/padding tensors, so the
+real assembled count sits below the 2B ceiling:
+
+| Module | Real parameters |
 |---|---:|
-| Byte / 3D-frame perception | 60,000,000 |
-| Action-conditioned JEPA | 240,000,000 |
-| Three-layer memory | 430,000,000 |
-| 24-stage 3D cortical thought core | 1,150,000,000 |
-| Planner / affect | 120,000,000 |
-| **Total** | **2,000,000,000** |
+| Byte / 3D-frame perception | 59,994,112 |
+| Action-conditioned JEPA | 239,976,448 |
+| Three-layer memory | 429,985,792 |
+| 24-stage 3D cortical thought core | 1,149,977,672 |
+| Planner / affect | 119,988,538 |
+| **Total** | **1,999,922,562** |
+
+Trainable: 1,919,935,874. Frozen EMA target: 79,986,688.
 
 Install the optional assembly dependencies and verify on PyTorch's meta device:
 
@@ -169,9 +175,9 @@ different model sizes, not quantized versions of one another:
 |---|---:|---:|---|---:|---:|
 | `15m` | 15,000,000 | 256 | 4×4×4 × 4 channels | 8 (confidence exit from 2) | 4 |
 | `50m` | 50,000,000 | 512 | 4×8×8 × 2 channels | 12 (confidence exit from 2) | 4 |
-| `2b` | 2,000,000,000 | 2048 | 8×8×8 × 4 channels | 24 (confidence exit from 2) | 8 |
+| `2b` | 1,999,922,562 (2B budget) | 2048 | 8×8×8 × 4 channels | 24 (confidence exit from 2) | 8 |
 
-Meta-only shape and exact parameter checks for the compact profiles:
+Meta-only shape and within-budget parameter checks for the compact profiles:
 
 ~~~bash
 python verify_profiles.py
@@ -204,7 +210,7 @@ evidence off the optimizer thread, then drains before Sleep and checkpoints.
 Checkpoints and a seed-reconstructable world sidecar are saved to the Drive hub,
 alongside the external SQLite memory vault.
 
-The Step-0 build and 2.00B meta audit are separate from real training. The
+The Step-0 build and ~2B meta audit are separate from real training. The
 runner reports runtime HBM limit/usage, TorchTPU compile samples (not exposed by stable public API), loss, prior
 signals, active cortical spike fraction, digest-verified executable SQLite
 rule count, causal graph-edge count and throughput.

@@ -72,7 +72,7 @@ See REFERENCES.md. No upstream model weights or source trees are redistributed.
 ## QIXI-2B assembly status
 
 QIXI-2B is a separately budgeted architecture assembly with five declared
-parameter groups summing to 2,000,000,000. Run python verify_2b.py after
+parameter groups summing to 1,999,922,562 (under a 2,000,000,000 budget ceiling; no padding tensors). Run python verify_2b.py after
 installing requirements-2b.txt to audit the declared shapes and counts on the
 PyTorch meta device.
 

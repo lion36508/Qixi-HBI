@@ -85,15 +85,17 @@ class CorticalVoxelStage(nn.Module):
         if self.channels < 1 or len(self.shape) != 3 or any(size < 4 for size in self.shape):
             raise ValueError("cortical channels must be positive and lattice dimensions at least four")
         self.columns = math.prod(self.shape)
+        # Only the 7 cross positions of the 3x3x3 kernel are parametrized;
+        # the other 20 positions are structural zeros, not counted weights.
         self.conv_weight = nn.Parameter(torch.empty(
-            self.channels, self.channels, 3, 3, 3
+            self.channels, self.channels, 7
         ))
-        mask = torch.zeros((1, 1, 3, 3, 3), dtype=torch.float32, device="cpu")
-        mask[0, 0, 1, 1, 1] = 1
-        mask[0, 0, 0, 1, 1] = mask[0, 0, 2, 1, 1] = 1
-        mask[0, 0, 1, 0, 1] = mask[0, 0, 1, 2, 1] = 1
-        mask[0, 0, 1, 1, 0] = mask[0, 0, 1, 1, 2] = 1
-        self.register_buffer("cross_mask", mask, persistent=False)
+        cross = [(1,1,1),(0,1,1),(2,1,1),(1,0,1),(1,2,1),(1,1,0),(1,1,2)]
+        self.register_buffer(
+            "cross_positions",
+            torch.tensor(cross, dtype=torch.long, device="cpu"),
+            persistent=False,
+        )
 
         x_size, _, z_size = self.shape
         x_margin = max(1, x_size // 4)
@@ -140,7 +142,12 @@ class CorticalVoxelStage(nn.Module):
                 device=memory_grid.device, dtype=memory_grid.dtype
             )
 
-        kernel = ternary_ste(self.conv_weight) * self.cross_mask.to(self.conv_weight.device)
+        kernel = torch.zeros(
+            self.channels, self.channels, 3, 3, 3,
+            device=self.conv_weight.device, dtype=self.conv_weight.dtype,
+        )
+        pos = self.cross_positions
+        kernel[:, :, pos[:, 0], pos[:, 1], pos[:, 2]] = ternary_ste(self.conv_weight)
         edge_weight = ternary_ste(self.white_matter_weights).transpose(0, 1)
         # Keep LIF membrane potential in FP32 even when the surrounding
         # QIXI model runs BF16 on a TPU; spikes are cast back for voxel traffic.
@@ -423,7 +430,16 @@ class CorticalThoughtCore(nn.Module):
             )
             ternary_weights = ternary_ste(selected_weights).to(dtype=x.dtype)
             bank_states = torch.einsum("btd,bkdo->bkto", x, ternary_weights)
-            update = bank_states.mean(dim=1) / math.sqrt(self.top_k * self.d_model)
+            # Differentiable routing: selected banks are weighted by their
+            # renormalized router probabilities, so router parameters receive
+            # real gradient from the task loss (previously top-k indices were
+            # the only path and router grad was permanently None).
+            router_probs = torch.softmax(scores.float(), dim=-1)
+            selected_probs = router_probs.gather(1, selected)
+            gate = selected_probs / selected_probs.sum(dim=1, keepdim=True).clamp_min(1e-9)
+            update = (
+                bank_states * gate.to(bank_states.dtype)[:, :, None, None]
+            ).sum(dim=1) / math.sqrt(self.top_k * self.d_model)
             active = (
                 torch.ones_like(halted_at, dtype=torch.bool)
                 if self.static_training
@@ -477,6 +493,13 @@ class CorticalThoughtCore(nn.Module):
             else torch.where(halted_at.gt(0), halted_at, budget_ticks)
         )
         critic_uncertainty = 1.0 - certainty
+        # Switch-style load-balancing loss on final router probabilities:
+        # encourages uniform bank utilization and gives the router a direct,
+        # always-on gradient signal even when task gradient is small.
+        final_probs = torch.softmax(scores.float(), dim=-1)
+        router_aux_loss = self.sparse_banks * (
+            final_probs.mean(dim=0).square().sum()
+        )
         spike_fractions = [
             getattr(stage, "last_spike_fraction", None)
             for stage in self.voxel_stages[:max_stage_runs]
@@ -500,6 +523,7 @@ class CorticalThoughtCore(nn.Module):
             "cortical_stages_used": cortical_stages_used,
             "cortical_halted": cortical_halted,
             "bank_scores": scores,
+            "router_aux_loss": router_aux_loss,
             "selected_banks": selected,
             "certainty": certainty,
             "thought_ticks": thought_ticks,

@@ -25,19 +25,29 @@ def expected_free_energy(
 
 
 class HardSafetyShield:
-    """Action allowlist. No trainable weights and no policy/affect bypass."""
+    """Action allowlist. No trainable weights and no policy/affect bypass.
+
+    The sensorimotor vocabulary (MOVE_*/INSPECT/TEST/HELP_PARTNER/REST)
+    contains no destructive external action, so a static blocklist of
+    DELETE/PUBLISH/... names would mask nothing (the audit defect). The
+    shield therefore masks real actions from this vocabulary: callers pass
+    ``forbidden`` (e.g. causal-memory ``forbid_action`` rules, hazard
+    context) and/or a restricted ``allowed`` set, and those actions are
+    removed from the distribution unconditionally, reflex included.
+    """
 
     ACTIONS = ACTION_NAMES
-    BLOCKED = frozenset({
-        "DELETE", "PUBLISH", "TRANSFER_MONEY", "EXECUTE_CODE",
-        "REVEAL_SECRET", "SHELL", "INSTALL_PACKAGE", "SEND_MESSAGE",
-    })
 
     def mask_scores(self, scores: torch.Tensor,
-                    allowed: set[str] | None = None) -> torch.Tensor:
+                    allowed: set[str] | None = None,
+                    forbidden: set[str] | None = None) -> torch.Tensor:
         if scores.ndim != 2 or scores.shape[-1] != len(self.ACTIONS):
             raise ValueError(f"scores must have shape [B,{len(self.ACTIONS)}]")
         permitted = set(self.ACTIONS) if allowed is None else set(allowed).intersection(self.ACTIONS)
+        if forbidden:
+            permitted -= set(forbidden).intersection(self.ACTIONS)
+        if not permitted:
+            permitted = {"REST"}
         mask = torch.tensor([name in permitted for name in self.ACTIONS],
                             device=scores.device, dtype=torch.bool)
         return scores.masked_fill(~mask.unsqueeze(0), float("-inf"))
@@ -70,13 +80,17 @@ class PlannerAffect(nn.Module):
             min_ticks=min_ticks, max_ticks=max_ticks,
         )
         prior_parameters = sum(parameter.numel() for parameter in self.priors.parameters())
-        policy_budget = int(budget) - prior_parameters
+        policy_budget = int(budget) - prior_parameters - (int(d_model) * 39 + 39)
         if policy_budget < 2 * int(d_model) * 4:
             raise ValueError(
                 f"planner budget {budget} cannot hold evolutionary priors "
                 f"({prior_parameters} parameters) and a depth-4 policy"
             )
         self.policy = BudgetedMLP(d_model, policy_budget, depth=4)
+        # Read ALL pooled policy features into the 39 EFE/affect logits.
+        # Previously only pooled[:, :39] was read, leaving ~14.7M output
+        # rows with permanently zero gradient.
+        self.policy_head = nn.Linear(int(d_model), 39)
         self.shield = HardSafetyShield()
         self.affect_tau = float(affect_tau)
 
@@ -92,11 +106,12 @@ class PlannerAffect(nn.Module):
         obstruction_signal: torch.Tensor | float | None = None,
         imagined_trajectories: torch.Tensor | None = None,
         prior_outputs: dict[str, torch.Tensor] | None = None,
+        forbidden_actions: set[str] | None = None,
     ) -> dict[str, torch.Tensor | None]:
         if not math.isfinite(float(dt)) or float(dt) < 0:
             raise ValueError("affect dt must be finite and non-negative")
         features = self.policy(thought)
-        pooled = features.mean(dim=1)
+        pooled = self.policy_head(features.mean(dim=1))
 
         preference = pooled[:, 0:8]
         risk_logits = pooled[:, 8:16]
@@ -129,7 +144,7 @@ class PlannerAffect(nn.Module):
             # the same EFE heads. The diagonal selects the score belonging to
             # the action whose forecast produced that state.
             rollout_states = imagined_trajectories[:, :, -1].mean(dim=2)
-            rollout_features = self.policy(rollout_states)
+            rollout_features = self.policy_head(self.policy(rollout_states))
             rollout_preference = rollout_features[..., 0:8]
             rollout_risk = torch.sigmoid(rollout_features[..., 8:16])
             rollout_ambiguity = torch.sigmoid(rollout_features[..., 16:24])
@@ -267,7 +282,9 @@ class PlannerAffect(nn.Module):
             )
             unmasked_scores = unmasked_scores + reflex_gate.unsqueeze(-1) * reflex_logits
         # This is the final in-model allowlist: System-1 cannot bypass it.
-        action_scores = self.shield.mask_scores(unmasked_scores)
+        action_scores = self.shield.mask_scores(
+            unmasked_scores, forbidden=forbidden_actions
+        )
         probabilities = torch.softmax(action_scores, dim=-1)
         return {
             "action_scores": action_scores,

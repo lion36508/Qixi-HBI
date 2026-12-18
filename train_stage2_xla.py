@@ -48,18 +48,29 @@ from train_stage2 import (
 
 
 @contextmanager
-def adaptive_policy_mode(model: torch.nn.Module):
-    """Enable data-dependent inference gates, then restore static XLA training."""
+def static_policy_mode(model: torch.nn.Module):
+    """Policy selection under the SAME static graph as training.
+
+    Previously this enabled data-dependent adaptive inference (variable
+    ticks/stages + .item() host syncs) inside every training step, forcing
+    XLA recompiles and contradicting the fixed-shape claim. Policy forward
+    now runs eval-mode but with static_training=True and fixed train_ticks,
+    so shapes never change between policy and optimizer forwards.
+    """
     was_training = model.training
     thought_core = model.thought_core
     was_static_training = bool(thought_core.static_training)
     model.eval()
-    thought_core.static_training = False
+    thought_core.static_training = True
     try:
         yield
     finally:
         model.train(was_training)
         thought_core.static_training = was_static_training
+
+
+# Backwards-compatible alias (old name described the removed behavior).
+adaptive_policy_mode = static_policy_mode
 
 
 class TorchTPURuntimeAdapter:
@@ -435,6 +446,12 @@ def run(args: argparse.Namespace) -> int:
     import atexit
     atexit.register(prefetcher.close)
     world.persist_hidden_laws(brain.permanent_store)
+    # Capture BEFORE rotation freezes 5/6 of parameters; the summary must
+    # report the model's trainable count, not the final active window's.
+    design_trainable_parameters = int(sum(
+        parameter.numel() for parameter in model.parameters()
+        if parameter.requires_grad
+    ))
     windows = build_rotation_windows(model)
     rotation = [(name, entries) for name, entries in windows.items() if entries]
     if not rotation:
@@ -475,12 +492,9 @@ def run(args: argparse.Namespace) -> int:
             ]
             memory_patches, memory_frames = encode_memory_records(records, device)
 
-            # Policy sampling is read-only: it reuses the prior state, does not
-            # advance clean statistics, and does not perform a fast-memory write.
-            # Policy selection is real inference: enable adaptive System-1
-            # reflex and cortical early exit, then restore the fixed static
-            # training graph for the supervised optimizer forward.
-            with adaptive_policy_mode(model), torch.no_grad():
+            # Policy sampling is read-only and uses the same static graph
+            # shapes as the optimizer forward (no adaptive early-exit).
+            with static_policy_mode(model), torch.no_grad():
                 last_event = current_observation.get("last_event", {})
                 policy = model(
                     patches, frames, None,
@@ -603,6 +617,7 @@ def run(args: argparse.Namespace) -> int:
                 + 0.05 * outputs["allostasis_loss"]
                 + 0.05 * outputs["tom_loss"]
                 + 1e-4 * outputs["action_scores"].float().square().mean()
+                + 0.01 * outputs["router_aux_loss"]
             )
             finite_outputs = (
                 loss, outputs["jepa_loss"], outputs["boredom"],
@@ -611,7 +626,27 @@ def run(args: argparse.Namespace) -> int:
             )
             if any(not bool(torch.isfinite(value).all().detach().cpu()) for value in finite_outputs):
                 nan_count += 1
-                raise FloatingPointError(f"non-finite TorchTPU training value at step {step}")
+                # Weights are still pre-update here. Persist an emergency
+                # checkpoint + event record before stopping, so a NaN never
+                # silently discards the run.
+                memory_writer.flush()
+                _save_checkpoint(
+                    model=model, output_dir=output_dir,
+                    step=max(start_step, step - 1), profile=args.profile,
+                    window_states=window_states,
+                    active_window=active_window_name,
+                    world=world, reward_baseline=reward_baseline,
+                    affect_state=affect_state, prior_state=prior_state,
+                )
+                stream.write(json.dumps({
+                    "event": "non_finite_stop", "step": step,
+                    "nan_count": nan_count,
+                }) + "\n")
+                stream.flush()
+                raise FloatingPointError(
+                    f"non-finite TorchTPU training value at step {step}; "
+                    f"emergency checkpoint saved at step {max(start_step, step - 1)}"
+                )
             loss.backward()
             optimizer.step()
             tpu_runtime.mark_step()
@@ -619,7 +654,8 @@ def run(args: argparse.Namespace) -> int:
                 optimizer, active_named_parameters
             )
             del optimizer
-            gc.collect()
+            if step % 10 == 0:
+                gc.collect()
             model.world_model.update_target()
             tpu_runtime.mark_step()
             prior_state = outputs["next_prior_state"]
@@ -744,10 +780,7 @@ def run(args: argparse.Namespace) -> int:
         "total_step": target_step,
         "checkpoint": str(last_checkpoint_path),
         "model_parameters": int(sum(parameter.numel() for parameter in model.parameters())),
-        "trainable_parameters": int(sum(
-            parameter.numel() for parameter in model.parameters()
-            if parameter.requires_grad
-        )),
+        "trainable_parameters": design_trainable_parameters,
         "memory": _memory_telemetry(tpu_runtime, device),
         "sqlite": brain.permanent_store.stats(),
         "voxel_world": world.snapshot(),

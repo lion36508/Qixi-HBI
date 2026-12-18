@@ -86,7 +86,7 @@ def test_15m_profile_completes_finite_forward_backward_adamw_step():
     ):
         assert name in outputs
         assert torch.isfinite(outputs[name]).all()
-    assert model.parameter_breakdown()["planner_affect"] == profile["model_kwargs"]["budgets"]["planner_affect"]
+    assert model.parameter_breakdown()["planner_affect"] <= profile["model_kwargs"]["budgets"]["planner_affect"]
     assert outputs["tick_budget"].shape == (1,)
     assert torch.count_nonzero(model.memory.fast_state).item() > 0
     assert torch.count_nonzero(model.memory.working_slots).item() > 0
