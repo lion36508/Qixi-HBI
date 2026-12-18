@@ -276,6 +276,76 @@ def _memory_telemetry(runtime, device) -> dict[str, float | None]:
         return {"hbm_used_gib": None, "hbm_limit_gib": None, "hbm_peak_gib": None}
 
 
+def _all_finite(tensors) -> bool:
+    """Finite check over several device tensors with ONE host transfer.
+
+    Checking each tensor with its own .cpu() forced a host sync per tensor
+    (7 per wake step for the loss guard alone); on TPU every sync drains
+    the async queue, so the checks cost more than the arithmetic.
+    """
+    flags = torch.stack([
+        torch.isfinite(tensor).all() for tensor in tensors
+    ])
+    return bool(flags.all().cpu())
+
+
+def _policy_gates_and_finite(policy, probabilities) -> tuple[list[float], bool]:
+    """Clean gates + policy finiteness in one device->host transfer."""
+    gates = (1.0 - policy["disgust"]).detach().float().reshape(-1)
+    finite = torch.isfinite(probabilities).all().float().reshape(1)
+    values = torch.cat([gates, finite]).cpu().tolist()
+    return values[:-1], bool(values[-1])
+
+
+# Scalar/mean metrics logged per wake step, in row order. Kept as data so
+# _step_metrics can fetch every value (plus per-episode surprises) with a
+# single stacked transfer instead of one .cpu() sync per metric.
+_STEP_METRIC_MEANS = (
+    "boredom", "learning_progress", "disgust", "safe_eta",
+    "coupled_bond", "calibrated_conf", "sys1_gate", "tick_budget",
+)
+
+
+def _step_metrics(outputs, loss) -> tuple[dict[str, float], list[float]]:
+    """Per-step log metrics + surprises from ONE device->host transfer."""
+    surprises = outputs["surprise_score"].detach().float().reshape(-1)
+    scalars = torch.stack([
+        loss.detach().float().reshape(()),
+        outputs["jepa_loss"].detach().float().reshape(()),
+        *[outputs[name].detach().float().mean() for name in _STEP_METRIC_MEANS],
+        outputs["thought_ticks"].detach().float().mean(),
+        outputs["active_spike_pct"].detach().float().reshape(()),
+    ])
+    values = torch.cat([scalars, surprises]).cpu().tolist()
+    metrics = {
+        "loss": values[0],
+        "jepa_loss": values[1],
+        **{name: values[2 + index]
+           for index, name in enumerate(_STEP_METRIC_MEANS)},
+        "thought_ticks": int(values[2 + len(_STEP_METRIC_MEANS)]),
+        "active_spike_pct": values[3 + len(_STEP_METRIC_MEANS)],
+    }
+    return metrics, values[4 + len(_STEP_METRIC_MEANS):]
+
+
+def _replay_cpu_copies(
+    stacked: dict[str, torch.Tensor],
+) -> dict[str, list[torch.Tensor]]:
+    """Per-episode CPU copies of stacked [B,...] tensors, one transfer each.
+
+    Slicing on device then calling .cpu() per episode per tensor meant
+    6*B host syncs per wake step (48 at the default batch of 8). Moving
+    each stacked tensor once and slicing/cloning on CPU keeps the exact
+    same [1,...] replay payloads with 6 transfers total.
+    """
+    copies: dict[str, list[torch.Tensor]] = {}
+    for name, tensor in stacked.items():
+        batch = tensor.detach().cpu()
+        copies[name] = [batch[index:index + 1].clone()
+                        for index in range(batch.shape[0])]
+    return copies
+
+
 def _save_checkpoint(
     *,
     model,
@@ -590,8 +660,9 @@ def run(args: argparse.Namespace) -> int:
                 tpu_runtime.mark_step()
                 policy_probabilities = shield_rows(
                     policy["action_probabilities"], records_per_world, observations)
-                clean_gates = (1.0 - policy["disgust"]).detach().cpu().tolist()
-            if not bool(torch.isfinite(policy_probabilities).all().detach().cpu()):
+                clean_gates, policy_finite = _policy_gates_and_finite(
+                    policy, policy_probabilities)
+            if not policy_finite:
                 # Sampling from NaN probabilities would crash the run
                 # before the loss check; worlds have not stepped yet.
                 if nonfinite_skip(step, "policy"):
@@ -691,8 +762,7 @@ def run(args: argparse.Namespace) -> int:
                 outputs["disgust"], outputs["safe_eta"],
                 outputs["sys1_gate"], outputs["tick_budget"],
             )
-            if any(not bool(torch.isfinite(value).all().detach().cpu())
-                   for value in finite_outputs):
+            if not _all_finite(finite_outputs):
                 if nonfinite_skip(step, "loss"):
                     continue
             loss.backward()
@@ -715,15 +785,23 @@ def run(args: argparse.Namespace) -> int:
             tpu_runtime.mark_step()
             prior_state = outputs["next_prior_state"]
             affect_state = outputs["affect"].detach()
-            surprises = outputs["surprise_score"].detach().cpu().tolist()
+            # Metrics + surprises share one stacked host transfer; the
+            # row below reuses them instead of syncing per metric.
+            step_metrics, surprises = _step_metrics(outputs, loss)
+            replay_copies = _replay_cpu_copies({
+                "patches": patches, "frames": frames,
+                "next_patches": next_patches, "next_frames": next_frames,
+                "memory_patches": memory_patches,
+                "memory_frames": memory_frames,
+            })
             for index in range(batch_size):
                 replay_buffer.add(ReplayTransition(
-                    patches=patches[index:index + 1].cpu().clone(),
-                    frames=frames[index:index + 1].cpu().clone(),
-                    next_patches=next_patches[index:index + 1].cpu().clone(),
-                    next_frames=next_frames[index:index + 1].cpu().clone(),
-                    memory_patches=memory_patches[index:index + 1].cpu().clone(),
-                    memory_frames=memory_frames[index:index + 1].cpu().clone(),
+                    patches=replay_copies["patches"][index],
+                    frames=replay_copies["frames"][index],
+                    next_patches=replay_copies["next_patches"][index],
+                    next_frames=replay_copies["next_frames"][index],
+                    memory_patches=replay_copies["memory_patches"][index],
+                    memory_frames=replay_copies["memory_frames"][index],
                     action=int(selected_actions[index]), reward=rewards[index],
                     reward_baseline=reward_baselines[index], event=events[index],
                     appraisal=appraisals[index],
@@ -739,9 +817,6 @@ def run(args: argparse.Namespace) -> int:
             else:
                 sqlite_stats = None
 
-            def mean_of(name):
-                return float(outputs[name].detach().float().mean().cpu())
-
             row = {
                 "step": step,
                 "batch_size": batch_size,
@@ -749,19 +824,8 @@ def run(args: argparse.Namespace) -> int:
                 "active_window": active_window_name,
                 "actions": [ACTION_NAMES[action] for action in selected_actions],
                 "reward": sum(rewards) / batch_size,
-                "loss": float(loss.detach().cpu()),
-                "jepa_loss": float(outputs["jepa_loss"].detach().cpu()),
                 "surprise": sum(surprises) / batch_size,
-                "boredom": mean_of("boredom"),
-                "learning_progress": mean_of("learning_progress"),
-                "disgust": mean_of("disgust"),
-                "safe_eta": mean_of("safe_eta"),
-                "coupled_bond": mean_of("coupled_bond"),
-                "calibrated_conf": mean_of("calibrated_conf"),
-                "sys1_gate": mean_of("sys1_gate"),
-                "tick_budget": mean_of("tick_budget"),
-                "thought_ticks": int(outputs["thought_ticks"].detach().float().mean().cpu()),
-                "active_spike_pct": float(outputs["active_spike_pct"].detach().cpu()),
+                **step_metrics,
                 "nan_count": nan_count,
                 "replay_buffered": len(replay_buffer),
                 "causal_rules": (int(sqlite_stats["verified_rules"])
@@ -770,7 +834,12 @@ def run(args: argparse.Namespace) -> int:
                                  if sqlite_stats is not None else None),
             }
             stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
-            stream.flush()
+            # Flush on the report cadence, not every step: the log lives
+            # on the mounted hub (Drive FUSE in Colab), where a flush per
+            # step is a network round-trip. At most 9 log rows are at
+            # risk on a hard crash; checkpoints flush explicitly below.
+            if step % 10 == 0 or step == target_step:
+                stream.flush()
 
             now = time.monotonic()
             checkpoint_due = (
@@ -853,6 +922,7 @@ def run(args: argparse.Namespace) -> int:
             # Checkpoint after Idle/Sleep rollover so model, recurrent prior
             # state, and world sidecars describe the same boundary.
             if checkpoint_due:
+                stream.flush()
                 memory_writer.flush()
                 memory_connection = brain.permanent_store.connection
                 memory_connection.commit()
