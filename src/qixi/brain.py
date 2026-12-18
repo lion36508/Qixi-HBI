@@ -1,7 +1,6 @@
 """Unified configurable QIXI cognitive-model family, including the 2B assembly."""
 from __future__ import annotations
 
-import json
 import math
 from typing import Any
 
@@ -15,7 +14,7 @@ from .planner_affect import PlannerAffect
 from .thought_core import CorticalThoughtCore
 from .world_jepa import WorldJEPA
 from .evolutionary_priors import PriorState
-from .runtime import model_memory_payload
+from .runtime import encode_memory_records
 
 
 DEFAULT_BUDGETS = {
@@ -117,19 +116,14 @@ class QixiNet2B(nn.Module):
 
     def encode_permanent_context(self, records: list[dict], *,
                                  device: torch.device | str = "cpu",
-                                 max_patches: int = 8) -> torch.Tensor:
-        if not records:
-            raise ValueError("at least one retrieved memory record is required")
-        serialized = model_memory_payload(records[:64])
-        text = json.dumps(serialized, ensure_ascii=False, sort_keys=True)
-        patches = self.perception.encode_utf8([text], device=device, max_patches=max_patches)
-        coords = records[0]["coordinates"]
-        confidence = float(records[0]["confidence"])
-        frame_row = [float(coords[0]), float(coords[1]), float(coords[2]),
-                     confidence, 0.0, 0.0]
-        frames = torch.tensor([frame_row], dtype=torch.float32, device=device).unsqueeze(1)
-        frames = frames.expand(-1, patches.shape[1], -1).contiguous()
-        return self.perception(patches, frames)
+                                 slots: int = 8,
+                                 patches_per_record: int = 32) -> torch.Tensor:
+        """Encode up to ``slots`` records into [1,slots,d_model], one slot each."""
+        patches, frames = encode_memory_records(
+            records, device=torch.device(device), slots=slots,
+            patches_per_record=patches_per_record,
+        )
+        return self.perception.encode_slots(patches, frames, slots=slots)
 
     def close_permanent_memory(self) -> None:
         if self.permanent_store is not None:
@@ -180,10 +174,18 @@ class QixiNet2B(nn.Module):
         if external_memory_byte_patches is not None:
             if external_memory_frames is None:
                 raise ValueError("external_memory_frames is required with external_memory_byte_patches")
-            # Encode retrieved SQLite text inside the root model forward so
-            # FSDP pre-forward hooks gather perception parameters correctly.
-            encoded_context = self.perception(
-                external_memory_byte_patches, external_memory_frames
+            # Encode retrieved SQLite records inside the root model forward
+            # so FSDP pre-forward hooks gather perception parameters
+            # correctly. Patches arrive as slots*patches_per_record with
+            # one slot per record; pool each slot to one latent token.
+            if external_memory_byte_patches.shape[1] % z.shape[1]:
+                raise ValueError(
+                    "external memory patches must be a multiple of the "
+                    "observation token count (one slot per token)"
+                )
+            encoded_context = self.perception.encode_slots(
+                external_memory_byte_patches, external_memory_frames,
+                slots=z.shape[1],
             )
             external_memory_context = (
                 encoded_context if external_memory_context is None

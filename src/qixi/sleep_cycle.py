@@ -1,7 +1,7 @@
 """Sleep replay with CPU-offloaded, per-tensor Fisher protection."""
 from __future__ import annotations
 
-from collections.abc import Iterable
+from dataclasses import dataclass
 
 import torch
 from torch import nn
@@ -44,10 +44,18 @@ class FisherConsolidator:
             self.fisher[name].mul_(self.decay).add_(estimate, alpha=1.0 - self.decay)
 
     def penalty(self, model: nn.Module, strength: float = 1.0) -> torch.Tensor:
+        """EWC penalty over gradient-active tensors with observed Fisher.
+
+        Frozen rotation windows contribute no gradient, so including them
+        would only transfer every CPU anchor to the accelerator for a
+        zero-gradient term (gigabytes at 2B scale). They are skipped.
+        """
         terms = []
         device = None
         for name, parameter in model.named_parameters():
-            if name not in self.fisher:
+            if name not in self.fisher or not parameter.requires_grad:
+                continue
+            if float(self.fisher[name]) <= 0.0:
                 continue
             local = _local_tensor(parameter)
             device = local.device
@@ -62,41 +70,179 @@ class FisherConsolidator:
         return 0.5 * float(strength) * torch.stack(terms).sum()
 
     @torch.no_grad()
-    def consolidate_anchor(self, model: nn.Module, minimum_fisher: float = 0.0) -> int:
+    def consolidate_anchor(self, model: nn.Module, minimum_fisher: float = 0.0,
+                           names: set[str] | None = None) -> int:
         updated = 0
         for name, parameter in model.named_parameters():
             if name not in self.anchor:
                 continue
-            if float(self.fisher[name]) >= float(minimum_fisher):
+            if names is not None and name not in names:
+                continue
+            if float(self.fisher[name]) > float(minimum_fisher):
                 local = _local_tensor(parameter.detach())
                 self.anchor[name].copy_(local.to(device="cpu", dtype=torch.bfloat16))
                 updated += 1
         return updated
 
 
-def replay_sleep(model: nn.Module, optimizer: torch.optim.Optimizer,
-                 batches: Iterable[tuple[torch.Tensor, ...]],
-                 consolidator: FisherConsolidator, *, strength: float = 1.0) -> float:
+@dataclass
+class ReplayTransition:
+    """One observed transition kept for idle/sleep replay (CPU tensors)."""
+    patches: torch.Tensor
+    frames: torch.Tensor
+    next_patches: torch.Tensor
+    next_frames: torch.Tensor
+    memory_patches: torch.Tensor
+    memory_frames: torch.Tensor
+    action: int
+    reward: float
+    reward_baseline: float
+    event: dict
+    appraisal: dict
+    partner_delta: float
+    actual_ok: float
+    surprise: float
+    order: int = 0
+
+
+class SurpriseReplayBuffer:
+    """Bounded store of the highest-surprise (unresolved) transitions.
+
+    Wake training adds every transition; when full, a new transition is
+    kept only if its surprise exceeds the least surprising stored one.
+    After idle replay the stored surprise is replaced by the re-measured
+    value, so resolved transitions lose priority honestly and unresolved
+    ones are replayed again at the next idle phase.
+    """
+
+    def __init__(self, capacity: int = 256) -> None:
+        if int(capacity) < 1:
+            raise ValueError("replay capacity must be positive")
+        self.capacity = int(capacity)
+        self._items: list[ReplayTransition] = []
+        self._counter = 0
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def add(self, transition: ReplayTransition) -> bool:
+        transition.order = self._counter
+        self._counter += 1
+        if len(self._items) < self.capacity:
+            self._items.append(transition)
+            return True
+        weakest = min(self._items, key=lambda item: (item.surprise, -item.order))
+        if transition.surprise <= weakest.surprise:
+            return False
+        self._items.remove(weakest)
+        self._items.append(transition)
+        return True
+
+    def top(self, batch_size: int) -> list[ReplayTransition]:
+        """Highest-surprise transitions, deterministic tie-break by age."""
+        ranked = sorted(self._items, key=lambda item: (-item.surprise, item.order))
+        return ranked[:int(batch_size)]
+
+
+def idle_deliberation(model, optimizer, buffer: SurpriseReplayBuffer, *,
+                      batch_size: int, prior_state, affect_state,
+                      fisher: FisherConsolidator | None = None,
+                      fisher_strength: float = 1.0) -> dict:
+    """Wake->Idle: replay unresolved high-surprise transitions, no new input.
+
+    One optimizer step on the same objective as wake training plus the
+    Fisher/EWC penalty (sleep consolidation), with prior state updated
+    from the replayed JEPA error. Surprise is re-measured after the step
+    and written back to the buffer; whether it fell is reported, never
+    assumed. Shapes are the fixed training batch shape. Replay uses
+    unshielded action probabilities (the causal shield applied at wake
+    time to the then-current records; it is not stored per transition).
+    """
+    from .xla_training import stack_static, training_objective
+
+    if len(buffer) < int(batch_size):
+        return {"ran": False, "reason": "insufficient_replay_transitions",
+                "buffered": len(buffer)}
+    items = buffer.top(batch_size)
+    device = affect_state.device
+
+    def stack(field):
+        return stack_static(
+            [getattr(item, field).to(device) for item in items], batch_size)
+
+    batch = {
+        "patches": stack("patches"), "frames": stack("frames"),
+        "next_patches": stack("next_patches"),
+        "next_frames": stack("next_frames"),
+        "memory_patches": stack("memory_patches"),
+        "memory_frames": stack("memory_frames"),
+    }
+    appraisal = {
+        key: torch.tensor([float(item.appraisal[key]) for item in items],
+                          device=device)
+        for key in ("harm_signal", "prosocial_signal",
+                    "success_signal", "obstruction_signal")
+    }
+
+    def forward(update_prior_state: bool):
+        return model(
+            batch["patches"], batch["frames"],
+            torch.tensor([item.action for item in items], device=device),
+            batch["next_patches"], batch["next_frames"],
+            external_memory_byte_patches=batch["memory_patches"],
+            external_memory_frames=batch["memory_frames"],
+            previous_affect=affect_state, affect_dt=1.0, rollout_horizon=0,
+            prior_state=prior_state, update_prior_state=update_prior_state,
+            partner_delta=torch.tensor(
+                [item.partner_delta for item in items], device=device),
+            actual_ok=torch.tensor(
+                [item.actual_ok for item in items], device=device),
+            **appraisal,
+        )
+
+    was_training = model.training
     model.train()
-    total = 0.0
-    count = 0
-    for batch in batches:
+    try:
         optimizer.zero_grad(set_to_none=True)
-        outputs = model(*batch)
-        loss = outputs["jepa_loss"]
-        if loss is None:
-            raise ValueError("sleep replay batch must include next-state byte patches and frames")
-        objective = loss + consolidator.penalty(model, strength=strength)
-        objective.backward()
-        consolidator.observe_gradients(model)
+        outputs = forward(update_prior_state=True)
+        objective = training_objective(
+            outputs,
+            action_ids=[item.action for item in items],
+            rewards=[item.reward for item in items],
+            reward_baselines=[item.reward_baseline for item in items],
+            events=[item.event for item in items],
+            probabilities=outputs["action_probabilities"],
+        )
+        penalty = (fisher.penalty(model, strength=fisher_strength)
+                   if fisher is not None else torch.zeros((), device=device))
+        loss = objective["loss"] + penalty
+        if not bool(torch.isfinite(loss).detach().cpu()):
+            raise FloatingPointError("non-finite idle deliberation loss")
+        loss.backward()
+        if fisher is not None:
+            fisher.observe_gradients(model)
         optimizer.step()
         world_model = getattr(model, "world_model", None)
-        update_target = getattr(world_model, "update_target", None)
-        if callable(update_target):
-            update_target()
-        total += float(objective.detach().cpu())
-        count += 1
-    return total / max(1, count)
+        if world_model is not None and hasattr(world_model, "update_target"):
+            world_model.update_target()
+        with torch.no_grad():
+            remeasured = forward(update_prior_state=False)
+        surprise_after = remeasured["surprise_score"].detach().cpu().tolist()
+    finally:
+        model.train(was_training)
+    surprise_before = [item.surprise for item in items]
+    for item, value in zip(items, surprise_after):
+        item.surprise = float(value)
+    return {
+        "ran": True,
+        "loss": float(loss.detach().cpu()),
+        "fisher_penalty": float(penalty.detach().cpu()),
+        "surprise_before": sum(surprise_before) / len(items),
+        "surprise_after": sum(surprise_after) / len(items),
+        "next_prior_state": outputs["next_prior_state"],
+        "affect": outputs["affect"].detach(),
+        "buffered": len(buffer),
+    }
 
 
 def consolidate_causal_rules(

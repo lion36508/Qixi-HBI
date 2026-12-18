@@ -258,6 +258,19 @@ class PlannerAffect(nn.Module):
             (stress, fear, anger, guilt, sadness, coupled_bond, benign_humor),
             dim=-1,
         )
+        # Affect modulates action selection, not just reporting: stress and
+        # fear raise the EFE weight of risk, sadness raises ambiguity
+        # aversion, anger discounts epistemic value, bond amplifies
+        # preference, humor discounts ambiguity. Without this coupling six
+        # of seven affect head rows received no gradient from the training
+        # objective at all. Coefficients are small hand-set priors, not
+        # learned or calibrated values.
+        efe = efe + (
+            (0.05 * stress + 0.05 * fear).unsqueeze(-1) * risk
+            + (0.03 * sadness - 0.02 * benign_humor).unsqueeze(-1) * ambiguity
+            - (0.02 * anger).unsqueeze(-1) * epistemic_value
+            - (0.05 * coupled_bond).unsqueeze(-1) * preference
+        )
         if prior_outputs is not None:
             trusted_bond = prior_outputs["coupled_bond"].to(
                 device=affect.device, dtype=affect.dtype

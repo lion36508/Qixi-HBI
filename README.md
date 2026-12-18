@@ -204,8 +204,14 @@ The single-chip Colab workflow is
 (`torch_tpu`) device API, not the eight-chip distributed launcher. The CPU hosts a
 Minecraft-inspired 3D voxel world with gravity, friction, block interaction,
 resources/hazards and an episodic partner; the TPU runs the BF16 QIXI model.
-Six parameter windows rotate gradient updates while factored Adafactor state
-is kept on CPU. A bounded SQLite writer persists facts and intervention
+Each optimizer step runs a fixed batch of parallel voxel episodes
+(`--batch-size`, default 8, constant for the run so XLA shapes stay static;
+500 steps = 4,000 transitions). Six parameter windows rotate gradient
+updates while factored Adafactor state is kept on CPU. At episode
+boundaries the loop is Wake -> Idle -> Sleep: idle replays the
+highest-surprise unresolved transitions with no external input (surprise is
+re-measured and logged, not assumed to fall), then sleep consolidates
+causal rules and Fisher anchors. A bounded SQLite writer persists facts and intervention
 evidence off the optimizer thread, then drains before Sleep and checkpoints.
 Checkpoints and a seed-reconstructable world sidecar are saved to the Drive hub,
 alongside the external SQLite memory vault.
@@ -404,6 +410,17 @@ This is a research assembly, not an optimized neuromorphic implementation:
   serialized as zero-valued recovery buffers, not preserved as long-term facts.
 - FisherConsolidator uses CPU BF16 anchors and a per-tensor Fisher scalar.
   This is a memory-bounded EWC approximation, not a full diagonal Fisher matrix.
+  It is wired into the XLA trainer: Fisher is observed every wake step and
+  the EWC penalty applies during idle replay (`--fisher-strength`, default
+  1000, uncalibrated until a live run logs `fisher_penalty`). Anchors cost
+  ~3.8 GB CPU RAM at 2B and reset on resume (not checkpointed).
+- External memory interface: 8 retrieved records, one slot each, 128 content
+  bytes per record (1,024 bytes total; previously all records shared one
+  32-byte serialized prefix). Slots are pooled with a fixed positional
+  modulation before the perception context MLP, so context compute stays at
+  8 tokens; order information is preserved only linearly, not by attention.
+  Encoding is static-shape (empty slots are zero) regardless of how many
+  records were retrieved.
 
 
 ### Explicit 3D functional-zone wiring
