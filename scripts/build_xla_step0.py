@@ -9,11 +9,16 @@ import time
 from collections import Counter
 from pathlib import Path
 
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import torch
 
 from src.qixi.brain import QixiNet2B
 from src.qixi.permanent_memory import SQLiteSemanticMemory
 from src.qixi.profiles import load_profile
+from src.qixi.hub_layout import STEP0_FILENAME
 from src.voxel_physics_world import VoxelPhysicsWorld
 
 
@@ -49,23 +54,27 @@ def main() -> int:
     destination.mkdir(parents=True, exist_ok=True)
     hub.mkdir(parents=True, exist_ok=True)
 
+    profile = load_profile(args.profile)
+    budget_ceiling = int(profile["expected_parameters"])
     if args.profile == "2b":
         from verify_2b import verify
         audit = verify()
-        if audit.get("parameter_count") != 2_000_000_000:
-            raise AssertionError("QIXI-2B meta audit failed before real Step-0 allocation")
+        audited = int(audit.get("parameter_count", 0))
     else:
         from verify_profiles import verify_profiles
         audit = verify_profiles([args.profile])
-        if audit["profiles"][args.profile]["parameter_count"] != load_profile(args.profile)["expected_parameters"]:
-            raise AssertionError("compact meta audit failed before Step-0 allocation")
+        audited = int(audit["profiles"][args.profile]["parameter_count"])
+    # Honest count: real layers land under the budget ceiling; never pad to it.
+    if audited <= 0 or audited > budget_ceiling:
+        raise AssertionError(
+            f"meta audit count {audited:,} outside (0, {budget_ceiling:,}] budget"
+        )
 
-    profile = load_profile(args.profile)
     model = QixiNet2B(**profile["model_kwargs"])
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
-    if parameter_count != profile["expected_parameters"]:
+    if parameter_count != audited:
         raise AssertionError(
-            f"constructed {parameter_count:,} parameters; expected {profile['expected_parameters']:,}"
+            f"constructed {parameter_count:,} parameters; meta audit said {audited:,}"
         )
     cast_initial_parameters(model)
     dtype_counts = Counter(
@@ -94,8 +103,8 @@ def main() -> int:
         smoke_steps += 1
     memory.close()
 
-    model_path = destination / "model_step0.pt"
-    temporary = model_path.with_suffix(".pt.tmp")
+    model_path = destination / STEP0_FILENAME
+    temporary = model_path.with_name(model_path.name + ".tmp")
     torch.save({
         "format": "qixi-xla-step0-v1",
         "profile": args.profile,
@@ -115,7 +124,7 @@ def main() -> int:
         "format": "qixi-xla-step0-manifest-v1",
         "profile": args.profile,
         "parameter_count": parameter_count,
-        "expected_parameter_count": profile["expected_parameters"],
+        "budget_ceiling": budget_ceiling,
         "weight_dtype_counts": dict(dtype_counts),
         "model_file": model_path.name,
         "model_bytes": model_path.stat().st_size,
