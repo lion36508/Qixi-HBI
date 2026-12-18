@@ -15,7 +15,7 @@ class WorldJEPA(nn.Module):
         super().__init__()
         self.d_model = int(d_model)
         self.ema_decay = float(ema_decay)
-        fixed = 64 * self.d_model
+        fixed = len(ACTION_NAMES) * self.d_model
         mlp_budget = int(budget) - fixed
         first = mlp_budget // 3
         second = mlp_budget // 3
@@ -23,7 +23,7 @@ class WorldJEPA(nn.Module):
         self.online_encoder = BudgetedMLP(self.d_model, first, depth=2)
         self.target_encoder = BudgetedMLP(self.d_model, second, depth=2)
         self.predictor = BudgetedMLP(self.d_model, third, depth=2)
-        self.action_embedding = nn.Embedding(64, self.d_model)
+        self.action_embedding = nn.Embedding(len(ACTION_NAMES), self.d_model)
         # EMA target starts as an exact copy of the online encoder. Skip tensor
         # copies during meta-device shape audits, where no parameter data exists.
         with torch.no_grad():
@@ -44,7 +44,7 @@ class WorldJEPA(nn.Module):
                 latent.shape[0], latent.shape[1], -1
             )
         else:
-            action = self.action_embedding(action_ids.long().clamp(0, 63))
+            action = self.action_embedding(action_ids.long().clamp(0, len(ACTION_NAMES) - 1))
             if action.ndim == 2:
                 action = action.unsqueeze(1)
         prediction = self.predictor(online + action)
@@ -83,7 +83,7 @@ class WorldJEPA(nn.Module):
         if candidate_action_ids.numel() < 1:
             raise ValueError("at least one candidate action is required")
         batch, steps, width = latent.shape
-        actions = candidate_action_ids.clamp(0, 63)
+        actions = candidate_action_ids.clamp(0, len(ACTION_NAMES) - 1)
         candidates = actions.numel()
         state = latent.unsqueeze(1).expand(
             batch, candidates, steps, width

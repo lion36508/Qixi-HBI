@@ -191,7 +191,7 @@ def test_checkpoint_retention_keeps_latest_and_previous_full_snapshots(tmp_path)
 
 
 
-def test_policy_inference_temporarily_enables_adaptive_gates_and_restores_static_training():
+def test_policy_inference_keeps_static_training_graph():
     from types import SimpleNamespace
     import torch.nn as nn
 
@@ -202,7 +202,9 @@ def test_policy_inference_temporarily_enables_adaptive_gates_and_restores_static
 
     with adaptive_policy_mode(model):
         assert model.training is False
-        assert model.thought_core.static_training is False
+        # Static shapes in training: policy forward must NOT enable
+        # data-dependent adaptive gates (XLA recompile defect).
+        assert model.thought_core.static_training is True
 
     assert model.training is True
     assert model.thought_core.static_training is True
@@ -211,6 +213,6 @@ def test_policy_inference_temporarily_enables_adaptive_gates_and_restores_static
     model.eval()
     with adaptive_policy_mode(model):
         assert model.training is False
-        assert model.thought_core.static_training is False
+        assert model.thought_core.static_training is True
     assert model.training is False
     assert model.thought_core.static_training is True

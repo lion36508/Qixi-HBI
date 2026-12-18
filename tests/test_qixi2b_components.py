@@ -46,9 +46,11 @@ def test_surrogate_spike_forward_and_gradient():
     assert torch.all(voltage.grad > 0)
 
 
-def test_budgeted_mlp_exact_small_budget():
+def test_budgeted_mlp_honest_count_under_budget():
     module = BudgetedMLP(d_model=32, target_params=10_003, depth=4)
-    assert module.parameter_count() == 10_003
+    # No padding tail: real count is floored stage arithmetic, under budget.
+    assert module.parameter_count() == 9_984
+    assert not hasattr(module, "tail")
     x = torch.randn(2, 3, 32)
     assert module(x).shape == x.shape
 
@@ -82,7 +84,10 @@ def test_safety_shield_is_non_bypassable_allowlist():
     assert safe.shape == scores.shape
     assert torch.isfinite(safe).all()
     blocked = shield.mask_scores(scores, allowed={"DELETE", "TRANSFER_MONEY"})
-    assert torch.isneginf(blocked).all()
+    # No real action is allowed: everything except the REST fallback is
+    # masked (all -inf would make softmax NaN).
+    assert torch.isneginf(blocked[0, :7]).all()
+    assert torch.isfinite(blocked[0, 7])
 
 
 def test_runtime_buffers_move_without_touching_parameter_storage():

@@ -52,17 +52,8 @@ def build_rotation_windows(model: torch.nn.Module) -> OrderedDict[str, list[tupl
                 "cortex_8_15" if stage_index < 16 else
                 "cortex_16_23"
             )
-        elif name == "thought_core.refiner.tail":
-            # BudgetedMLP's remainder belongs to its final executed stage;
-            # for 8/12-stage compact models this is still in cortex_0_7.
-            stage_index = int(model.thought_core.stages) - 1
-            window = (
-                "cortex_0_7" if stage_index < 8 else
-                "cortex_8_15" if stage_index < 16 else
-                "cortex_16_23"
-            )
         elif name.startswith(("thought_core.router.", "thought_core.bank_weights",
-                              "planner_affect.policy.")):
+                              "planner_affect.policy.", "planner_affect.policy_head.")):
             window = "planner_affect"
         else:
             missing.append(name)
@@ -101,6 +92,26 @@ def set_active_window(
         parameter.requires_grad_(enabled)
         parameter.grad = None
     return windows[window_name]
+
+
+def stochastic_round_bf16(values: torch.Tensor) -> torch.Tensor:
+    """Round FP32 values to BF16 stochastically (unbiased).
+
+    BF16 has ~3 decimal digits; a 1e-4-scale Adafactor update on a ~0.02
+    weight is below BF16 spacing and deterministic rounding erases most
+    updates (audit defect: no FP32 master weights). Stochastic rounding
+    keeps E[rounded] = values, so small updates accumulate in expectation
+    with zero extra HBM. It is not a substitute for FP32 master weights
+    where those fit; it is the honest 16 GiB-compatible alternative.
+    """
+    if values.dtype != torch.float32:
+        values = values.float()
+    bits = values.view(torch.int32)
+    noise = torch.randint(
+        0, 1 << 16, bits.shape, device=bits.device, dtype=torch.int32
+    )
+    rounded = (bits + noise) & ~0xFFFF
+    return rounded.view(torch.float32).to(torch.bfloat16)
 
 
 class FactoredAdafactor(Optimizer):
@@ -189,7 +200,13 @@ class FactoredAdafactor(Optimizer):
                 update = update / (update_rms / group["clip_threshold"]).clamp_min(1.0)
                 if group["weight_decay"]:
                     parameter.mul_(1.0 - group["lr"] * group["weight_decay"])
-                parameter.add_(update.to(dtype=parameter.dtype), alpha=-group["lr"])
+                if parameter.dtype == torch.bfloat16:
+                    # FP32 update arithmetic + stochastic rounding back to
+                    # BF16 so sub-spacing updates are not erased.
+                    updated = parameter.float() - group["lr"] * update.float()
+                    parameter.copy_(stochastic_round_bf16(updated))
+                else:
+                    parameter.add_(update.to(dtype=parameter.dtype), alpha=-group["lr"])
         return loss
 
 
