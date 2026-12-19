@@ -781,7 +781,12 @@ def run(args: argparse.Namespace) -> int:
             del optimizer
             if step % 10 == 0:
                 gc.collect()
-            model.world_model.update_target()
+            # EMA only when this step actually trained the online
+            # encoder (sensory_jepa window); on other rotation steps
+            # the online encoder is frozen and an EMA step would move
+            # the target toward an unchanged encoder (effective decay
+            # decay**6) while burning an 80M-parameter pass.
+            model.world_model.update_target(only_if_online_trained=True)
             tpu_runtime.mark_step()
             prior_state = outputs["next_prior_state"]
             affect_state = outputs["affect"].detach()

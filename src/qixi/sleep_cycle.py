@@ -321,7 +321,9 @@ def idle_deliberation(model, optimizer, buffer: SurpriseReplayBuffer, *,
                     "buffered": len(buffer)}
         world_model = getattr(model, "world_model", None)
         if world_model is not None and hasattr(world_model, "update_target"):
-            world_model.update_target()
+            # Idle replay rotates windows too: EMA only if this replay
+            # actually trained the online encoder.
+            world_model.update_target(only_if_online_trained=True)
         with torch.no_grad():
             remeasured = forward(update_prior_state=False)
         surprise_after = remeasured["surprise_score"].detach().cpu().tolist()
