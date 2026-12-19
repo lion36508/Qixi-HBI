@@ -169,9 +169,14 @@ class FisherConsolidator:
         return updated
 
 
-@dataclass
+@dataclass(eq=False)
 class ReplayTransition:
-    """One observed transition kept for idle/sleep replay (CPU tensors)."""
+    """One observed transition kept for idle/sleep replay (CPU tensors).
+
+    eq=False: identity equality only. The generated dataclass __eq__
+    compares tensor fields and raises "Boolean value of Tensor with more
+    than one value is ambiguous" (live T4 ignition crash, 2026-12-19).
+    """
     patches: torch.Tensor
     frames: torch.Tensor
     next_patches: torch.Tensor
@@ -218,10 +223,14 @@ class SurpriseReplayBuffer:
         if len(self._items) < self.capacity:
             self._items.append(transition)
             return True
-        weakest = min(self._items, key=lambda item: (item.surprise, -item.order))
-        if transition.surprise <= weakest.surprise:
+        weakest_index = min(
+            range(len(self._items)),
+            key=lambda i: (self._items[i].surprise, -self._items[i].order))
+        if transition.surprise <= self._items[weakest_index].surprise:
             return False
-        self._items.remove(weakest)
+        # Identity eviction by index: list.remove() would invoke __eq__
+        # on tensor-holding transitions.
+        del self._items[weakest_index]
         self._items.append(transition)
         return True
 
