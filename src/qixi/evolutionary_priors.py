@@ -14,7 +14,7 @@ from torch import nn
 from torch.nn import functional as F
 
 
-@dataclass
+@dataclass(eq=False)  # tensor fields: identity equality, never tensor __eq__
 class PriorState:
     err_fast: torch.Tensor
     err_slow: torch.Tensor
