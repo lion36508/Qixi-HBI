@@ -26,6 +26,8 @@ import torch
 from torch.nn import functional as F
 
 from src.qixi.actions import ACTION_NAMES
+from src.qixi.backup_system import (EmergencySaveHook, PingPongBackup,
+                                    zero_episodic_buffers)
 from src.qixi.hub_layout import step0_path as hub_step0_path, verify_step0_manifest
 from src.qixi.async_memory_writer import AsyncSQLiteExperienceWriter
 from src.qixi.brain import QixiNet2B
@@ -166,10 +168,12 @@ def cast_model_for_single_tpu(model: torch.nn.Module) -> None:
 
 
 def _cpu_state_dict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
-    return {
+    # Blueprint: episode-local working_slots/fast_state are zeroed before
+    # save so raw experience never sticks to the checkpointed weights.
+    return zero_episodic_buffers({
         name: value.detach().cpu().clone()
         for name, value in model.state_dict().items()
-    }
+    })
 
 
 def _save_world_sidecar(
@@ -387,6 +391,21 @@ def _save_checkpoint(
     latest_tmp = output_dir / "latest_state.json.tmp"
     latest_tmp.write_text(json.dumps(latest, indent=2), encoding="utf-8")
     latest_tmp.replace(output_dir / "latest_state.json")
+    # Blueprint zero-data-loss layer: ping-pong slot_A/slot_B with SHA-256
+    # pointer, full living-state sidecars, SQLite snapshot, milestones.
+    hub = output_dir.parent
+    backup = PingPongBackup(hub)
+    sqlite_path = hub / "memory_vault" / "permanent_3d.sqlite3"
+    backup.save(
+        step=int(step),
+        write_checkpoint=lambda tmp: torch.save(payload, tmp),
+        training_state={"profile": profile, "active_window": str(active_window),
+                        "format": "qixi-xla-rotating-v1"},
+        prior_state={name: getattr(prior_state, name).detach().cpu().tolist()
+                     for name in prior_state.__dataclass_fields__},
+        sqlite_path=sqlite_path if sqlite_path.is_file() else None)
+    backup.append_metric({"event": "checkpoint", "step": int(step),
+                          "profile": profile})
     return checkpoint_path
 
 
@@ -583,6 +602,8 @@ def run(args: argparse.Namespace) -> int:
             for index in range(batch_size)
         ], dim=0)
 
+    emergency = EmergencySaveHook()
+    emergency.__enter__()
     with log_path.open(log_mode, encoding="utf-8") as stream:
         def nonfinite_skip(step: int, kind: str) -> bool:
             """Skip a transient non-finite step; stop only if it persists.
@@ -850,6 +871,7 @@ def run(args: argparse.Namespace) -> int:
             checkpoint_due = (
                 step % args.checkpoint_every_steps == 0
                 or now - last_checkpoint_time >= checkpoint_interval
+                or emergency.requested
                 or step == target_step)
             if step % 10 == 0 or step == target_step:
                 memory = _memory_telemetry(tpu_runtime, device)
@@ -943,6 +965,12 @@ def run(args: argparse.Namespace) -> int:
                     affect_state=affect_state, prior_state=prior_state)
                 _prune_checkpoint_history(output_dir, keep_last=args.keep_checkpoints)
                 last_checkpoint_time = time.monotonic()
+                if emergency.requested:
+                    stream.write(json.dumps({
+                        "event": "emergency_save", "step": step,
+                        "reason": emergency.reason}) + "\n")
+                    stream.flush()
+                    break
 
     prefetcher.close()
     memory_writer.close()
@@ -987,7 +1015,7 @@ def main() -> int:
                         help="EWC penalty strength in idle/sleep replay; uncalibrated until a live run logs fisher_penalty.")
     parser.add_argument("--replay-capacity", type=int, default=256,
                         help="Highest-surprise transitions retained for idle deliberation.")
-    parser.add_argument("--checkpoint-every-steps", type=int, default=100)
+    parser.add_argument("--checkpoint-every-steps", type=int, default=150)
     parser.add_argument("--checkpoint-minutes", type=float, default=15.0)
     parser.add_argument("--keep-checkpoints", type=int, default=2)
     parser.add_argument("--memory-write-queue", type=int, default=256)
