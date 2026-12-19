@@ -118,8 +118,25 @@ def stochastic_round_bf16(values: torch.Tensor) -> torch.Tensor:
     return rounded.view(torch.float32).to(torch.bfloat16)
 
 
+# Elements per Adafactor workspace chunk. One FP32 chunk is 8 MiB; the
+# step keeps only a few chunk tensors live at a time, so transient
+# workspace is bounded independent of parameter size.
+_ADAFACtor_CHUNK_ELEMENTS = 1 << 21
+
+
 class FactoredAdafactor(Optimizer):
-    """Minimal factored second-moment optimizer for rotating large matrix blocks."""
+    """Minimal factored second-moment optimizer for rotating large matrix blocks.
+
+    The update streams fixed-size chunks instead of materializing
+    full-size FP32 copies (gradient, squared gradient, variance estimate,
+    update, updated weights, rounding noise). At 2B scale the largest
+    tensor has 37.5M elements, so each such copy was 143 MiB and the live
+    transient set roughly 0.7-1 GiB of HBM per step against the 16 GB
+    single-chip budget. Chunking keeps the exact same math -- factored
+    row/col variance, RMS clipping, weight decay, stochastic BF16
+    rounding -- with bounded workspace. Non-contiguous parameters (none
+    in this model) keep the whole-tensor path for correctness.
+    """
 
     def __init__(
         self,
@@ -155,11 +172,18 @@ class FactoredAdafactor(Optimizer):
             with torch.enable_grad():
                 loss = closure()
         self.last_step_skipped_nonfinite = False
+        # Finite check via scalar extrema, not isfinite(): the latter
+        # materializes full-size abs/bool copies of every gradient
+        # (71.5 MiB + 35.8 MiB for the largest 2B tensor) each step.
+        # amax/amin propagate NaN, so both extrema are finite iff every
+        # element is.
         flags = [
-            (~torch.isfinite(parameter.grad)).any()
+            ~(torch.isfinite(parameter.grad.amax())
+              & torch.isfinite(parameter.grad.amin()))
             for group in self.param_groups
             for parameter in group["params"]
             if parameter.grad is not None and not parameter.grad.is_sparse
+            and parameter.grad.numel() > 0
         ]
         if flags and bool(torch.stack(flags).any().cpu()):
             self.skipped_nonfinite_steps += 1
@@ -172,7 +196,6 @@ class FactoredAdafactor(Optimizer):
                     continue
                 if gradient.is_sparse:
                     raise RuntimeError("FactoredAdafactor does not support sparse gradients")
-                grad = gradient.detach().float()
                 state = self.state[parameter]
                 if not state:
                     state["step"] = 0
@@ -193,43 +216,126 @@ class FactoredAdafactor(Optimizer):
                         state["factored"] = False
                 state["step"] += 1
                 beta2 = 1.0 - float(state["step"]) ** (-group["beta2_decay"])
-                eps = group["eps"]
-                if state["factored"]:
-                    matrix_grad = grad.reshape(
-                        parameter.numel() // parameter.shape[-1], parameter.shape[-1]
-                    )
-                    squared = matrix_grad.square().add_(eps)
-                    row = squared.mean(dim=1)
-                    col = squared.mean(dim=0)
-                    state["row_var"].mul_(beta2).add_(row, alpha=1.0 - beta2)
-                    state["col_var"].mul_(beta2).add_(col, alpha=1.0 - beta2)
-                    normalizer = state["row_var"].mean().clamp_min(eps)
-                    estimate = (
-                        state["row_var"].unsqueeze(1)
-                        * state["col_var"].unsqueeze(0)
-                        / normalizer
-                    ).clamp_min(eps)
-                    update = matrix_grad / estimate.sqrt()
-                    update = update.reshape_as(parameter)
+                if parameter.is_contiguous() and gradient.is_contiguous():
+                    self._step_parameter_chunked(
+                        parameter, gradient.detach(), state, group, beta2)
                 else:
-                    squared = grad.square().add_(eps)
-                    state["exp_avg_sq"].mul_(beta2).add_(
-                        squared, alpha=1.0 - beta2
-                    )
-                    update = grad / state["exp_avg_sq"].clamp_min(eps).sqrt()
-
-                update_rms = update.square().mean().sqrt().clamp_min(eps)
-                update = update / (update_rms / group["clip_threshold"]).clamp_min(1.0)
-                if group["weight_decay"]:
-                    parameter.mul_(1.0 - group["lr"] * group["weight_decay"])
-                if parameter.dtype == torch.bfloat16:
-                    # FP32 update arithmetic + stochastic rounding back to
-                    # BF16 so sub-spacing updates are not erased.
-                    updated = parameter.float() - group["lr"] * update.float()
-                    parameter.copy_(stochastic_round_bf16(updated))
-                else:
-                    parameter.add_(update.to(dtype=parameter.dtype), alpha=-group["lr"])
+                    self._step_parameter_whole(
+                        parameter, gradient.detach(), state, group, beta2)
         return loss
+
+    @staticmethod
+    def _apply_update_chunk(param_chunk, update, group) -> None:
+        if group["weight_decay"]:
+            param_chunk.mul_(1.0 - group["lr"] * group["weight_decay"])
+        if param_chunk.dtype == torch.bfloat16:
+            # FP32 update arithmetic + stochastic rounding back to BF16
+            # so sub-spacing updates are not erased.
+            updated = param_chunk.float()
+            updated.add_(update, alpha=-group["lr"])
+            param_chunk.copy_(stochastic_round_bf16(updated))
+        else:
+            param_chunk.add_(
+                update.to(dtype=param_chunk.dtype), alpha=-group["lr"])
+
+    @staticmethod
+    def _clip_divisor(squared_sum, numel, group):
+        update_rms = (squared_sum / max(1, numel)).sqrt().clamp_min(group["eps"])
+        return (update_rms / group["clip_threshold"]).clamp_min(1.0)
+
+    def _step_parameter_chunked(self, parameter, gradient, state, group,
+                                beta2) -> None:
+        eps = group["eps"]
+        if state["factored"]:
+            cols = parameter.shape[-1]
+            rows = parameter.numel() // cols
+            param_matrix = parameter.detach().reshape(rows, cols)
+            grad_matrix = gradient.reshape(rows, cols)
+            rows_per_chunk = max(1, _ADAFACtor_CHUNK_ELEMENTS // cols)
+            row_means = torch.empty(
+                rows, device=parameter.device, dtype=torch.float32)
+            col_sum = torch.zeros(
+                cols, device=parameter.device, dtype=torch.float32)
+            for start in range(0, rows, rows_per_chunk):
+                stop = min(rows, start + rows_per_chunk)
+                squared = grad_matrix[start:stop].float().square().add_(eps)
+                row_means[start:stop] = squared.mean(dim=1)
+                col_sum += squared.sum(dim=0)
+            state["row_var"].mul_(beta2).add_(row_means, alpha=1.0 - beta2)
+            state["col_var"].mul_(beta2).add_(
+                col_sum / rows, alpha=1.0 - beta2)
+            normalizer = state["row_var"].mean().clamp_min(eps)
+
+            def update_chunk(start, stop):
+                estimate = (
+                    state["row_var"][start:stop].unsqueeze(1)
+                    * state["col_var"].unsqueeze(0) / normalizer
+                ).clamp_min(eps)
+                return grad_matrix[start:stop].float() / estimate.sqrt()
+
+            squared_sum = torch.zeros(
+                (), device=parameter.device, dtype=torch.float32)
+            for start in range(0, rows, rows_per_chunk):
+                stop = min(rows, start + rows_per_chunk)
+                squared_sum += update_chunk(start, stop).square().sum()
+            divisor = self._clip_divisor(squared_sum, parameter.numel(), group)
+            for start in range(0, rows, rows_per_chunk):
+                stop = min(rows, start + rows_per_chunk)
+                update = update_chunk(start, stop).div_(divisor)
+                self._apply_update_chunk(
+                    param_matrix[start:stop], update, group)
+        else:
+            param_flat = parameter.detach().reshape(-1)
+            grad_flat = gradient.reshape(-1)
+            exp_flat = state["exp_avg_sq"].reshape(-1)
+            numel = parameter.numel()
+
+            def update_chunk(start, stop):
+                return grad_flat[start:stop].float() / (
+                    exp_flat[start:stop].clamp_min(eps).sqrt())
+
+            squared_sum = torch.zeros(
+                (), device=parameter.device, dtype=torch.float32)
+            for start in range(0, numel, _ADAFACtor_CHUNK_ELEMENTS):
+                stop = min(numel, start + _ADAFACtor_CHUNK_ELEMENTS)
+                squared = grad_flat[start:stop].float().square().add_(eps)
+                exp_flat[start:stop].mul_(beta2).add_(
+                    squared, alpha=1.0 - beta2)
+                squared_sum += update_chunk(start, stop).square().sum()
+            divisor = self._clip_divisor(squared_sum, numel, group)
+            for start in range(0, numel, _ADAFACtor_CHUNK_ELEMENTS):
+                stop = min(numel, start + _ADAFACtor_CHUNK_ELEMENTS)
+                update = update_chunk(start, stop).div_(divisor)
+                self._apply_update_chunk(param_flat[start:stop], update, group)
+
+    def _step_parameter_whole(self, parameter, gradient, state, group,
+                              beta2) -> None:
+        """Whole-tensor path, only for non-contiguous parameters."""
+        eps = group["eps"]
+        grad = gradient.float()
+        if state["factored"]:
+            matrix_grad = grad.reshape(
+                parameter.numel() // parameter.shape[-1], parameter.shape[-1]
+            )
+            squared = matrix_grad.square().add_(eps)
+            row = squared.mean(dim=1)
+            col = squared.mean(dim=0)
+            state["row_var"].mul_(beta2).add_(row, alpha=1.0 - beta2)
+            state["col_var"].mul_(beta2).add_(col, alpha=1.0 - beta2)
+            normalizer = state["row_var"].mean().clamp_min(eps)
+            estimate = (
+                state["row_var"].unsqueeze(1)
+                * state["col_var"].unsqueeze(0)
+                / normalizer
+            ).clamp_min(eps)
+            update = (matrix_grad / estimate.sqrt()).reshape_as(parameter)
+        else:
+            squared = grad.square().add_(eps)
+            state["exp_avg_sq"].mul_(beta2).add_(squared, alpha=1.0 - beta2)
+            update = grad / state["exp_avg_sq"].clamp_min(eps).sqrt()
+        update_rms = update.square().mean().sqrt().clamp_min(eps)
+        update = update / (update_rms / group["clip_threshold"]).clamp_min(1.0)
+        self._apply_update_chunk(parameter.detach(), update, group)
 
 
 def export_optimizer_state(
