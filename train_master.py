@@ -2,8 +2,10 @@
 
 One command auto-detects the Colab hardware and selects the mode:
   CPU  -> audit: backup status, resume decision, blueprint exams (no training)
-  CUDA -> ignition: scaled forward/backward + adversarial checks, then the
-          rotating-block trainer is invoked only with --train
+  CUDA -> ignition: real rotating-block training on the Step-0 weights
+          (default 100 steps), invoked only with --train; measured peak
+          VRAM asserted < 13.5 GiB, per-window grad evidence, curriculum
+          batches, ping-pong backup + auto-resume
   TPU  -> marathon: delegates to train_stage2_xla (static shapes, ping-pong
           backup every 15 min / 150 steps, auto-resume or Step-0)
 
@@ -29,10 +31,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hub-dir", required=True)
     parser.add_argument("--profile", choices=("15m", "50m", "2b"), default="2b")
-    parser.add_argument("--steps", type=int, default=500)
+    parser.add_argument("--steps", type=int, default=None,
+                        help="default: 100 on CUDA ignition, 500 on TPU")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--train", action="store_true",
                         help="explicit order to run training (GPU/TPU only)")
+    parser.add_argument("--learning-rate", type=float, default=1e-4)
+    parser.add_argument("--episode-seed", type=int, default=1729)
+    parser.add_argument("--allow-compact", action="store_true",
+                        help="scaled profile (tests); default is full 2b")
     args = parser.parse_args()
     hub = Path(args.hub_dir)
 
@@ -61,27 +68,43 @@ def main() -> int:
                 "switch Colab to T4 (ignition) or TPU v5e-1 (marathon).")
         return 0 if exams["all_passed"] else 1
 
+    steps = args.steps if args.steps is not None else (
+        100 if hardware.device_kind == "cuda" else 500)
+    if steps < 1:
+        raise SystemExit("--steps must be positive")
     if not args.train:
         print(f"{hardware.mode} mode ready; pass --train to start "
-              f"({args.steps} steps, profile {args.profile}).", flush=True)
+              f"({steps} steps, profile {args.profile}).", flush=True)
         return 0
 
     if hardware.device_kind == "tpu":
         command = [sys.executable, "train_stage2_xla.py",
                    "--hub-dir", str(hub), "--profile", args.profile,
-                   "--steps", str(args.steps),
+                   "--steps", str(steps),
                    "--batch-size", str(args.batch_size),
                    "--checkpoint-every-steps", "150",
-                   "--checkpoint-minutes", "15", "--resume"]
+                   "--checkpoint-minutes", "15", "--resume",
+                   "--device", "tpu"]
         return subprocess.call(command)
 
-    # CUDA ignition: honest scaled check first; full 2B rotating training on
-    # T4 reuses the same checkpoint/backup contract via train_stage2_xla's
-    # CPU-side state handling once the live ignition proves VRAM headroom.
-    raise SystemExit(
-        "T4 ignition path: run the master notebook ignition cell (100-200 "
-        "steps, VRAM/grad/loss/backup checks) before marathon training; "
-        "this entrypoint refuses to silently launch an unproven 2B CUDA run.")
+    # CUDA ignition (T4): the SAME rotating-block trainer core as the TPU
+    # marathon, on the CUDA adapter. Loads Step-0 behind the SHA gate (or
+    # auto-resumes the verified ping-pong slot), 6-window rotation,
+    # FactoredAdafactor, activation checkpointing, FP32 prior shield,
+    # blueprint curriculum batches, measured peak VRAM asserted <13.5 GiB.
+    import argparse as _argparse
+    from train_stage2_xla import run as _train_run
+    ignition_args = _argparse.Namespace(
+        hub_dir=str(hub), profile=args.profile, steps=steps,
+        batch_size=args.batch_size, fisher_strength=1000.0,
+        replay_capacity=256, checkpoint_every_steps=150,
+        checkpoint_minutes=15.0, keep_checkpoints=2,
+        memory_write_queue=256, episode_length=32,
+        episode_seed=args.episode_seed, learning_rate=args.learning_rate,
+        resume=True, allow_compact=args.allow_compact)
+    print(f"CUDA ignition: {steps} steps, profile {args.profile}, "
+          f"batch {args.batch_size} on {hardware.device_name}", flush=True)
+    return _train_run(ignition_args, device_kind="cuda")
 
 
 if __name__ == "__main__":

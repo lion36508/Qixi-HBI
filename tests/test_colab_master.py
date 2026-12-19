@@ -10,14 +10,14 @@ ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK = ROOT / "notebooks" / "QIXI_2B_Colab_TPU_Master.ipynb"
 
 
-def test_colab_master_notebook_is_valid_five_code_cell_workflow():
+def test_colab_master_notebook_is_valid_six_code_cell_workflow():
     notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
     assert notebook["nbformat"] == 4
     cells = notebook["cells"]
     code_cells = [
         cell for cell in cells if cell.get("cell_type") == "code"
     ]
-    assert len(code_cells) == 5  # + blueprint master-entrypoint cell
+    assert len(code_cells) == 6  # + master-entrypoint + T4 ignition cells
     sources = []
     for index, cell in enumerate(code_cells):
         source = "".join(cell.get("source", []))
@@ -30,6 +30,8 @@ def test_colab_master_notebook_is_valid_five_code_cell_workflow():
     assert "verify_2b.py" in joined
     assert "scripts/build_xla_step0.py" in joined
     assert "train_stage2_xla.py" in joined
+    assert "train_master.py" in joined  # T4 ignition cell (100 steps)
+    assert "IGNITION_STEPS = 100" in joined
     assert "torch_tpu==0.2.0" in joined
     assert "torch.accelerator" in joined
     assert "from train_stage2_xla import tpu_preflight" in joined
