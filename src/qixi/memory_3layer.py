@@ -79,6 +79,90 @@ class ThreeLayerMemory(nn.Module):
         return True
 
     @torch.no_grad()
+    def write_one_shot_batch(self, keys: torch.Tensor, values: torch.Tensor,
+                             scores: torch.Tensor, *, threshold: float = 0.8,
+                             forgetting: float = 0.005) -> torch.Tensor:
+        """Batched equivalent of sequential ``write_one_shot`` calls.
+
+        The training forward used to loop over the batch (B=8) calling
+        ``write_one_shot`` per sample: B host syncs to read each score
+        (``.cpu().item()`` in the caller), one more sync per actual write
+        to read ``write_cursor``, and B full decays of the FP32
+        ``fast_state`` (2048x2048 = 16 MiB read+write each) on every
+        optimizer step, even when no sample was surprising enough to
+        write. Each sync drains the TPU async queue mid-forward.
+
+        This computes the identical sequential result with zero host
+        transfers and static shapes: sample ``i`` first decays the state
+        and then (if it writes) adds ``alpha_i * outer(key_i, value_i)``,
+        so its contribution is decayed once by each later sample, giving
+        ``decay**B * state + sum_i alpha_i * decay**(B-1-i) *
+        outer(key_i, value_i)`` -- one decay plus one [D,B]x[B,D] matmul.
+        Ring-slot writes use a [capacity,B] assignment matmul instead of
+        data-dependent indexing, which is exact while writes per batch
+        cannot exceed the ring capacity (distinct slots); larger batches
+        fall back to the sequential path with a single score transfer.
+        NaN scores write with alpha 1, matching ``float('nan') <
+        threshold`` being False and ``min(1.0, nan) == 1.0``.
+
+        Returns the write count as an int64 scalar tensor on the scores'
+        device, so the caller needs no sync to report it.
+        """
+        if keys.ndim != 2 or values.shape != keys.shape:
+            raise ValueError("keys and values must both have shape [B, d_model]")
+        batch = keys.shape[0]
+        flat_scores = scores.detach().reshape(-1)
+        if flat_scores.shape[0] != batch:
+            raise ValueError("scores must have one entry per batch item")
+        if batch > self.working_capacity:
+            written = 0
+            for index, score in enumerate(flat_scores.cpu().tolist()):
+                written += int(self.write_one_shot(
+                    keys[index], values[index], score,
+                    threshold=threshold, forgetting=forgetting))
+            return torch.tensor(written, dtype=torch.int64,
+                                device=scores.device)
+        if batch == 0:
+            return torch.zeros((), dtype=torch.int64, device=scores.device)
+        decay = max(0.0, min(1.0, 1.0 - forgetting))
+        device, dtype = self.fast_state.device, self.fast_state.dtype
+        score_values = flat_scores.to(device=device, dtype=torch.float32)
+        writes = ~score_values.lt(float(threshold))
+        alpha = torch.where(
+            torch.isfinite(score_values),
+            score_values.clamp_max(1.0),
+            torch.ones_like(score_values),
+        )
+        remaining_decays = torch.arange(
+            batch - 1, -1, -1, device=device, dtype=torch.float32)
+        weights = alpha * torch.pow(float(decay), remaining_decays)
+        weights = torch.where(writes, weights, torch.zeros_like(weights))
+        keys_f = keys.detach().to(device=device, dtype=dtype)
+        values_f = values.detach().to(device=device, dtype=dtype)
+        self.fast_state.mul_(decay ** batch).add_(
+            keys_f.t() @ (weights.to(dtype).unsqueeze(1) * values_f))
+        # Ring slots: the k-th write in the batch lands in slot
+        # (cursor + k) % capacity. Writes <= capacity, so slots are
+        # distinct and a one-hot assignment matmul is exact.
+        write_order = writes.long().cumsum(0) - writes.long()
+        slots = (self.write_cursor.to(device) + write_order) \
+            % self.working_capacity
+        assignment = (
+            slots.unsqueeze(0).eq(
+                torch.arange(self.working_capacity, device=device)
+                .unsqueeze(1))
+            & writes.unsqueeze(0)
+        ).to(dtype)
+        current_slots = self.working_slots.to(device=device, dtype=dtype)
+        updated_slots = assignment @ values_f + (
+            1.0 - assignment.sum(dim=1, keepdim=True)) * current_slots
+        self.working_slots.copy_(updated_slots.to(
+            device=self.working_slots.device,
+            dtype=self.working_slots.dtype))
+        self.write_cursor.add_(writes.sum().to(self.write_cursor.device))
+        return writes.sum().to(device=scores.device, dtype=torch.int64)
+
+    @torch.no_grad()
     def clear_working(self) -> None:
         self.working_slots.zero_()
 
