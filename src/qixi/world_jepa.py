@@ -102,6 +102,31 @@ class WorldJEPA(nn.Module):
 
     @torch.no_grad()
     def update_target(self) -> None:
+        """EMA step toward the online encoder, BF16-erasure-proof.
+
+        On the single-TPU path the resident weights are BF16, whose
+        spacing is ~0.4% of magnitude. One EMA increment is
+        ``(1 - decay) * (online - target)`` -- with decay 0.996 that is
+        ~0.4% of an already small gap, far below BF16 spacing, so a
+        plain in-place BF16 ``mul_/add_`` deterministically rounds
+        almost every increment back to the old value: measured on CPU,
+        after 1000 steps (98% convergence in exact arithmetic) the
+        target had closed only ~2% of the gap, i.e. the JEPA target
+        stayed a frozen copy of its initialization while the predictor
+        trained toward it. Computing the EMA in FP32 and stochastically
+        rounding back to BF16 (the same fix the optimizer uses for
+        sub-spacing updates) keeps E[target] on the exact EMA
+        trajectory with zero extra resident memory; the transient FP32
+        copy is one encoder tensor at a time. FP32 targets keep the
+        exact deterministic update.
+        """
+        from .xla_training import stochastic_round_bf16
+
+        decay = self.ema_decay
         for online, target in zip(self.online_encoder.parameters(),
                                   self.target_encoder.parameters()):
-            target.mul_(self.ema_decay).add_(online, alpha=1.0 - self.ema_decay)
+            if target.dtype == torch.bfloat16:
+                updated = decay * target.float() + (1.0 - decay) * online.float()
+                target.copy_(stochastic_round_bf16(updated))
+            else:
+                target.mul_(decay).add_(online, alpha=1.0 - decay)
