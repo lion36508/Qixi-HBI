@@ -34,8 +34,8 @@ class BytePatchPerception(nn.Module):
                 raise TypeError("binary sensor payloads must be bytes")
             raw = payload[:max_patches * 4]
             if not raw:
-                raw = b"\\x00"
-            padded = raw + (b"\\x00" * ((-len(raw)) % 4))
+                raw = b"\x00"
+            padded = raw + (b"\x00" * ((-len(raw)) % 4))
             chunks = [
                 list(padded[index:index + 4])
                 for index in range(0, len(padded), 4)

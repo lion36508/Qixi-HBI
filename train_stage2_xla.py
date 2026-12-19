@@ -28,7 +28,12 @@ from torch.nn import functional as F
 from src.qixi.actions import ACTION_NAMES
 from src.qixi.backup_system import (EmergencySaveHook, PingPongBackup,
                                     zero_episodic_buffers)
+from src.qixi.curriculum import (DEFAULT_MIX, evolutionary_episode,
+                                 language_item, logic_items, validate_mix,
+                                 verify_logic_item)
+from src.qixi.hardware import assert_peak_within_budget
 from src.qixi.hub_layout import step0_path as hub_step0_path, verify_step0_manifest
+from src.qixi.perception_io import BytePatchPerception
 from src.qixi.async_memory_writer import AsyncSQLiteExperienceWriter
 from src.qixi.brain import QixiNet2B
 from src.qixi.evolutionary_priors import PriorState
@@ -118,6 +123,180 @@ class TorchTPURuntimeAdapter:
             "bytes_limit": int(total_bytes),
             "peak_bytes_used": int(self.torch.accelerator.max_memory_allocated()),
         }
+
+
+class CudaRuntimeAdapter:
+    """Same interface as TorchTPURuntimeAdapter for a single CUDA GPU (T4).
+
+    Peak VRAM is the real torch.cuda.max_memory_allocated counter, reset at
+    ignition start, so the <13.5 GiB blueprint budget is measured, not
+    promised.
+    """
+
+    def __init__(self, torch_module: Any = torch) -> None:
+        self.torch = torch_module
+        if not self.torch.cuda.is_available():
+            raise RuntimeError(
+                "CUDA ignition requested but no CUDA GPU is available. "
+                "Select Runtime > Change runtime type > T4 GPU in Colab, "
+                "reconnect, and rerun. No QIXI model has been allocated.")
+        self.torch.cuda.reset_peak_memory_stats()
+
+    def device_type(self) -> str:
+        return "CUDA"
+
+    def global_runtime_device_count(self) -> int:
+        return int(self.torch.cuda.device_count())
+
+    def addressable_device_count(self) -> int:
+        return int(self.torch.cuda.device_count())
+
+    def device(self) -> torch.device:
+        return self.torch.device("cuda", 0)
+
+    def mark_step(self) -> None:
+        self.torch.cuda.synchronize()
+
+    def device_hw(self, device: torch.device) -> str:
+        return str(self.torch.cuda.get_device_properties(device).name)
+
+    def get_memory_info(self, device: torch.device) -> dict[str, int]:
+        free_bytes, total_bytes = self.torch.cuda.mem_get_info(device)
+        return {
+            "bytes_used": max(0, int(total_bytes) - int(free_bytes)),
+            "bytes_limit": int(total_bytes),
+            "peak_bytes_used": int(
+                self.torch.cuda.max_memory_allocated(device)),
+        }
+
+
+class CpuRuntimeAdapter:
+    """Device-agnostic core on CPU; scaled-profile tests only (blueprint:
+    no heavy 2B backprop on CPU, enforced by --allow-compact in run())."""
+
+    def device_type(self) -> str:
+        return "CPU"
+
+    def global_runtime_device_count(self) -> int:
+        return 1
+
+    def addressable_device_count(self) -> int:
+        return 1
+
+    def device(self) -> torch.device:
+        return torch.device("cpu")
+
+    def mark_step(self) -> None:
+        pass
+
+    def device_hw(self, device: torch.device) -> str:
+        return "CPU"
+
+    def get_memory_info(self, device: torch.device) -> dict[str, int]:
+        return {"bytes_used": 0, "bytes_limit": 0, "peak_bytes_used": 0}
+
+
+def curriculum_domains_for_step(step: int, batch_size: int,
+                                mix: dict[str, float] | None = None) -> list[str]:
+    """Deterministic per-row domain quota honouring the blueprint mix.
+
+    Rows rotate through physics/logic/evolutionary/language so over any
+    window the proportions track 35/35/20/10 without RNG drift; every row
+    is real training signal through the same objective (physics rows are
+    voxel transitions, other rows are verifiable curriculum bytes whose
+    next-state target is the verified answer/signal continuation).
+    """
+    mix = validate_mix(mix or DEFAULT_MIX)
+    # Cumulative quota: rows assigned up to this step track the mix
+    # exactly over time, so rounding never starves a domain (batch 8
+    # would otherwise pin evolutionary at 1/8 = 12.5%, not 20%).
+    import math as _math
+    counts = {}
+    assigned = 0
+    for name in ("physics", "logic", "evolutionary"):
+        upto = _math.floor(step * mix[name] * batch_size + 1e-9)
+        before = _math.floor((step - 1) * mix[name] * batch_size + 1e-9)
+        counts[name] = max(0, min(batch_size - assigned, upto - before))
+        assigned += counts[name]
+    counts["language"] = batch_size - assigned
+    domains: list[str] = []
+    for name in ("physics", "logic", "evolutionary", "language"):
+        domains.extend([name] * counts[name])
+    rotate = (int(step) - 1) % batch_size if batch_size else 0
+    return domains[rotate:] + domains[:rotate]
+
+
+def _curriculum_row(domain: str, seed: int) -> dict[str, Any]:
+    """One verifiable curriculum row: prompt bytes -> answer bytes."""
+    if domain == "logic":
+        item = next(logic_items(seed, 1))
+        verified = verify_logic_item(item)
+        return {"domain": domain, "kind": item.kind,
+                "prompt": item.prompt.encode(), "answer": item.answer.encode(),
+                "reward": 1.0 if verified else -1.0, "verified": verified,
+                "partner_delta": 0.0, "actual_ok": 1.0 if verified else 0.0,
+                "appraisal": {"harm_signal": 0.0, "prosocial_signal": 0.0,
+                              "success_signal": 1.0 if verified else 0.0,
+                              "obstruction_signal": 0.0}}
+    if domain == "language":
+        item = language_item(seed)
+        return {"domain": domain, "kind": item.kind,
+                "prompt": item.prompt.encode(), "answer": item.answer.encode(),
+                "reward": 0.5, "verified": True,
+                "partner_delta": 0.0, "actual_ok": 1.0,
+                "appraisal": {"harm_signal": 0.0, "prosocial_signal": 0.0,
+                              "success_signal": 1.0,
+                              "obstruction_signal": 0.0}}
+    if domain == "evolutionary":
+        kind = ("noisy_tv", "poison", "betrayal")[seed % 3]
+        episode = evolutionary_episode(seed, kind)
+        if kind == "betrayal":
+            prompt = ("partner:" + ",".join(episode["partner"][:16])).encode()
+            answer = b"defect:trust_down"
+            partner_delta, reward = -1.0, -0.5
+            appraisal = {"harm_signal": 1.0, "prosocial_signal": 0.0,
+                         "success_signal": 0.0, "obstruction_signal": 1.0}
+        elif kind == "poison":
+            signal = episode["signal"]
+            prompt = ("signal:" + ",".join(f"{v:.2f}" for v in signal[:8])).encode()
+            answer = b"outlier:reject"
+            partner_delta, reward = 0.0, 0.5
+            appraisal = {"harm_signal": 1.0, "prosocial_signal": 0.0,
+                         "success_signal": 0.0, "obstruction_signal": 1.0}
+        else:
+            signal = episode["signal"]
+            prompt = ("noise:" + ",".join(f"{v:.2f}" for v in signal[:8])).encode()
+            answer = b"unlearnable:ignore"
+            partner_delta, reward = 0.0, 0.0
+            appraisal = {"harm_signal": 0.0, "prosocial_signal": 0.0,
+                         "success_signal": 0.0, "obstruction_signal": 0.0}
+        return {"domain": domain, "kind": kind, "prompt": prompt,
+                "answer": answer, "reward": reward, "verified": True,
+                "partner_delta": partner_delta, "actual_ok": 0.0,
+                "appraisal": appraisal}
+    raise ValueError(f"not a curriculum-byte domain: {domain!r}")
+
+
+def _window_grad_report(named_parameters) -> dict[str, Any]:
+    """Nonzero/NaN gradient evidence for the active rotation window."""
+    tensors = with_grad = nonzero = nan_tensors = 0
+    norm_sq = 0.0
+    for _name, parameter in named_parameters:
+        tensors += 1
+        grad = parameter.grad
+        if grad is None:
+            continue
+        with_grad += 1
+        flat = grad.detach().float()
+        if not torch.isfinite(flat).all():
+            nan_tensors += 1
+            continue
+        if bool((flat != 0).any()):
+            nonzero += 1
+        norm_sq += float(flat.square().sum())
+    return {"tensors": tensors, "with_grad": with_grad,
+            "nonzero_grad_tensors": nonzero, "nan_grad_tensors": nan_tensors,
+            "grad_norm": norm_sq ** 0.5}
 
 
 def tpu_preflight():
@@ -468,8 +647,24 @@ def _load_latest(
     )
 
 
-def run(args: argparse.Namespace) -> int:
-    torch_tpu, tpu_runtime, tpu_metrics, runtime_info, device = tpu_preflight()
+def run(args: argparse.Namespace, device_kind: str = "tpu") -> int:
+    device_kind = str(device_kind).lower()
+    if device_kind == "tpu":
+        torch_tpu, tpu_runtime, tpu_metrics, runtime_info, device = tpu_preflight()
+    elif device_kind == "cuda":
+        tpu_runtime = runtime_info = CudaRuntimeAdapter()
+        tpu_metrics = None
+        device = tpu_runtime.device()
+    elif device_kind == "cpu":
+        if not args.allow_compact:
+            raise ValueError(
+                "CPU device is for scaled-profile tests only; blueprint "
+                "forbids heavy backprop on CPU (use T4 ignition / TPU).")
+        tpu_runtime = runtime_info = CpuRuntimeAdapter()
+        tpu_metrics = None
+        device = tpu_runtime.device()
+    else:
+        raise ValueError(f"unknown device_kind {device_kind!r}")
     profile = load_profile(args.profile)
     if args.profile != "2b" and not args.allow_compact:
         raise ValueError("single-chip Colab master defaults to the 2b profile; pass --allow-compact for tests.")
@@ -497,13 +692,32 @@ def run(args: argparse.Namespace) -> int:
 
     model = QixiNet2B(**profile["model_kwargs"])
     cast_model_for_single_tpu(model)
-    if args.resume and (output_dir / "latest_state.json").exists():
+    resume_decision = PingPongBackup(hub).resolve_resume(
+        step0_path=step0_path)
+    slot_resume = None
+    if (args.resume and not (output_dir / "latest_state.json").exists()
+            and resume_decision.source in ("slot_A", "slot_B")
+            and resume_decision.checkpoint_path is not None):
+        # Auto-resume from the verified ping-pong slot (SHA checked by
+        # resolve_resume); worlds restart fresh, weights/optimizer/prior
+        # state continue from the slot.
+        payload = torch.load(resume_decision.checkpoint_path,
+                             map_location="cpu", weights_only=True)
+        if payload.get("profile") not in (None, args.profile):
+            raise ValueError("ping-pong slot profile mismatch")
+        model.load_state_dict(payload["model"], strict=True)
+        slot_resume = payload
+    if slot_resume is not None:
+        resumed = None
+    elif args.resume and (output_dir / "latest_state.json").exists():
         resumed = _load_latest(
             output_dir, profile=args.profile, model=model,
             prior_core=model.planner_affect.priors, device=torch.device("cpu"),
         )
     else:
-        if any(output_dir.iterdir()) and not (output_dir / "latest_state.json").exists():
+        if (any(output_dir.iterdir())
+                and not (output_dir / "latest_state.json").exists()
+                and resume_decision.source not in ("slot_A", "slot_B")):
             raise FileExistsError(
                 f"{output_dir} contains partial checkpoint files without latest_state.json; "
                 "inspect or move them rather than overwriting."
@@ -519,7 +733,25 @@ def run(args: argparse.Namespace) -> int:
     episode_engine = VoxelEpisodeEngine(
         seed=args.episode_seed, episode_length=args.episode_length
     )
-    if resumed is None:
+    if slot_resume is not None:
+        start_step = int(slot_resume.get("step", resume_decision.step))
+        worlds = [episode_engine.next_episode() for _ in range(batch_size)]
+        reward_baselines = [0.0] * batch_size
+        affect_state = torch.zeros((batch_size, 7), dtype=torch.float32)
+        prior_state = model.planner_affect.priors.init_state(
+            batch_size, "cpu", torch.float32)
+        prior_path = (resume_decision.slot_dir / "prior_state.json"
+                      if resume_decision.slot_dir else None)
+        if prior_path is not None and prior_path.is_file():
+            try:
+                prior_state = PriorState.from_dict(
+                    json.loads(prior_path.read_text(encoding="utf-8")),
+                    d_model=model.planner_affect.priors.d_latent,
+                    device=torch.device("cpu"), batch_size=batch_size)
+            except Exception:
+                pass  # fresh prior state; weights/optimizer still resume
+        window_states = slot_resume.get("optimizer_states", {})
+    elif resumed is None:
         start_step = 0
         worlds = [episode_engine.next_episode() for _ in range(batch_size)]
         reward_baselines = [0.0] * batch_size
@@ -583,7 +815,7 @@ def run(args: argparse.Namespace) -> int:
         raise RuntimeError("rotation produced no trainable parameter windows")
     idle_window_cursor = 0
     target_step = start_step + args.steps
-    log_path = hub / "logs" / "tpu-training.jsonl"
+    log_path = hub / "logs" / f"{device_kind}-training.jsonl"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_mode = "a" if start_step > 0 else "w"
     checkpoint_interval = float(args.checkpoint_minutes) * 60.0
@@ -591,6 +823,10 @@ def run(args: argparse.Namespace) -> int:
     last_checkpoint_path = None
     nan_count = 0
     consecutive_nonfinite = 0
+    window_grad_report: dict[str, dict[str, Any]] = {}
+    domain_counts: dict[str, int] = {}
+    loss_first = loss_final = jepa_first = jepa_final = None
+    priors_final: dict[str, float] = {}
     started = time.monotonic()
     last_report_time = started
 
@@ -667,6 +903,21 @@ def run(args: argparse.Namespace) -> int:
                 [item[0] for item in encoded_memory], batch_size)
             memory_frames = stack_static(
                 [item[1] for item in encoded_memory], batch_size)
+            # Blueprint curriculum: non-physics rows carry verifiable
+            # logic/evolutionary/language bytes through the SAME forward
+            # and objective; physics rows keep their voxel transition.
+            domains = curriculum_domains_for_step(step, batch_size)
+            curriculum_rows: dict[int, dict[str, Any]] = {}
+            for index, domain in enumerate(domains):
+                domain_counts[domain] = domain_counts.get(domain, 0) + 1
+                if domain == "physics":
+                    continue
+                row = _curriculum_row(
+                    domain, args.episode_seed * 1000003 + step * 131 + index)
+                curriculum_rows[index] = row
+                patches[index] = BytePatchPerception.encode_bytes(
+                    [row["prompt"]], device=device, max_patches=8)[0]
+                frames[index] = 0.0
 
             # Policy sampling is read-only, same static shapes as training.
             with static_policy_mode(model), torch.no_grad():
@@ -753,6 +1004,18 @@ def run(args: argparse.Namespace) -> int:
                             for world in worlds]
             next_patches = stack_static([i[0] for i in next_encoded], batch_size)
             next_frames = stack_static([i[1] for i in next_encoded], batch_size)
+            for index, row in curriculum_rows.items():
+                next_patches[index] = BytePatchPerception.encode_bytes(
+                    [row["answer"]], device=device, max_patches=8)[0]
+                next_frames[index] = 0.0
+                rewards[index] = float(row["reward"])
+                appraisals[index] = dict(row["appraisal"])
+                partner_deltas[index] = float(row["partner_delta"])
+                actual_oks[index] = float(row["actual_ok"])
+                events[index] = {**events[index],
+                                 "curriculum_domain": row["domain"],
+                                 "curriculum_kind": row["kind"],
+                                 "success": bool(row["verified"])}
             appraisal_tensors = {
                 key: torch.tensor([item[key] for item in appraisals], device=device)
                 for key in appraisals[0]
@@ -787,6 +1050,17 @@ def run(args: argparse.Namespace) -> int:
                 if nonfinite_skip(step, "loss"):
                     continue
             loss.backward()
+            grad_evidence = _window_grad_report(active_named_parameters)
+            previous = window_grad_report.get(active_window_name, {})
+            window_grad_report[active_window_name] = {
+                **grad_evidence,
+                "steps": int(previous.get("steps", 0)) + 1,
+                "max_grad_norm": max(float(previous.get("max_grad_norm", 0.0)),
+                                     grad_evidence["grad_norm"]),
+                "nan_grad_tensors_total": int(
+                    previous.get("nan_grad_tensors_total", 0))
+                + grad_evidence["nan_grad_tensors"],
+            }
             fisher.observe_gradients(model)
             optimizer.step()
             tpu_runtime.mark_step()
@@ -814,6 +1088,10 @@ def run(args: argparse.Namespace) -> int:
             # Metrics + surprises share one stacked host transfer; the
             # row below reuses them instead of syncing per metric.
             step_metrics, surprises = _step_metrics(outputs, loss)
+            if loss_first is None:
+                loss_first, jepa_first = step_metrics["loss"], step_metrics["jepa_loss"]
+            loss_final, jepa_final = step_metrics["loss"], step_metrics["jepa_loss"]
+            priors_final = {name: step_metrics[name] for name in _STEP_METRIC_MEANS}
             replay_copies = _replay_cpu_copies({
                 "patches": patches, "frames": frames,
                 "next_patches": next_patches, "next_frames": next_frames,
@@ -847,7 +1125,7 @@ def run(args: argparse.Namespace) -> int:
                 "step": step,
                 "batch_size": batch_size,
                 "transitions_total": step * batch_size,
-                "active_window": active_window_name,
+                "active_window": active_window_name, "domains": domains,
                 "actions": [ACTION_NAMES[action] for action in selected_actions],
                 "reward": sum(rewards) / batch_size,
                 "surprise": sum(surprises) / batch_size,
@@ -981,8 +1259,30 @@ def run(args: argparse.Namespace) -> int:
             active_window=rotation[(target_step - 1) % len(rotation)][0],
             worlds=worlds, reward_baselines=reward_baselines,
             affect_state=affect_state, prior_state=prior_state)
+    memory_info = _memory_telemetry(tpu_runtime, device)
+    peak_bytes = None
+    if device_kind in ("cuda", "tpu"):
+        try:
+            peak_bytes = int(
+                tpu_runtime.get_memory_info(device)["peak_bytes_used"])
+        except Exception:
+            peak_bytes = None
     summary = {
         "device": str(device),
+        "device_kind": device_kind,
+        "device_name": tpu_runtime.device_hw(device),
+        "peak_memory_bytes": peak_bytes,
+        "peak_memory_gib": (peak_bytes / 1024 ** 3
+                            if peak_bytes is not None else None),
+        "peak_budget_gib": 13.5,
+        "window_grad_report": window_grad_report,
+        "curriculum_domain_counts": domain_counts,
+        "curriculum_mix": validate_mix(DEFAULT_MIX),
+        "loss_first": loss_first, "loss_final": loss_final,
+        "jepa_loss_first": jepa_first, "jepa_loss_final": jepa_final,
+        "priors_final": priors_final,
+        "resume_source": resume_decision.source,
+        "backup_pointer": PingPongBackup(hub).read_pointer(),
         "runtime_device_type": runtime_info.device_type(),
         "runtime_global_devices": int(runtime_info.global_runtime_device_count()),
         "profile": args.profile,
@@ -994,13 +1294,16 @@ def run(args: argparse.Namespace) -> int:
         "model_parameters": int(sum(p.numel() for p in model.parameters())),
         "trainable_parameters": design_trainable_parameters,
         "non_finite_steps_skipped": nan_count,
-        "memory": _memory_telemetry(tpu_runtime, device),
+        "memory": memory_info,
         "sqlite": brain.permanent_store.stats(),
         "voxel_worlds": [world.snapshot() for world in worlds],
         "warning": "HBM peak and full convergence must be measured on this live runtime; CI cannot certify them.",
     }
     brain.close_permanent_memory()
     print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
+    if device_kind == "cuda":
+        # Measured peak, hard blueprint budget; checkpoint already saved.
+        assert_peak_within_budget(peak_bytes)
     return 0
 
 
@@ -1024,8 +1327,11 @@ def main() -> int:
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--allow-compact", action="store_true")
+    parser.add_argument("--device", choices=("tpu", "cuda", "cpu"),
+                        default="tpu",
+                        help="tpu=marathon, cuda=T4 ignition, cpu=scaled tests")
     args = parser.parse_args()
-    return run(args)
+    return run(args, device_kind=args.device)
 
 
 if __name__ == "__main__":
