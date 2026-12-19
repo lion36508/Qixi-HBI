@@ -8,6 +8,13 @@ from torch.nn import functional as F
 from .actions import ACTION_NAMES
 from .ops_3d_lowbit import BudgetedMLP
 
+# Elements per EMA workspace chunk. One FP32 chunk is 8 MiB; the update
+# keeps only a few chunk tensors live, so transient workspace is bounded
+# independent of encoder tensor size (largest at 2B scale: ~20M elements,
+# where whole-tensor FP32 copies plus rounding noise peaked at several
+# hundred MiB of HBM per EMA step against the 16 GB budget).
+_EMA_CHUNK_ELEMENTS = 1 << 21
+
 
 class WorldJEPA(nn.Module):
     def __init__(self, d_model: int = 2048, budget: int = 240_000_000,
@@ -101,8 +108,20 @@ class WorldJEPA(nn.Module):
         return torch.stack(forecasts, dim=2)
 
     @torch.no_grad()
-    def update_target(self) -> None:
+    def update_target(self, *, only_if_online_trained: bool = False) -> bool:
         """EMA step toward the online encoder, BF16-erasure-proof.
+
+        With ``only_if_online_trained`` the step is skipped (returns
+        False) when no online-encoder parameter is gradient-active.
+        The rotating-window trainer trains the online encoder only in
+        the sensory_jepa window (1 of 6 wake steps, and only some idle
+        replays); running the EMA on the other steps still moved the
+        target toward an unchanged online encoder, so the effective
+        decay per actual online update was decay**6 (~0.976 instead of
+        the configured 0.996 -- the target tracked ~6x too fast) and an
+        80M-parameter pass ran 5 of every 6 steps for nothing. Callers
+        that train every parameter each step, and explicit manual
+        syncs, keep the default unconditional behaviour.
 
         On the single-TPU path the resident weights are BF16, whose
         spacing is ~0.4% of magnitude. One EMA increment is
@@ -116,17 +135,42 @@ class WorldJEPA(nn.Module):
         trained toward it. Computing the EMA in FP32 and stochastically
         rounding back to BF16 (the same fix the optimizer uses for
         sub-spacing updates) keeps E[target] on the exact EMA
-        trajectory with zero extra resident memory; the transient FP32
-        copy is one encoder tensor at a time. FP32 targets keep the
-        exact deterministic update.
+        trajectory with zero extra resident memory. The update streams
+        fixed-size chunks, so transient FP32 workspace is bounded
+        (a few 8 MiB chunks) instead of several whole-tensor FP32
+        copies of the largest ~20M-element encoder matrix. FP32
+        targets keep the exact deterministic update.
         """
         from .xla_training import stochastic_round_bf16
 
+        if only_if_online_trained and not any(
+                parameter.requires_grad
+                for parameter in self.online_encoder.parameters()):
+            return False
         decay = self.ema_decay
         for online, target in zip(self.online_encoder.parameters(),
                                   self.target_encoder.parameters()):
-            if target.dtype == torch.bfloat16:
-                updated = decay * target.float() + (1.0 - decay) * online.float()
-                target.copy_(stochastic_round_bf16(updated))
-            else:
-                target.mul_(decay).add_(online, alpha=1.0 - decay)
+            if not (online.is_contiguous() and target.is_contiguous()):
+                # Flattening would copy, and chunk writes would not land
+                # in the parameter; keep the whole-tensor path.
+                if target.dtype == torch.bfloat16:
+                    updated = (decay * target.float()
+                               + (1.0 - decay) * online.float())
+                    target.copy_(stochastic_round_bf16(updated))
+                else:
+                    target.mul_(decay).add_(online, alpha=1.0 - decay)
+                continue
+            online_flat = online.reshape(-1)
+            target_flat = target.reshape(-1)
+            for start in range(0, target_flat.numel(), _EMA_CHUNK_ELEMENTS):
+                stop = min(target_flat.numel(), start + _EMA_CHUNK_ELEMENTS)
+                if target.dtype == torch.bfloat16:
+                    updated = (decay * target_flat[start:stop].float()
+                               + (1.0 - decay)
+                               * online_flat[start:stop].float())
+                    target_flat[start:stop].copy_(
+                        stochastic_round_bf16(updated))
+                else:
+                    target_flat[start:stop].mul_(decay).add_(
+                        online_flat[start:stop], alpha=1.0 - decay)
+        return True
