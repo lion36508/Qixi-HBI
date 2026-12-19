@@ -195,7 +195,8 @@ class QixiNet2B(nn.Module):
             raise ValueError("external_memory_byte_patches is required with external_memory_frames")
         # Normalize per-sample JEPA prediction error before the priors use it.
         surprise_score = None
-        fast_memory_write_count = 0
+        fast_memory_write_count = torch.zeros(
+            (), dtype=torch.int64, device=z.device)
         if world["target"] is not None:
             prediction_error = (
                 world["prediction"].detach().float() - world["target"].detach().float()
@@ -295,20 +296,19 @@ class QixiNet2B(nn.Module):
                 1.0 - prior_outputs["disgust"]
             ).view(-1, 1, 1)
         if world["target"] is not None and self.training and update_prior_state:
-            for batch_index in range(z.shape[0]):
-                # The immune gate scales the write signal itself. Poisoned
-                # samples cannot cross the existing one-shot threshold.
-                safe_write_signal = float(
-                    prior_outputs["safe_eta"][batch_index].detach().cpu().item()
-                )
-                wrote = self.memory.write_one_shot(
-                    z[batch_index].detach().mean(dim=0),
-                    world["target"][batch_index].detach().mean(dim=0),
-                    safe_write_signal,
-                    threshold=0.8,
-                    forgetting=0.005,
-                )
-                fast_memory_write_count += int(wrote)
+            # The immune gate scales the write signal itself. Poisoned
+            # samples cannot cross the existing one-shot threshold. The
+            # batched write is the exact sequential equivalent with zero
+            # host transfers; the old per-sample loop synced once per
+            # batch item to read safe_eta (plus once per write for the
+            # ring cursor), draining the TPU queue mid-forward.
+            fast_memory_write_count = self.memory.write_one_shot_batch(
+                z.detach().mean(dim=1),
+                world["target"].detach().mean(dim=1),
+                prior_outputs["safe_eta"].detach(),
+                threshold=0.8,
+                forgetting=0.005,
+            )
 
         # Keep external data out of the generic working-state pathway; it
         # enters the cortical volume through the explicit memory-interface face.
@@ -417,9 +417,8 @@ class QixiNet2B(nn.Module):
                 (z.shape[0],), reflex_only, dtype=torch.bool, device=z.device
             ),
             "allostasis_loss": prior_outputs["allostasis_loss"],
-            "fast_memory_write_count": torch.tensor(
-                fast_memory_write_count, dtype=torch.int64, device=z.device
-            ),
+            "fast_memory_write_count": fast_memory_write_count.to(
+                device=z.device, dtype=torch.int64),
             "action_scores": policy["action_scores"],
             "action_probabilities": policy["action_probabilities"],
             "expected_free_energy": policy["expected_free_energy"],
