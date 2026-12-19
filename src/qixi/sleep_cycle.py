@@ -14,6 +14,61 @@ def _local_tensor(value: torch.Tensor) -> torch.Tensor:
     return to_local() if callable(to_local) else value
 
 
+# Elements per Fisher-penalty chunk. The FP32 diff of one chunk is
+# 64 MiB transient; nothing parameter-sized is retained for backward.
+_FISHER_CHUNK_ELEMENTS = 1 << 24
+
+
+class _FisherPenaltyTerm(torch.autograd.Function):
+    """0.5 * strength * importance * mean((parameter - anchor) ** 2).
+
+    The plain expression retains an FP32 copy of (parameter - anchor)
+    for every gradient-active tensor until backward runs. At 2B scale
+    the active rotation window is 153M-430M parameters, so idle replay
+    held 0.57-1.60 GiB of FP32 diffs in HBM (plus a full FP32 anchor
+    transfer per tensor) against the 16 GB single-chip budget. This
+    term instead streams the CPU BF16 anchor in fixed-size chunks in
+    both passes and recomputes the diff in backward from the resident
+    parameter, so retained device memory is one chunk, independent of
+    window size. Value and gradient are the same FP32 arithmetic as
+    the plain expression; double backward is not supported (nothing
+    in the trainer differentiates through the penalty twice).
+    """
+
+    @staticmethod
+    def forward(ctx, parameter, anchor_cpu, importance, strength):
+        ctx.save_for_backward(parameter)
+        ctx.anchor_cpu = anchor_cpu
+        ctx.importance = float(importance)
+        ctx.strength = float(strength)
+        flat = parameter.detach().reshape(-1)
+        anchor = anchor_cpu.reshape(-1)
+        total = torch.zeros((), dtype=torch.float32, device=parameter.device)
+        for start in range(0, flat.numel(), _FISHER_CHUNK_ELEMENTS):
+            stop = start + _FISHER_CHUNK_ELEMENTS
+            diff = flat[start:stop].float() - anchor[start:stop].to(
+                device=parameter.device, dtype=torch.float32)
+            total = total + diff.square().sum()
+        scale = 0.5 * ctx.strength * ctx.importance / max(1, flat.numel())
+        return total * scale
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (parameter,) = ctx.saved_tensors
+        flat = parameter.detach().reshape(-1)
+        anchor = ctx.anchor_cpu.reshape(-1)
+        # d/dparameter = strength * importance * (parameter - anchor) / numel
+        coefficient = grad_output.float() * (
+            ctx.strength * ctx.importance / max(1, flat.numel()))
+        gradient = torch.empty_like(flat)
+        for start in range(0, flat.numel(), _FISHER_CHUNK_ELEMENTS):
+            stop = start + _FISHER_CHUNK_ELEMENTS
+            diff = flat[start:stop].float() - anchor[start:stop].to(
+                device=parameter.device, dtype=torch.float32)
+            gradient[start:stop] = (diff * coefficient).to(gradient.dtype)
+        return gradient.reshape_as(parameter), None, None, None
+
+
 class FisherConsolidator:
     """CPU-offloaded BF16 anchors with one Fisher importance scalar per tensor.
 
@@ -33,7 +88,13 @@ class FisherConsolidator:
                 continue
             local = _local_tensor(parameter.detach())
             self.fisher[name] = torch.zeros((), dtype=torch.float32, device="cpu")
-            self.anchor[name] = local.to(device="cpu", dtype=torch.bfloat16).clone()
+            anchor = local.to(device="cpu", dtype=torch.bfloat16)
+            # .to() already copied unless the parameter was CPU BF16;
+            # cloning unconditionally doubled the ~3.8 GB anchor set in
+            # host RAM at construction. Clone only when storage is shared.
+            if anchor.data_ptr() == local.data_ptr():
+                anchor = anchor.clone()
+            self.anchor[name] = anchor
 
     @torch.no_grad()
     def observe_gradients(self, model: nn.Module) -> None:
@@ -73,23 +134,24 @@ class FisherConsolidator:
         zero-gradient term (gigabytes at 2B scale). They are skipped.
         """
         terms = []
-        device = None
         for name, parameter in model.named_parameters():
             if name not in self.fisher or not parameter.requires_grad:
                 continue
-            if float(self.fisher[name]) <= 0.0:
+            importance = float(self.fisher[name])
+            if importance <= 0.0:
                 continue
             local = _local_tensor(parameter)
-            device = local.device
-            anchor = self.anchor[name].to(device=local.device, dtype=torch.float32)
-            importance = self.fisher[name].to(device=local.device)
-            # Per-tensor mean squared deviation keeps the penalty scale bounded
-            # when layers have very different parameter counts.
-            terms.append(importance * (local.float() - anchor).square().mean())
+            # Per-tensor mean squared deviation keeps the penalty scale
+            # bounded when layers have very different parameter counts.
+            # The chunked term streams the CPU anchor and retains no
+            # FP32 diff for backward (see _FisherPenaltyTerm).
+            terms.append(_FisherPenaltyTerm.apply(
+                local, self.anchor[name], importance, float(strength)))
         if not terms:
             parameter = next(model.parameters(), None)
             return torch.zeros((), device=parameter.device if parameter is not None else "cpu")
-        return 0.5 * float(strength) * torch.stack(terms).sum()
+        # Each term already carries its 0.5 * strength * importance scale.
+        return torch.stack(terms).sum()
 
     @torch.no_grad()
     def consolidate_anchor(self, model: nn.Module, minimum_fisher: float = 0.0,
