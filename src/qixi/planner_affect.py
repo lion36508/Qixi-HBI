@@ -8,7 +8,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .actions import ACTION_NAMES
-from .ops_3d_lowbit import BudgetedMLP
+from .ops_3d_lowbit import BudgetedMLP, assert_finite_no_sync
 from .evolutionary_priors import EvolutionaryPriorCore
 
 
@@ -188,8 +188,7 @@ class PlannerAffect(nn.Module):
                     raise ValueError(
                         f"{name} must be scalar or have one value per batch item"
                     )
-                if not torch.isfinite(signal).all():
-                    raise ValueError(f"{name} must be finite")
+                assert_finite_no_sync(signal, f"{name} must be finite")
                 signal = signal.clamp(0.0, 1.0)
             return signal
 

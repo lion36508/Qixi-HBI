@@ -13,6 +13,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .ops_3d_lowbit import assert_finite_no_sync
+
 
 @dataclass(eq=False)  # tensor fields: identity equality, never tensor __eq__
 class PriorState:
@@ -214,10 +216,11 @@ class EvolutionaryPriorCore(nn.Module):
             raise ValueError(f"signal must be scalar or have {batch} values")
         if require_finite:
             # External feedback (partner delta, actual outcome): a
-            # non-finite value is a caller bug and must surface.
-            if not torch.isfinite(result).all():
-                raise ValueError(
-                    f"signal must be finite and scalar or have {batch} values")
+            # non-finite value is a caller bug and must surface -- via a
+            # device-side assert, not a bool() host sync per forward.
+            assert_finite_no_sync(
+                result,
+                f"signal must be finite and scalar or have {batch} values")
             return result
         # Internal signals (stated confidence, JEPA error, base eta) can
         # go non-finite when weights/activations do. Raising here crashed

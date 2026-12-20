@@ -10,6 +10,7 @@ from torch.nn import functional as F
 
 from .ops_3d_lowbit import (
     BudgetedMLP,
+    assert_finite_no_sync,
     lif_spike,
     ternary_bank_states,
     ternary_ste,
@@ -274,8 +275,11 @@ class CorticalThoughtCore(nn.Module):
             ).reshape(-1)
             if requested_ticks.numel() == 1:
                 requested_ticks = requested_ticks.expand(batch)
-            if requested_ticks.shape != (batch,) or not torch.isfinite(requested_ticks).all():
+            if requested_ticks.shape != (batch,):
                 raise ValueError("tick_budget must be a finite scalar or one value per sample")
+            assert_finite_no_sync(
+                requested_ticks,
+                "tick_budget must be a finite scalar or one value per sample")
             requested_ticks = requested_ticks.clamp(
                 float(self.min_thought_ticks), float(self.max_thought_ticks)
             )

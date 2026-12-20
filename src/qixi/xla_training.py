@@ -519,19 +519,34 @@ def training_objective(outputs, *, action_ids, rewards, reward_baselines,
     jepa_loss = outputs.get("jepa_loss")
     if jepa_loss is None:
         raise RuntimeError("training objective needs a next-state JEPA target")
-    actions = torch.as_tensor(list(action_ids), dtype=torch.long,
+    # action_ids / rewards / baselines arrive as host sequences; validate
+    # them on the host. The old code moved them to the device and then
+    # read them back -- bool(isfinite(advantage).all()) plus
+    # actions.tolist() -- two host syncs per step for values the host
+    # already knew, draining the TPU queue between forward and backward.
+    host_actions = (
+        action_ids.tolist() if isinstance(action_ids, torch.Tensor)
+        else list(action_ids)
+    )
+    actions = torch.as_tensor(host_actions, dtype=torch.long,
                                 device=probabilities.device)
     batch = probabilities.shape[0]
     if actions.shape != (batch,):
         raise ValueError("action_ids must have one value per batch item")
-    advantage = torch.tensor(
-        [float(r) - float(b) for r, b in zip(rewards, reward_baselines)],
-        device=probabilities.device, dtype=torch.float32)
-    if advantage.shape != (batch,) or not torch.isfinite(advantage).all():
+    reward_list = list(rewards)
+    baseline_list = list(reward_baselines)
+    advantages = [float(r) - float(b)
+                  for r, b in zip(reward_list, baseline_list)]
+    if len(advantages) != batch or len(reward_list) != batch \
+            or len(baseline_list) != batch \
+            or not all(math.isfinite(value) for value in advantages):
         raise ValueError("rewards/baselines must be finite, one per batch item")
+    advantage = torch.tensor(
+        advantages, device=probabilities.device, dtype=torch.float32)
     selected = probabilities.gather(1, actions.unsqueeze(1)).squeeze(1)
     policy_loss = -(selected.clamp_min(1e-8).log().float() * advantage).mean()
-    efe = grounded_efe_supervision_loss(outputs, actions.tolist(), rewards, events)
+    efe = grounded_efe_supervision_loss(
+        outputs, host_actions, reward_list, events)
     loss = (
         jepa_loss
         + 0.10 * policy_loss
