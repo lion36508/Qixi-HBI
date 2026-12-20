@@ -329,7 +329,18 @@ def idle_deliberation(model, optimizer, buffer: SurpriseReplayBuffer, *,
         penalty = (fisher.penalty(model, strength=fisher_strength)
                    if fisher is not None else torch.zeros((), device=device))
         loss = objective["loss"] + penalty
-        if not bool(torch.isfinite(loss).detach().cpu()):
+        # One stacked device->host transfer for both report values.
+        # The finite guard and every return path below reuse these
+        # floats; reading loss and penalty separately at report time
+        # synced twice more (four host syncs per idle step in total,
+        # each draining the TPU async queue). Stack promotion widens
+        # to the wider float dtype, so both values convert to Python
+        # float bit-exactly as float(loss)/float(penalty) did, for
+        # BF16/FP32/FP64 loss against the FP32 Fisher penalty (or the
+        # FP32 zero when fisher is None).
+        loss_value, penalty_value = torch.stack(
+            [loss.detach(), penalty.detach()]).cpu().tolist()
+        if not math.isfinite(loss_value):
             # Report and skip instead of crashing the trainer: no update
             # has been applied yet, and Sleep consolidation / episode
             # rollover must still run. The caller logs the reason.
@@ -343,7 +354,7 @@ def idle_deliberation(model, optimizer, buffer: SurpriseReplayBuffer, *,
         if getattr(optimizer, "last_step_skipped_nonfinite", False):
             optimizer.zero_grad(set_to_none=True)
             return {"ran": False, "reason": "non_finite_gradients",
-                    "loss": float(loss.detach().cpu()),
+                    "loss": loss_value,
                     "buffered": len(buffer)}
         world_model = getattr(model, "world_model", None)
         if world_model is not None and hasattr(world_model, "update_target"):
@@ -363,8 +374,8 @@ def idle_deliberation(model, optimizer, buffer: SurpriseReplayBuffer, *,
             item.surprise = float(value)
     return {
         "ran": True,
-        "loss": float(loss.detach().cpu()),
-        "fisher_penalty": float(penalty.detach().cpu()),
+        "loss": loss_value,
+        "fisher_penalty": penalty_value,
         "surprise_before": sum(surprise_before) / len(items),
         # Mean of the stored (finite) surprises after writeback.
         "surprise_after": sum(item.surprise for item in items) / len(items),
