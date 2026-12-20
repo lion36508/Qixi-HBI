@@ -9,6 +9,33 @@ from torch import nn
 from torch.nn import functional as F
 
 
+def assert_finite_no_sync(tensor: torch.Tensor, message: str) -> None:
+    """Require ``tensor`` finite without a device->host synchronization.
+
+    The natural spelling, ``if not torch.isfinite(tensor).all(): raise``,
+    evaluates ``bool()`` on a device tensor: a host sync that drains the
+    TPU async queue mid-forward. The wake forward carried seven such
+    guards (partner/actual signals, four appraisal signals, tick
+    budget), so every optimizer step stalled the queue seven times
+    before backward even started -- invisible to the earlier .cpu() /
+    .item() sync audits because no transfer call appears in the source.
+
+    ``torch._assert_async`` is the device-side assert built for exactly
+    this: on an accelerator it checks on device and surfaces the error
+    at execution without syncing; on CPU it raises immediately, and the
+    RuntimeError is translated back to the ValueError callers and tests
+    have always seen for a non-finite external signal.
+    """
+    finite = torch.isfinite(tensor).all()
+    if tensor.device.type == "cpu":
+        try:
+            torch._assert_async(finite, message)
+        except RuntimeError:
+            raise ValueError(message) from None
+    else:
+        torch._assert_async(finite, message)
+
+
 def _ternary_values(weight: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
     """Detached {-scale,0,+scale} values of ``weight`` (no autograd graph)."""
     scale = weight.detach().abs().mean().clamp_min(eps)
