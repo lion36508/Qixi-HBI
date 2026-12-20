@@ -564,22 +564,94 @@ class SQLiteSemanticMemory:
     def query_3d_neighborhood(self, center: tuple[float, float, float], *,
                               radius: float = 0.25, top_k: int = 12,
                               kind: str | None = None) -> list[dict[str, Any]]:
+        """Nearest verified-flagged records inside the exact 3D sphere.
+
+        Ranking is nearest first, confidence breaks distance ties and id
+        breaks remaining ties deterministically. The work is bounded by
+        ``top_k``, not by vault size: SQLite ranks the bounding box by
+        squared distance (C-side scan/sort, content column excluded so
+        the sorter never carries record bodies), Python exact-filters
+        with ``math.dist`` and stops after ``top_k`` accepted rows, and
+        only those returned records are fetched, JSON-parsed and
+        SHA-256 digest-verified. The previous implementation parsed and
+        digest-checked every in-sphere row before truncating -- at
+        20,000 vault rows the runtime's radius-1.25/top_k=6 fact query
+        cost ~494 ms and 20,000 parses + digests per inference step,
+        growing linearly with the unbounded fact vault. A corrupt
+        record outside the returned set therefore no longer breaks the
+        retrieve; a corrupt record inside it still raises, and tampered
+        content is still reported ``verified=False``, never trusted.
+        """
         if len(center) != 3 or float(radius) < 0:
             raise ValueError("center must be a 3D point and radius must be non-negative")
         cx, cy, cz = (self._clamp(v) for v in center)
         r = float(radius)
-        params: list[Any] = [cx-r, cx+r, cy-r, cy+r, cz-r, cz+r]
-        sql = """SELECT * FROM semantic_records
-                 WHERE mx BETWEEN ? AND ? AND my BETWEEN ? AND ? AND mz BETWEEN ? AND ?"""
+        limit = max(1, min(1000, int(top_k)))
+        # Squared-distance ranking in SQLite; the exact spherical filter
+        # below stays in Python so boundary inclusion is bit-identical
+        # to math.dist(...) <= radius, not a squared approximation.
+        params: list[Any] = [cx, cx, cy, cy, cz, cz,
+                             cx-r, cx+r, cy-r, cy+r, cz-r, cz+r]
+        sql = """SELECT id, kind, subject, confidence, mx, my, mz, digest,
+                        ((mx-?)*(mx-?) + (my-?)*(my-?) + (mz-?)*(mz-?))
+                            AS dist2
+                 FROM semantic_records
+                 WHERE mx BETWEEN ? AND ? AND my BETWEEN ? AND ?
+                   AND mz BETWEEN ? AND ?"""
         if kind is not None:
             sql += " AND kind = ?"
             params.append(str(kind))
+        sql += " ORDER BY dist2 ASC, confidence DESC, id ASC"
+        # Rows arrive nearest-first, so once the squared distance is
+        # provably beyond the sphere (margin far above double rounding
+        # of the squared sum) every later row is outside too and the
+        # scan can stop instead of walking the whole bounding box.
+        beyond = r * r * (1.0 + 1e-9) + 1e-12
+
+        def scan(row_limit: int | None) -> tuple[list[tuple[sqlite3.Row, float]], int]:
+            query = sql if row_limit is None else sql + " LIMIT ?"
+            bound = params if row_limit is None else [*params, row_limit]
+            accepted: list[tuple[sqlite3.Row, float]] = []
+            fetched = 0
+            cursor = self.connection.execute(query, bound)
+            try:
+                for row in cursor:
+                    fetched += 1
+                    if row["dist2"] > beyond:
+                        break
+                    distance = math.dist(
+                        (cx, cy, cz), (row["mx"], row["my"], row["mz"]))
+                    if distance > r:
+                        continue
+                    accepted.append((row, distance))
+                    if len(accepted) >= limit:
+                        break
+            finally:
+                cursor.close()
+            return accepted, fetched
+
+        # LIMIT lets SQLite keep a top-k sorter instead of sorting the
+        # whole bounding box. It is exact here, not approximate: if the
+        # exact filter rejects any of the limited rows (only possible
+        # for rows within rounding distance of the sphere surface) and
+        # more rows may exist beyond them, rescan unbounded and refill.
+        selected, fetched = scan(limit)
+        if len(selected) < limit and fetched >= limit:
+            selected, _ = scan(None)
+        if not selected:
+            return []
+        placeholders = ",".join("?" for _ in selected)
+        content_by_id = {
+            int(row["id"]): row["content_json"]
+            for row in self.connection.execute(
+                "SELECT id, content_json FROM semantic_records"
+                f" WHERE id IN ({placeholders})",
+                [int(row["id"]) for row, _ in selected],
+            )
+        }
         results = []
-        for row in self.connection.execute(sql, params):
-            distance = math.dist((cx, cy, cz), (row["mx"], row["my"], row["mz"]))
-            if distance > r:
-                continue
-            content = json.loads(row["content_json"])
+        for row, distance in selected:
+            content = json.loads(content_by_id[int(row["id"])])
             payload = self._payload(row["kind"], row["subject"], content,
                                     row["confidence"], row["mx"], row["my"], row["mz"])
             results.append({
@@ -589,8 +661,10 @@ class SQLiteSemanticMemory:
                 "mx": float(row["mx"]), "my": float(row["my"]), "mz": float(row["mz"]),
                 "distance": distance, "verified": self._digest(payload) == row["digest"],
             })
+        # Exact-distance order for the returned set (stable, so the SQL
+        # confidence/id tie-breaks survive exact distance ties).
         results.sort(key=lambda item: (item["distance"], -item["confidence"]))
-        return results[:max(1, min(1000, int(top_k)))]
+        return results
 
     def search_text(self, query: str, *, top_k: int = 10) -> list[dict[str, Any]]:
         """Search verified external records lexically for the grounded language port.
