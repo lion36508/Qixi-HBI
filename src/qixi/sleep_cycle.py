@@ -102,8 +102,13 @@ class FisherConsolidator:
         # The previous loop synced per tensor (13-32 host syncs per wake
         # step at 2B scale, each forcing the accelerator to drain) and
         # materialized FP32 + squared copies of every gradient. The norm
-        # reduction needs no full-size copy: mean(g^2) = ||g||^2 / numel,
-        # accumulated in FP32 even for BF16 gradients.
+        # reduction needs no full-size copy either: mean(g^2) streams
+        # fixed 2M-element chunks (8 MiB FP32) accumulating in FP32 even
+        # for BF16 gradients. A plain vector_norm(dtype=float32) cast the
+        # whole BF16 gradient to FP32 internally (~150 MiB transient for
+        # the largest 37.5M-element tensor, profiler-proved; same pattern
+        # PR #17 removed from the grad report), and reshape(-1) copied a
+        # non-contiguous gradient whole before that.
         names: list[str] = []
         estimates: list[torch.Tensor] = []
         for name, parameter in model.named_parameters():
@@ -111,10 +116,22 @@ class FisherConsolidator:
                 continue
             gradient = _local_tensor(parameter.grad.detach())
             values = gradient.coalesce().values() if gradient.is_sparse else gradient
-            norm = torch.linalg.vector_norm(
-                values.reshape(-1), dtype=torch.float32)
+            squared = torch.zeros(
+                (), dtype=torch.float32, device=values.device)
+            if values.ndim == 0:
+                squared = values.float().square().reshape(())
+            elif values.numel():
+                # Slice along dim 0 (views, even when non-contiguous);
+                # each chunk's FP32 cast is at most 8 MiB. NaN/Inf
+                # propagate through square+sum exactly as through the
+                # norm, so the non-finite skip below is unchanged.
+                per_row = max(1, values.numel() // values.shape[0])
+                rows_per_chunk = max(1, (1 << 21) // per_row)
+                for start in range(0, values.shape[0], rows_per_chunk):
+                    chunk = values[start:start + rows_per_chunk]
+                    squared = squared + chunk.float().square().sum()
             names.append(name)
-            estimates.append(norm.square() / max(1, gradient.numel()))
+            estimates.append(squared / max(1, gradient.numel()))
         if not estimates:
             return
         observed = torch.stack(estimates).cpu().tolist()
