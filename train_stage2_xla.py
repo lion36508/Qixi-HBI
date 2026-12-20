@@ -278,25 +278,73 @@ def _curriculum_row(domain: str, seed: int) -> dict[str, Any]:
 
 
 def _window_grad_report(named_parameters) -> dict[str, Any]:
-    """Nonzero/NaN gradient evidence for the active rotation window."""
-    tensors = with_grad = nonzero = nan_tensors = 0
-    norm_sq = 0.0
-    for _name, parameter in named_parameters:
-        tensors += 1
+    """Nonzero/NaN gradient evidence for the active rotation window.
+
+    Runs after every backward, so it must not sync or copy per tensor.
+    The previous loop materialized a full FP32 copy of every gradient
+    plus full-size bool copies (isfinite, != 0) and a full FP32 square
+    -- a ~286 MiB transient for the largest 37.5M-element tensor -- and
+    forced up to three host syncs per tensor (39-96 per step for a
+    13-32 tensor window), each draining the TPU async queue. Scalar
+    reductions need none of that: amax/amin propagate NaN (both finite
+    iff every element is, and either non-zero iff some element is). The
+    squared norm streams fixed 2M-element chunks (8 MiB FP32): a plain
+    vector_norm(dtype=float32) on a BF16 gradient materializes a
+    full-size FP32 cast internally, which the profiler test caught.
+    The per-tensor [finite, nonzero, norm_sq] rows are stacked and moved to
+    host in ONE transfer; non-finite tensors are counted and excluded
+    from nonzero/norm, exactly as before.
+    """
+    named = list(named_parameters)
+    rows: dict[torch.device, list[torch.Tensor]] = {}
+    with_grad = 0
+    for _name, parameter in named:
         grad = parameter.grad
         if grad is None:
             continue
         with_grad += 1
-        flat = grad.detach().float()
-        if not torch.isfinite(flat).all():
-            nan_tensors += 1
-            continue
-        if bool((flat != 0).any()):
-            nonzero += 1
-        norm_sq += float(flat.square().sum())
-    return {"tensors": tensors, "with_grad": with_grad,
-            "nonzero_grad_tensors": nonzero, "nan_grad_tensors": nan_tensors,
-            "grad_norm": norm_sq ** 0.5}
+        values = grad.detach()
+        if values.is_sparse:
+            values = values.coalesce().values()
+        if values.numel() == 0:
+            row = torch.tensor([1.0, 0.0, 0.0], device=values.device)
+        else:
+            high, low = values.amax(), values.amin()
+            finite = torch.isfinite(high) & torch.isfinite(low)
+            nonzero = finite & ((high != 0) | (low != 0))
+            # Slice along dim 0 (views, even when non-contiguous; a
+            # reshape(-1) of a non-contiguous gradient would copy it
+            # whole). Each chunk's FP32 cast is at most 8 MiB.
+            chunked_norm_sq = torch.zeros(
+                (), device=values.device, dtype=torch.float32)
+            if values.ndim == 0:
+                chunked_norm_sq = values.float().square().reshape(())
+            else:
+                per_row = max(1, values.numel() // values.shape[0])
+                rows_per_chunk = max(1, (1 << 21) // per_row)
+                for start in range(0, values.shape[0], rows_per_chunk):
+                    chunk = values[start:start + rows_per_chunk]
+                    chunked_norm_sq = chunked_norm_sq + (
+                        chunk.float().square().sum())
+            norm_sq = torch.where(
+                finite, chunked_norm_sq,
+                torch.zeros((), device=values.device, dtype=torch.float32))
+            row = torch.stack([
+                finite.float(), nonzero.float(), norm_sq.reshape(())])
+        rows.setdefault(values.device, []).append(row)
+    nonzero_count = nan_tensors = 0
+    norm_sq_total = 0.0
+    for device_rows in rows.values():
+        # One stacked transfer per device (one device in the trainer).
+        for finite_flag, nonzero_flag, norm_sq in (
+                torch.stack(device_rows).cpu().tolist()):
+            nan_tensors += 0 if finite_flag else 1
+            nonzero_count += int(nonzero_flag)
+            norm_sq_total += norm_sq
+    return {"tensors": len(named), "with_grad": with_grad,
+            "nonzero_grad_tensors": nonzero_count,
+            "nan_grad_tensors": nan_tensors,
+            "grad_norm": norm_sq_total ** 0.5}
 
 
 def tpu_preflight():
