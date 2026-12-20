@@ -8,7 +8,12 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint as activation_checkpoint
 from torch.nn import functional as F
 
-from .ops_3d_lowbit import BudgetedMLP, lif_spike, ternary_ste
+from .ops_3d_lowbit import (
+    BudgetedMLP,
+    lif_spike,
+    ternary_bank_states,
+    ternary_ste,
+)
 
 
 def _zone_for_voxel(x: int, z: int, shape: tuple[int, int, int]) -> int:
@@ -424,12 +429,12 @@ class CorticalThoughtCore(nn.Module):
             pooled = x.mean(dim=1)
             scores = self.router(pooled)
             selected = torch.topk(scores, k=self.top_k, dim=-1).indices
-            selected_weights = self.bank_weights.index_select(0, selected.reshape(-1))
-            selected_weights = selected_weights.reshape(
-                batch, self.top_k, self.d_model, self.d_model
-            )
-            ternary_weights = ternary_ste(selected_weights).to(dtype=x.dtype)
-            bank_states = torch.einsum("btd,bkdo->bkto", x, ternary_weights)
+            # Copy-free bank application: index_select + ternary_ste +
+            # einsum materialized a [B, k, d, d] selected copy and retained
+            # a same-size quantized copy for backward every tick (128 MiB
+            # per tick at the 2B profile). ternary_bank_states recomputes
+            # one bank at a time from the resident parameter instead.
+            bank_states = ternary_bank_states(x, self.bank_weights, selected)
             # Differentiable routing: selected banks are weighted by their
             # renormalized router probabilities, so router parameters receive
             # real gradient from the task loss (previously top-k indices were

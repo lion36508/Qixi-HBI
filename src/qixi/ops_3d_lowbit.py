@@ -76,6 +76,127 @@ def ternary_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return _TernaryLinear.apply(x, weight)
 
 
+def _bank_ternary_values(bank: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Detached {-scale,0,+scale} values of one bank at a shared scale."""
+    symbols = torch.round(bank.detach() / scale).clamp(-1.0, 1.0)
+    return symbols * scale
+
+
+class _TernaryBankStates(torch.autograd.Function):
+    """Top-k sparse-bank states without materializing selected weights.
+
+    The thought core used to ``index_select`` the selected banks into a
+    ``[B, k, d, d]`` tensor and run ``ternary_ste`` + einsum on it. At the
+    2B profile (B=8, k=2, d=2048, BF16) that is a 128 MiB selected copy,
+    several same-size ternary intermediates, and a 128 MiB quantized copy
+    retained by the einsum for backward *per thought tick* -- 512 MiB
+    retained over the 4 static training ticks, against the 16 GB
+    single-chip TPU budget. This is the same saved-copy defect
+    :class:`_TernaryLinear` removed for BudgetedMLP weights (PR #6); the
+    bank path was missed.
+
+    Here only ``x``, a reference to the already-resident ``bank_weights``
+    parameter, and the ``[B, k]`` selection indices are saved. Forward and
+    backward loop over the (statically known) bank count, recomputing one
+    bank's ternary values at a time (8 MiB at d=2048 BF16) and routing it
+    to the slots that selected it with a static-shape mask, so no
+    host sync, data-dependent shape, or selected-weight copy appears.
+    Total arithmetic is also lower than the old path: every bank is
+    quantized/applied once instead of once per selecting slot.
+
+    Semantics match the old composition exactly: the ternary scale is the
+    mean absolute value over the selected weights *including duplicate
+    selections*, symbols are ``round(w / scale)`` clamped to {-1, 0, 1},
+    the gradient through the quantization is the identity STE, duplicate
+    selections accumulate into the same bank's gradient, and unselected
+    banks receive exactly zero gradient. Only floating-point summation
+    order differs (the scale's absolute sum is accumulated in FP32 in
+    bounded row chunks instead of a whole-tensor BF16 mean).
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        bank_weights: torch.Tensor,
+        selected: torch.Tensor,
+    ) -> torch.Tensor:
+        batch, steps, width = x.shape
+        top_k = selected.shape[1]
+        num_banks = bank_weights.shape[0]
+        # Scale over selected weights with duplicates: weight each bank's
+        # absolute sum by how many slots selected it. Absolute sums stream
+        # in bounded row chunks; no full-size abs copy of any bank.
+        counts = torch.nn.functional.one_hot(
+            selected, num_classes=num_banks
+        ).sum(dim=(0, 1)).to(dtype=torch.float32)
+        rows_per_chunk = max(1, 2_000_000 // max(1, width))
+        abs_sums = []
+        for bank_index in range(num_banks):
+            bank = bank_weights[bank_index].detach()
+            total = torch.zeros((), dtype=torch.float32, device=bank.device)
+            for start in range(0, width, rows_per_chunk):
+                chunk = bank[start:start + rows_per_chunk]
+                total = total + chunk.abs().sum(dtype=torch.float32)
+            abs_sums.append(total)
+        selected_elements = float(batch * top_k * width * width)
+        scale = (
+            (torch.stack(abs_sums) * counts).sum() / selected_elements
+        ).clamp_min(1e-8).to(dtype=bank_weights.dtype)
+        ctx.save_for_backward(x, bank_weights, selected)
+        ctx.scale = scale
+        states = torch.zeros(
+            batch, top_k, steps, width, device=x.device, dtype=x.dtype
+        )
+        for bank_index in range(num_banks):
+            quantized = _bank_ternary_values(
+                bank_weights[bank_index], scale
+            ).to(dtype=x.dtype)
+            mask = selected.eq(bank_index).to(dtype=x.dtype)
+            states = states + mask[:, :, None, None] * (x @ quantized)[:, None]
+        return states
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor):
+        x, bank_weights, selected = ctx.saved_tensors
+        num_banks = bank_weights.shape[0]
+        grad_x = (
+            torch.zeros_like(x) if ctx.needs_input_grad[0] else None
+        )
+        grad_banks = (
+            torch.zeros_like(bank_weights)
+            if ctx.needs_input_grad[1] else None
+        )
+        for bank_index in range(num_banks):
+            mask = selected.eq(bank_index).to(dtype=grad_output.dtype)
+            # Gradient routed to this bank, summed over selecting slots.
+            routed = (mask[:, :, None, None] * grad_output).sum(dim=1)
+            if grad_x is not None:
+                quantized = _bank_ternary_values(
+                    bank_weights[bank_index], ctx.scale
+                ).to(dtype=grad_output.dtype)
+                grad_x = grad_x + routed @ quantized.transpose(0, 1)
+            if grad_banks is not None:
+                # Identity STE: dL/dbank == dL/d(ternary bank), with
+                # duplicate selections accumulating via ``routed``.
+                grad_banks[bank_index] = torch.einsum(
+                    "btd,bto->do", x.to(dtype=grad_output.dtype), routed
+                ).to(dtype=bank_weights.dtype)
+        return grad_x, grad_banks, None
+
+
+def ternary_bank_states(
+    x: torch.Tensor, bank_weights: torch.Tensor, selected: torch.Tensor
+) -> torch.Tensor:
+    """``einsum("btd,bkdo->bkto", x, ternary_ste(bank_weights[selected]))``.
+
+    Copy-free equivalent: see :class:`_TernaryBankStates`. ``x`` is
+    ``[B, T, d]``, ``bank_weights`` is ``[num_banks, d, d]`` and
+    ``selected`` is ``[B, k]`` bank indices.
+    """
+    return _TernaryBankStates.apply(x, bank_weights, selected)
+
+
 class SurrogateSpike(torch.autograd.Function):
     """Hard threshold forward pass and smooth surrogate derivative backward."""
 
