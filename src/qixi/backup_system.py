@@ -69,7 +69,10 @@ def zero_episodic_buffers(state_dict: dict[str, Any]) -> dict[str, Any]:
     cleaned: dict[str, Any] = {}
     for name, value in state_dict.items():
         if name.endswith("working_slots") or name.endswith("fast_state"):
-            value = value.clone().zero_()
+            # zeros_like, not clone().zero_(): the episodic contents are
+            # discarded, so copying them first is pure waste (fast_state
+            # alone is 2048x2048) on every checkpoint save.
+            value = value.new_zeros(value.shape)
         cleaned[name] = value
     return cleaned
 
@@ -153,7 +156,11 @@ class PingPongBackup:
         digest = _sha256(tmp_ckpt)
         final_ckpt = slot_dir / CHECKPOINT_NAME
         tmp_ckpt.replace(final_ckpt)
-        if final_ckpt.stat().st_size != size or _sha256(final_ckpt) != digest:
+        # Rename cannot change bytes, so re-hashing the renamed file only
+        # re-read the whole ~4 GB checkpoint from the (Drive) hub a second
+        # time per save. The size check stays, and resolve_resume still
+        # SHA-256-verifies the pointer slot before anything loads it.
+        if final_ckpt.stat().st_size != size:
             raise IOError(f"checkpoint verify failed after rename in {slot}")
 
         sidecar = {"step": int(step), **(training_state or {})}
