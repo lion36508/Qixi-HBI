@@ -26,8 +26,7 @@ import torch
 from torch.nn import functional as F
 
 from src.qixi.actions import ACTION_NAMES
-from src.qixi.backup_system import (EmergencySaveHook, PingPongBackup,
-                                    zero_episodic_buffers)
+from src.qixi.backup_system import EmergencySaveHook, PingPongBackup
 from src.qixi.curriculum import (DEFAULT_MIX, evolutionary_episode,
                                  language_item, logic_items, validate_mix,
                                  verify_logic_item)
@@ -51,6 +50,7 @@ from src.qixi.xla_training import (
     DEFAULT_BATCH_SIZE,
     FactoredAdafactor,
     build_rotation_windows,
+    cpu_snapshot,
     export_optimizer_state,
     import_optimizer_state,
     set_active_window,
@@ -349,10 +349,36 @@ def cast_model_for_single_tpu(model: torch.nn.Module) -> None:
 def _cpu_state_dict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
     # Blueprint: episode-local working_slots/fast_state are zeroed before
     # save so raw experience never sticks to the checkpointed weights.
-    return zero_episodic_buffers({
-        name: value.detach().cpu().clone()
-        for name, value in model.state_dict().items()
-    })
+    # Each tensor is copied exactly once (cpu_snapshot); episodic buffers
+    # are allocated as CPU zeros directly, so their contents are never
+    # transferred off device just to be thrown away.
+    snapshot: dict[str, torch.Tensor] = {}
+    for name, value in model.state_dict().items():
+        if name.endswith("working_slots") or name.endswith("fast_state"):
+            snapshot[name] = torch.zeros(
+                value.shape, dtype=value.dtype, device="cpu")
+        else:
+            snapshot[name] = cpu_snapshot(value)
+    return snapshot
+
+
+def _link_or_resave(source: Path, tmp: Path, payload: Any) -> str:
+    """Place an identical copy of the just-saved checkpoint at ``tmp``.
+
+    The step file and the ping-pong slot hold byte-identical payloads in
+    the same hub directory. Serializing the ~4 GB payload a second time
+    doubles the save window in which a Colab disconnect can interrupt it,
+    so hardlink when the filesystem allows (instant, no I/O; pruning the
+    step file or replacing the slot later only drops one link). Drive
+    FUSE mounts reject hardlinks, so there we fall back to the previous
+    behaviour: serialize the in-RAM payload again.
+    """
+    try:
+        os.link(source, tmp)
+        return "link"
+    except OSError:
+        torch.save(payload, tmp)
+        return "resave"
 
 
 def _save_world_sidecar(
@@ -577,7 +603,8 @@ def _save_checkpoint(
     sqlite_path = hub / "memory_vault" / "permanent_3d.sqlite3"
     backup.save(
         step=int(step),
-        write_checkpoint=lambda tmp: torch.save(payload, tmp),
+        write_checkpoint=lambda tmp: _link_or_resave(
+            checkpoint_path, tmp, payload),
         training_state={"profile": profile, "active_window": str(active_window),
                         "format": "qixi-xla-rotating-v1"},
         prior_state={name: getattr(prior_state, name).detach().cpu().tolist()

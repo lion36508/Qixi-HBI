@@ -338,6 +338,20 @@ class FactoredAdafactor(Optimizer):
         self._apply_update_chunk(parameter.detach(), update, group)
 
 
+def cpu_snapshot(value: torch.Tensor) -> torch.Tensor:
+    """Detached CPU copy isolated from the live tensor, copied exactly once.
+
+    ``.cpu()`` on a device tensor already allocates the CPU copy, so the
+    old ``.cpu().clone()`` copied every tensor twice (peak extra RAM = the
+    largest tensor, ~75 MiB BF16 / 143 MiB FP32 at 2B scale, plus a full
+    extra pass over ~4 GB of weights per checkpoint). Only a tensor that
+    is already on CPU needs the clone: there ``.cpu()`` is a no-op view
+    sharing storage with the live weights.
+    """
+    detached = value.detach()
+    return detached.clone() if detached.device.type == "cpu" else detached.cpu()
+
+
 def export_optimizer_state(
     optimizer: FactoredAdafactor,
     named_parameters: list[tuple[str, torch.nn.Parameter]],
@@ -349,7 +363,7 @@ def export_optimizer_state(
         if not state:
             continue
         result[name] = {
-            key: value.detach().cpu().clone() if isinstance(value, torch.Tensor) else value
+            key: cpu_snapshot(value) if isinstance(value, torch.Tensor) else value
             for key, value in state.items()
         }
     return result
