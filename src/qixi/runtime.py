@@ -581,9 +581,18 @@ def encode_memory_records(
         patches_per_record, "patches_per_record", minimum=1, maximum=64
     )
     total = slots * patches_per_record
-    patches = torch.zeros((1, total, 4), dtype=torch.long, device=device)
-    frames = torch.zeros((1, total, 6), dtype=torch.float32, device=device)
-    for slot, record in enumerate(records[:slots]):
+    # Build both tensors on the host and transfer each once. The previous
+    # per-record loop created two small device tensors per record (byte
+    # patches + frame row) and slice-copied each into place: with the
+    # default 8 slots that is 16 host->device tensor creations plus 16
+    # device copy_ ops per call, and the XLA trainer calls this once per
+    # world per step (128 creations + 128 copies at batch 8), all before
+    # the forward even starts. Records are host data (SQLite rows), so
+    # nothing here needs the device until the finished static-shape
+    # tensors are handed over: exactly two transfers, values unchanged.
+    texts: list[str] = []
+    frame_rows: list[list[float]] = []
+    for record in records[:slots]:
         content = _without_external_identity(record["content"])
         if isinstance(content, dict):
             ordered = {
@@ -594,23 +603,29 @@ def encode_memory_records(
                 if key not in ordered
             )
             content = ordered
-        text = json.dumps(
+        texts.append(json.dumps(
             content, ensure_ascii=False, separators=(",", ":")
-        )
-        encoded = BytePatchPerception.encode_utf8(
-            [text], device=device, max_patches=patches_per_record
-        )
-        start = slot * patches_per_record
-        patches[0, start:start + patches_per_record] = encoded[0]
+        ))
         coords = record["coordinates"]
-        frame_row = torch.tensor([
+        frame_rows.append([
             float(coords[0]), float(coords[1]), float(coords[2]),
             float(record["confidence"]),
             min(1.0, float(record.get("distance", 0.0))),
             1.0 if record["kind"] == "rule" else 0.0,
-        ], dtype=torch.float32, device=device)
-        frames[0, start:start + patches_per_record] = frame_row
-    return patches, frames
+        ])
+    patches = torch.zeros((1, total, 4), dtype=torch.long)
+    frames = torch.zeros((1, total, 6), dtype=torch.float32)
+    if texts:
+        encoded = BytePatchPerception.encode_utf8(
+            texts, device="cpu", max_patches=patches_per_record
+        )
+        patches[0, :len(texts) * patches_per_record] = encoded.reshape(
+            len(texts) * patches_per_record, 4
+        )
+        frames[0, :len(frame_rows) * patches_per_record] = torch.tensor(
+            frame_rows, dtype=torch.float32
+        ).repeat_interleave(patches_per_record, dim=0)
+    return patches.to(device=device), frames.to(device=device)
 
 
 def appraisal_signals_from_event(
