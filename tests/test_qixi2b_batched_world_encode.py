@@ -302,5 +302,9 @@ def test_curriculum_row_overwrite_bit_identical_and_batched():
                 [payload], device=META, max_patches=8)[0]
             meta_frames[index] = 0.0
     assert counter.device_encode_creations == len(indices)
-    # Slice copy_ for the patches plus one for the frames zero-fill.
-    assert counter.counts["aten.copy_.default"] == 2 * len(indices)
+    # One slice write per row for the patches plus one for the frames
+    # zero-fill (copy_ on older torch, fill_.Scalar on newer).
+    slice_writes = (counter.counts["aten.copy_.default"]
+                    + counter.counts["aten.fill_.Scalar"])
+    assert slice_writes == 2 * len(indices), counter.counts
+    assert counter.counts["aten.copy_.default"] >= len(indices)
