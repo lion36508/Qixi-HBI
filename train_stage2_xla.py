@@ -54,13 +54,14 @@ from src.qixi.xla_training import (
     export_optimizer_state,
     import_optimizer_state,
     set_active_window,
-    stack_static,
     training_objective,
+)
+from src.qixi.runtime import (
+    encode_agent_observations,
+    encode_memory_records_batch,
 )
 from train_stage2 import (
     apply_causal_memory_shield,
-    encode_memory_records,
-    encode_observation,
     transition_reward,
 )
 
@@ -275,6 +276,33 @@ def _curriculum_row(domain: str, seed: int) -> dict[str, Any]:
                 "partner_delta": partner_delta, "actual_ok": 0.0,
                 "appraisal": appraisal}
     raise ValueError(f"not a curriculum-byte domain: {domain!r}")
+
+
+def _overwrite_curriculum_rows(
+    patches: torch.Tensor,
+    frames: torch.Tensor,
+    indices: list[int],
+    payloads: list[bytes],
+    device: torch.device,
+) -> None:
+    """Overwrite curriculum rows' patches (payload bytes) and zero frames.
+
+    Bit-identical to the per-row loop (``patches[i] = encode_bytes(
+    [payload], device=device, max_patches=8)[0]; frames[i] = 0.0``),
+    but the payloads are host bytes: one host ``encode_bytes`` for all
+    rows, one transfer, one ``index_copy_`` and one ``index_fill_``
+    sharing a single index tensor, instead of a small host->device
+    tensor creation plus a device slice copy per row, twice per step
+    (prompts, then answers).
+    """
+    if not indices:
+        return
+    encoded = BytePatchPerception.encode_bytes(
+        payloads, device="cpu", max_patches=8
+    ).to(device=device)
+    rows = torch.tensor(indices, dtype=torch.long, device=device)
+    patches.index_copy_(0, rows, encoded)
+    frames.index_fill_(0, rows, 0.0)
 
 
 def _window_grad_report(named_parameters) -> dict[str, Any]:
@@ -962,22 +990,22 @@ def run(args: argparse.Namespace, device_kind: str = "tpu") -> int:
                 optimizer, active_named_parameters,
                 window_states.get(active_window_name))
 
+            # Batched host-build + one transfer per tensor: len(worlds)
+            # == batch_size is enforced at startup/resume, so the
+            # [batch,...] results replace the per-world encode loops
+            # plus stack_static cats bit-identically (stack_static only
+            # ever cat'ed exactly batch_size [1,...] items, no padding).
             observations = [world.observe() for world in worlds]
-            encoded = [encode_observation(obs, device) for obs in observations]
-            patches = stack_static([item[0] for item in encoded], batch_size)
-            frames = stack_static([item[1] for item in encoded], batch_size)
+            patches, frames = encode_agent_observations(
+                observations, device=device, max_patches=8)
             records_per_world = [[
                 *brain.permanent_store.query_3d_neighborhood(
                     tuple(world.position), radius=3.5, top_k=8, kind="rule"),
                 *brain.permanent_store.query_3d_neighborhood(
                     tuple(world.position), radius=3.5, top_k=8, kind="fact"),
             ] for world in worlds]
-            encoded_memory = [encode_memory_records(records, device)
-                              for records in records_per_world]
-            memory_patches = stack_static(
-                [item[0] for item in encoded_memory], batch_size)
-            memory_frames = stack_static(
-                [item[1] for item in encoded_memory], batch_size)
+            memory_patches, memory_frames = encode_memory_records_batch(
+                records_per_world, device=device)
             # Blueprint curriculum: non-physics rows carry verifiable
             # logic/evolutionary/language bytes through the SAME forward
             # and objective; physics rows keep their voxel transition.
@@ -990,9 +1018,9 @@ def run(args: argparse.Namespace, device_kind: str = "tpu") -> int:
                 row = _curriculum_row(
                     domain, args.episode_seed * 1000003 + step * 131 + index)
                 curriculum_rows[index] = row
-                patches[index] = BytePatchPerception.encode_bytes(
-                    [row["prompt"]], device=device, max_patches=8)[0]
-                frames[index] = 0.0
+            _overwrite_curriculum_rows(
+                patches, frames, list(curriculum_rows),
+                [row["prompt"] for row in curriculum_rows.values()], device)
 
             # Policy sampling is read-only, same static shapes as training.
             with static_policy_mode(model), torch.no_grad():
@@ -1075,14 +1103,13 @@ def run(args: argparse.Namespace, device_kind: str = "tpu") -> int:
                         mz=-0.8,
                     )
 
-            next_encoded = [encode_observation(world.observe(), device)
-                            for world in worlds]
-            next_patches = stack_static([i[0] for i in next_encoded], batch_size)
-            next_frames = stack_static([i[1] for i in next_encoded], batch_size)
+            next_patches, next_frames = encode_agent_observations(
+                [world.observe() for world in worlds],
+                device=device, max_patches=8)
+            _overwrite_curriculum_rows(
+                next_patches, next_frames, list(curriculum_rows),
+                [row["answer"] for row in curriculum_rows.values()], device)
             for index, row in curriculum_rows.items():
-                next_patches[index] = BytePatchPerception.encode_bytes(
-                    [row["answer"]], device=device, max_patches=8)[0]
-                next_frames[index] = 0.0
                 rewards[index] = float(row["reward"])
                 appraisals[index] = dict(row["appraisal"])
                 partner_deltas[index] = float(row["partner_delta"])

@@ -500,6 +500,21 @@ def _world_reference_frames(visible: dict[str, Any], max_patches: int) -> torch.
     return torch.tensor([rows], dtype=torch.float32)
 
 
+def _validate_max_patches(max_patches: int) -> None:
+    if isinstance(max_patches, bool) or not isinstance(max_patches, int):
+        raise ValueError("max_patches must be an integer in [8,64]")
+    if not 8 <= max_patches <= 64:
+        raise ValueError("max_patches must be an integer in [8,64]")
+
+
+def _agent_observation_host_parts(
+    observation: dict[str, Any],
+) -> tuple[bytes, dict[str, Any]]:
+    """Sanitized sensor payload + public view for one observation (host)."""
+    visible = _public_observation_view(observation)
+    return _world_sensor_bytes(visible), visible
+
+
 def encode_agent_observation(
     observation: dict[str, Any],
     *,
@@ -512,16 +527,55 @@ def encode_agent_observation(
     object-feature, goal and outcome fields. Additional patches are reserved for
     future sensor modalities and are zero-padded.
     """
-    if isinstance(max_patches, bool) or not isinstance(max_patches, int):
-        raise ValueError("max_patches must be an integer in [8,64]")
-    if not 8 <= max_patches <= 64:
-        raise ValueError("max_patches must be an integer in [8,64]")
-    visible = _public_observation_view(observation)
-    payload = _world_sensor_bytes(visible)
+    _validate_max_patches(max_patches)
+    payload, visible = _agent_observation_host_parts(observation)
     patches = BytePatchPerception.encode_bytes(
         [payload], device=device, max_patches=max_patches
     )
     frames = _world_reference_frames(visible, max_patches).to(device=device)
+    assert_finite_no_sync(
+        frames, "encoded world reference frames must be finite"
+    )
+    return patches, frames
+
+
+def encode_agent_observations(
+    observations: list[dict[str, Any]],
+    *,
+    device: torch.device,
+    max_patches: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Batched ``encode_agent_observation``: [B,T,4] patches, [B,T,6] frames.
+
+    Values are bit-identical to encoding each observation on its own and
+    stacking the [1,...] results, but the payloads and reference frames
+    are host data (world ``observe()`` dicts), so both tensors are built
+    on the host and transferred exactly once each. The per-world loop
+    paid two small host->device creations per world (byte patches via
+    ``encode_bytes(device=...)`` plus the frames ``.to(device)``) and a
+    device ``cat``; the XLA trainer ran that loop twice per step
+    (current + next observations), 32 small creations + 4 device cats
+    per step at batch 8 before the forward even starts. Validation runs
+    in the same order with the same errors as the single encoder:
+    ``max_patches`` first, then each observation in list order.
+    """
+    _validate_max_patches(max_patches)
+    payloads: list[bytes] = []
+    frame_rows: list[torch.Tensor] = []
+    for observation in observations:
+        payload, visible = _agent_observation_host_parts(observation)
+        payloads.append(payload)
+        frame_rows.append(_world_reference_frames(visible, max_patches))
+    if payloads:
+        patches = BytePatchPerception.encode_bytes(
+            payloads, device="cpu", max_patches=max_patches
+        )
+        frames = torch.cat(frame_rows, dim=0)
+    else:
+        patches = torch.zeros((0, max_patches, 4), dtype=torch.long)
+        frames = torch.zeros((0, max_patches, 6), dtype=torch.float32)
+    patches = patches.to(device=device)
+    frames = frames.to(device=device)
     assert_finite_no_sync(
         frames, "encoded world reference frames must be finite"
     )
@@ -580,6 +634,14 @@ def encode_memory_records(
     patches_per_record = _bounded_integer(
         patches_per_record, "patches_per_record", minimum=1, maximum=64
     )
+    patches, frames = _memory_records_host(records, slots, patches_per_record)
+    return patches.to(device=device), frames.to(device=device)
+
+
+def _memory_records_host(
+    records: list[dict[str, Any]], slots: int, patches_per_record: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Host-built [1,total,4]/[1,total,6] memory encoding (validated sizes)."""
     total = slots * patches_per_record
     # Build both tensors on the host and transfer each once. The previous
     # per-record loop created two small device tensors per record (byte
@@ -625,6 +687,42 @@ def encode_memory_records(
         frames[0, :len(frame_rows) * patches_per_record] = torch.tensor(
             frame_rows, dtype=torch.float32
         ).repeat_interleave(patches_per_record, dim=0)
+    return patches, frames
+
+
+def encode_memory_records_batch(
+    records_per_world: list[list[dict[str, Any]]],
+    *,
+    device: torch.device,
+    slots: int = MEMORY_SLOTS,
+    patches_per_record: int = MEMORY_PATCHES_PER_RECORD,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Batched ``encode_memory_records``: [B,total,4] patches, [B,total,6] frames.
+
+    Values are bit-identical to encoding each world's records on its own
+    and stacking the [1,...] results, but every world's tensors are
+    host-built and stacked on the host, then transferred exactly once
+    each. The per-world loop paid two small host->device transfers per
+    world plus a device ``cat`` (16 transfers + 2 cats per step at
+    batch 8 in the XLA trainer). ``slots``/``patches_per_record``
+    validation and per-record errors match the single encoder, in the
+    same order (sizes first, then worlds in list order).
+    """
+    slots = _bounded_integer(slots, "slots", minimum=1, maximum=64)
+    patches_per_record = _bounded_integer(
+        patches_per_record, "patches_per_record", minimum=1, maximum=64
+    )
+    if not records_per_world:
+        total = slots * patches_per_record
+        patches = torch.zeros((0, total, 4), dtype=torch.long)
+        frames = torch.zeros((0, total, 6), dtype=torch.float32)
+    else:
+        built = [
+            _memory_records_host(records, slots, patches_per_record)
+            for records in records_per_world
+        ]
+        patches = torch.cat([item[0] for item in built], dim=0)
+        frames = torch.cat([item[1] for item in built], dim=0)
     return patches.to(device=device), frames.to(device=device)
 
 
