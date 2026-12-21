@@ -213,6 +213,10 @@ class CorticalThoughtCore(nn.Module):
             raise ValueError("gradient_checkpointing must be a boolean")
         self.gradient_checkpointing = gradient_checkpointing
         self.static_training = False
+        # Spike-fraction history for exact sync-free reconstruction (see
+        # forward); plain attribute, not a buffer, like the per-stage
+        # ``last_spike_fraction`` values it replaces reading.
+        self._spike_history = None
         self.train_ticks = 4
         self.cortex_shape = tuple(map(int, cortex_shape))
         self.cortex_channels = int(cortex_channels)
@@ -294,17 +298,85 @@ class CorticalThoughtCore(nn.Module):
         # Cortical depth is calibrated independently from recurrent thought
         # ticks. Every sample may use the full stack until confidence criteria
         # stop it; the reflex/tick controller separately budgets inner ticks.
+        #
+        # Sync-free dynamic unroll: the stage budget is the constant full
+        # stack, so the old ``global_stage_limit.item()`` always read back
+        # ``self.stages`` -- one pointless host sync (plus a pointless
+        # all-reduce) per forward. Worse, the dynamic path evaluated
+        # ``bool(all_halted)`` after every cortical stage and
+        # ``bool(all_finished)`` after every thought tick to break early:
+        # up to 24 + 16 = 40 host syncs per inference forward at the 2B
+        # profile, each draining the TPU async queue and fragmenting the
+        # XLA graph, even when nothing halted and no compute was saved.
+        # The loops now always run their host-known bounds (all stages;
+        # ticks up to the one tick-budget sync below) and the existing
+        # device-side masks (``stage_active`` / ``active``) discard the
+        # work of halted samples exactly as the break did: once every
+        # sample has halted, ``x``, ``cortical_stages_used``,
+        # ``cortical_halted``, ``halted_at`` and the recomputed
+        # scores/certainty/selection are provably unchanged by further
+        # masked iterations, including gradients (the ``where`` mask
+        # zeroes the discarded branch). Loop counts are uniform across
+        # distributed ranks without per-iteration collectives. The honest
+        # trade-off: an easy input that would have broken out early now
+        # pays the masked stages/ticks' compute instead of the syncs;
+        # ``stage_gates`` is therefore always the static [B, stages]
+        # shape (executed prefix identical, halted tail exactly zero),
+        # matching static-training mode. Static training is untouched.
         stage_budget = torch.full(
             (batch,), self.stages, dtype=torch.long, device=x.device
         )
-        global_stage_limit = stage_budget.max().clone()
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            torch.distributed.all_reduce(
-                global_stage_limit, op=torch.distributed.ReduceOp.MAX
+        max_stage_runs = self.stages
+
+        # Capture the pre-forward spike fractions so the reported mean
+        # keeps its exact old value without a sync: the old code averaged
+        # fresh values for stages that ran with stale values left by the
+        # previous forward for stages the early break never reached
+        # (excluding never-run stages). ``_spike_history`` carries the
+        # previous forward's executed-stage count as a device tensor, so
+        # the effective stale value/presence per stage is reconstructed
+        # device-side below.
+        if self._spike_history is None:
+            stale_spikes = [
+                getattr(stage, "last_spike_fraction", None)
+                for stage in self.voxel_stages
+            ]
+            stale_present = torch.tensor(
+                [isinstance(value, torch.Tensor) for value in stale_spikes],
+                dtype=torch.bool, device=x.device,
             )
-        max_stage_runs = (
-            self.stages if self.static_training
-            else int(global_stage_limit.item())
+            stale_spikes = [
+                value.detach().to(device=x.device, dtype=torch.float32)
+                if isinstance(value, torch.Tensor)
+                else torch.zeros((), dtype=torch.float32, device=x.device)
+                for value in stale_spikes
+            ]
+        else:
+            prev_executed, prev_fresh, prev_stale, prev_present = (
+                self._spike_history
+            )
+            prev_ran = torch.arange(
+                self.stages, device=x.device
+            ) < prev_executed.to(device=x.device)
+            stale_present = prev_ran | prev_present.to(device=x.device)
+            stale_spikes = [
+                torch.where(
+                    prev_ran[index],
+                    prev_fresh[index].to(
+                        device=x.device, dtype=torch.float32),
+                    prev_stale[index].to(
+                        device=x.device, dtype=torch.float32),
+                )
+                for index in range(self.stages)
+            ]
+        fresh_spikes: list[torch.Tensor] = []
+        # First stage index at which every sample had halted, + 1: the
+        # old break's executed-stage count, tracked on device.
+        executed_stages = torch.full(
+            (), self.stages, dtype=torch.long, device=x.device
+        )
+        executed_recorded = torch.zeros(
+            (), dtype=torch.bool, device=x.device
         )
 
         cortical_halted = torch.zeros(batch, dtype=torch.bool, device=x.device)
@@ -336,6 +408,7 @@ class CorticalThoughtCore(nn.Module):
             else:
                 stage_x = voxel_stage(x, stage_memory)
                 stage_x = self.refiner.forward_stage(index, stage_x)
+            fresh_spikes.append(voxel_stage.last_spike_fraction)
 
             previous_scores = self.router(previous_x.mean(dim=1))
             previous_probs = torch.softmax(
@@ -397,21 +470,18 @@ class CorticalThoughtCore(nn.Module):
                     stage_active & stage_certainty.detach().ge(self.certainty_target)
                 )
 
-            if not (self.static_training):
-                local_done = bool(
-                    (cortical_halted | ((index + 1) >= stage_budget)).all()
+            if not self.static_training:
+                # Record where the old early break would have stopped,
+                # without evaluating it on the host.
+                all_done = (
+                    cortical_halted | ((index + 1) >= stage_budget)
+                ).all()
+                executed_stages = torch.where(
+                    executed_recorded | ~all_done,
+                    executed_stages,
+                    torch.full_like(executed_stages, index + 1),
                 )
-                all_ranks_done = local_done
-                if torch.distributed.is_available() and torch.distributed.is_initialized():
-                    done_flag = torch.tensor(
-                        int(local_done), dtype=torch.int32, device=x.device
-                    )
-                    torch.distributed.all_reduce(
-                        done_flag, op=torch.distributed.ReduceOp.MIN
-                    )
-                    all_ranks_done = bool(done_flag.item())
-                if all_ranks_done:
-                    break
+                executed_recorded = executed_recorded | all_done
 
         halted_at = torch.zeros(batch, dtype=torch.long, device=x.device)
         selected = torch.zeros((batch, self.top_k), dtype=torch.long, device=x.device)
@@ -481,22 +551,6 @@ class CorticalThoughtCore(nn.Module):
                     newly_halted, torch.full_like(halted_at, tick + 1), halted_at
                 )
 
-            if not (self.static_training):
-                locally_finished = bool(
-                    (halted_at.gt(0) | ((tick + 1) >= budget_ticks)).all()
-                )
-                all_ranks_finished = locally_finished
-                if torch.distributed.is_available() and torch.distributed.is_initialized():
-                    finished_flag = torch.tensor(
-                        int(locally_finished), dtype=torch.int32, device=x.device
-                    )
-                    torch.distributed.all_reduce(
-                        finished_flag, op=torch.distributed.ReduceOp.MIN
-                    )
-                    all_ranks_finished = bool(finished_flag.item())
-                if all_ranks_finished:
-                    break
-
         thought_ticks = (
             budget_ticks if self.static_training
             else torch.where(halted_at.gt(0), halted_at, budget_ticks)
@@ -509,17 +563,31 @@ class CorticalThoughtCore(nn.Module):
         router_aux_loss = self.sparse_banks * (
             final_probs.mean(dim=0).square().sum()
         )
-        spike_fractions = [
-            getattr(stage, "last_spike_fraction", None)
-            for stage in self.voxel_stages[:max_stage_runs]
-        ]
-        spike_fractions = [
-            value.to(device=x.device, dtype=torch.float32)
-            for value in spike_fractions if isinstance(value, torch.Tensor)
-        ]
-        active_spike_fraction = (
-            torch.stack(spike_fractions).mean()
-            if spike_fractions else torch.zeros((), device=x.device, dtype=torch.float32)
+        # Exact old spike mean, reconstructed device-side: fresh values
+        # for the stages the old break would have executed, stale values
+        # (where present) for the rest. In static mode every stage ran,
+        # so executed_stages stays at the full stack and this is the
+        # plain fresh mean, as before.
+        ran_stages = torch.arange(
+            self.stages, device=x.device
+        ) < executed_stages
+        spike_values = torch.where(
+            ran_stages,
+            torch.stack([
+                value.to(device=x.device, dtype=torch.float32)
+                for value in fresh_spikes
+            ]),
+            torch.stack(stale_spikes),
+        )
+        spike_count = executed_stages + (
+            stale_present & ~ran_stages
+        ).sum()
+        active_spike_fraction = torch.where(
+            ran_stages | stale_present, spike_values,
+            torch.zeros_like(spike_values),
+        ).sum() / spike_count.clamp_min(1).to(dtype=torch.float32)
+        self._spike_history = (
+            executed_stages, fresh_spikes, stale_spikes, stale_present,
         )
         return {
             "thought": x,
