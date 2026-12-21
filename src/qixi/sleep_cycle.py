@@ -257,6 +257,68 @@ class SurpriseReplayBuffer:
         return ranked[:int(batch_size)]
 
 
+_REPLAY_TENSOR_FIELDS = (
+    "patches", "frames", "next_patches", "next_frames",
+    "memory_patches", "memory_frames",
+)
+_APPRAISAL_KEYS = (
+    "harm_signal", "prosocial_signal", "success_signal",
+    "obstruction_signal",
+)
+
+
+def _idle_input_tensors(items, batch_size: int, device):
+    """Idle-replay inputs: one transfer per tensor, not per item/signal.
+
+    Measured on the old construction (meta device, batch 8): 58
+    host->device creations/transfers per idle_deliberation call -- each
+    of the six replay tensor fields moved every item separately before
+    the on-device cat (6 x 8), the four appraisal signals were built
+    with torch.tensor(..., device=device), and forward() rebuilt the
+    action / partner_delta / actual_ok tensors on both the training
+    and the re-measure pass (3 x 2). Replay transitions are host (CPU)
+    tensors, so each field is cat'ed on its own device first and
+    transferred once; the six float signals stack into one host
+    float32 tensor transferred once (contiguous row views go to the
+    model); the long actions are the eighth and last transfer. The
+    same tensors serve both forwards, exactly as the batched replay
+    fields already did -- nothing downstream mutates them in place.
+    Values, dtypes and [B,...] / [B] shapes are bit-identical to the
+    per-item construction, and stack_static's count/shape validation
+    (and its error messages) is preserved. Items stored across mixed
+    devices keep the old per-item move for that field.
+    """
+    if len(items) != int(batch_size):
+        raise ValueError(
+            f"static batch requires exactly {batch_size} items, "
+            f"got {len(items)}")
+    batch = {}
+    for field in _REPLAY_TENSOR_FIELDS:
+        tensors = [getattr(item, field) for item in items]
+        shapes = {tuple(tensor.shape) for tensor in tensors}
+        if len(shapes) != 1 or next(iter(shapes))[0] != 1:
+            raise ValueError(
+                f"batch items must share one [1,...] shape, got {shapes}")
+        if len({tensor.device for tensor in tensors}) == 1:
+            batch[field] = torch.cat(tensors, dim=0).to(device)
+        else:
+            batch[field] = torch.cat(
+                [tensor.to(device) for tensor in tensors], dim=0)
+    floats = torch.tensor(
+        [[float(item.appraisal[key]) for item in items]
+         for key in _APPRAISAL_KEYS]
+        + [[float(item.partner_delta) for item in items],
+           [float(item.actual_ok) for item in items]],
+        dtype=torch.float32,
+    ).to(device=device)
+    actions = torch.tensor(
+        [item.action for item in items], dtype=torch.long).to(device=device)
+    signals = {key: floats[row] for row, key in enumerate(_APPRAISAL_KEYS)}
+    signals["partner_delta"] = floats[len(_APPRAISAL_KEYS)]
+    signals["actual_ok"] = floats[len(_APPRAISAL_KEYS) + 1]
+    return batch, actions, signals
+
+
 def idle_deliberation(model, optimizer, buffer: SurpriseReplayBuffer, *,
                       batch_size: int, prior_state, affect_state,
                       fisher: FisherConsolidator | None = None,
@@ -271,46 +333,26 @@ def idle_deliberation(model, optimizer, buffer: SurpriseReplayBuffer, *,
     unshielded action probabilities (the causal shield applied at wake
     time to the then-current records; it is not stored per transition).
     """
-    from .xla_training import stack_static, training_objective
+    from .xla_training import training_objective
 
     if len(buffer) < int(batch_size):
         return {"ran": False, "reason": "insufficient_replay_transitions",
                 "buffered": len(buffer)}
     items = buffer.top(batch_size)
     device = affect_state.device
-
-    def stack(field):
-        return stack_static(
-            [getattr(item, field).to(device) for item in items], batch_size)
-
-    batch = {
-        "patches": stack("patches"), "frames": stack("frames"),
-        "next_patches": stack("next_patches"),
-        "next_frames": stack("next_frames"),
-        "memory_patches": stack("memory_patches"),
-        "memory_frames": stack("memory_frames"),
-    }
-    appraisal = {
-        key: torch.tensor([float(item.appraisal[key]) for item in items],
-                          device=device)
-        for key in ("harm_signal", "prosocial_signal",
-                    "success_signal", "obstruction_signal")
-    }
+    # Built once, reused by both forwards: 8 transfers total at any
+    # batch size (see _idle_input_tensors), not 58 at batch 8.
+    batch, actions, signals = _idle_input_tensors(items, batch_size, device)
 
     def forward(update_prior_state: bool):
         return model(
-            batch["patches"], batch["frames"],
-            torch.tensor([item.action for item in items], device=device),
+            batch["patches"], batch["frames"], actions,
             batch["next_patches"], batch["next_frames"],
             external_memory_byte_patches=batch["memory_patches"],
             external_memory_frames=batch["memory_frames"],
             previous_affect=affect_state, affect_dt=1.0, rollout_horizon=0,
             prior_state=prior_state, update_prior_state=update_prior_state,
-            partner_delta=torch.tensor(
-                [item.partner_delta for item in items], device=device),
-            actual_ok=torch.tensor(
-                [item.actual_ok for item in items], device=device),
-            **appraisal,
+            **signals,
         )
 
     was_training = model.training
