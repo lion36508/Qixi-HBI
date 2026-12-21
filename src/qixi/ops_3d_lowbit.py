@@ -154,8 +154,13 @@ class _TernaryBankStates(torch.autograd.Function):
         # Scale over selected weights with duplicates: weight each bank's
         # absolute sum by how many slots selected it. Absolute sums stream
         # in bounded row chunks; no full-size abs copy of any bank.
-        counts = torch.nn.functional.one_hot(
-            selected, num_classes=num_banks
+        # Equality broadcast instead of F.one_hot: identical integer
+        # counts, static [B, k, banks] shape, and no one_hot kernel --
+        # whose CPU implementation reads back host values (two
+        # aten::item syncs per thought tick in the profiler) and whose
+        # XLA lowering is not needed for a [B, k] index tensor.
+        counts = selected.unsqueeze(-1).eq(
+            torch.arange(num_banks, device=selected.device)
         ).sum(dim=(0, 1)).to(dtype=torch.float32)
         rows_per_chunk = max(1, 2_000_000 // max(1, width))
         abs_sums = []
