@@ -305,6 +305,70 @@ def _overwrite_curriculum_rows(
     frames.index_fill_(0, rows, 0.0)
 
 
+# Canonical appraisal order: world rows and curriculum rows
+# (``dict(row["appraisal"])``) both carry exactly these keys, but the
+# helper reads by name so dict insertion order can never permute rows.
+_APPRAISAL_KEYS = (
+    "harm_signal", "prosocial_signal", "success_signal",
+    "obstruction_signal",
+)
+
+
+def _step_input_tensors(
+    selected_actions: list[int],
+    appraisals: list[dict[str, float]],
+    partner_deltas: list[float],
+    actual_oks: list[float],
+    device: torch.device,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Training-step host inputs: one transfer per dtype, not seven.
+
+    All seven per-step values (sampled actions, four appraisal signals,
+    partner trust delta, verified-outcome flag) are host data, yet the
+    old step built each with its own ``torch.tensor(..., device=device)``
+    -- seven small host->device creations before every training forward
+    on TPU/CUDA, after the observation/memory/curriculum encodes were
+    already batched to one transfer per tensor. The six float rows are
+    stacked into one host float32 tensor and transferred once; the model
+    receives contiguous row views of it (same keys, [B] shapes, float32
+    dtype and bit-identical values as the per-tensor construction --
+    nothing downstream mutates these signals in place). The long action
+    ids are the second and only other transfer.
+
+    Lengths and appraisal keys are validated explicitly: the old code
+    let a mismatched length fail obscurely inside the model (or, for a
+    key missing from ``appraisals[0]``, silently drop that signal).
+    """
+    batch = len(selected_actions)
+    lengths = {
+        "selected_actions": batch,
+        "appraisals": len(appraisals),
+        "partner_deltas": len(partner_deltas),
+        "actual_oks": len(actual_oks),
+    }
+    if batch == 0 or len(set(lengths.values())) != 1:
+        raise ValueError(
+            f"step inputs must share one non-zero batch length: {lengths}")
+    for index, appraisal in enumerate(appraisals):
+        if set(appraisal) != set(_APPRAISAL_KEYS):
+            raise ValueError(
+                f"appraisals[{index}] keys {sorted(appraisal)} != "
+                f"{sorted(_APPRAISAL_KEYS)}")
+    floats = torch.tensor(
+        [[float(appraisal[key]) for appraisal in appraisals]
+         for key in _APPRAISAL_KEYS]
+        + [list(partner_deltas), list(actual_oks)],
+        dtype=torch.float32,
+    ).to(device=device)
+    actions = torch.tensor(
+        selected_actions, dtype=torch.long).to(device=device)
+    signals = {
+        key: floats[row] for row, key in enumerate(_APPRAISAL_KEYS)}
+    signals["partner_delta"] = floats[len(_APPRAISAL_KEYS)]
+    signals["actual_ok"] = floats[len(_APPRAISAL_KEYS) + 1]
+    return actions, signals
+
+
 def _window_grad_report(named_parameters) -> dict[str, Any]:
     """Nonzero/NaN gradient evidence for the active rotation window.
 
@@ -1118,22 +1182,18 @@ def run(args: argparse.Namespace, device_kind: str = "tpu") -> int:
                                  "curriculum_domain": row["domain"],
                                  "curriculum_kind": row["kind"],
                                  "success": bool(row["verified"])}
-            appraisal_tensors = {
-                key: torch.tensor([item[key] for item in appraisals], device=device)
-                for key in appraisals[0]
-            }
+            action_tensor, step_signals = _step_input_tensors(
+                selected_actions, appraisals, partner_deltas, actual_oks,
+                device)
             optimizer.zero_grad(set_to_none=True)
             outputs = model(
-                patches, frames,
-                torch.tensor(selected_actions, dtype=torch.long, device=device),
+                patches, frames, action_tensor,
                 next_patches, next_frames,
                 external_memory_byte_patches=memory_patches,
                 external_memory_frames=memory_frames,
                 previous_affect=affect_state, affect_dt=1.0, rollout_horizon=0,
                 prior_state=prior_state, update_prior_state=True,
-                partner_delta=torch.tensor(partner_deltas, device=device),
-                actual_ok=torch.tensor(actual_oks, device=device),
-                **appraisal_tensors,
+                **step_signals,
             )
             if outputs["jepa_loss"] is None:
                 raise RuntimeError("TorchTPU world training needs a next-state JEPA target")
