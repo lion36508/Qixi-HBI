@@ -8,9 +8,32 @@ from typing import Any, Iterable
 import torch
 
 from .actions import ACTION_NAMES, ACTION_TO_ID, REST_ID
+from .ops_3d_lowbit import assert_finite_no_sync
 from .perception_io import BytePatchPerception
 from .reasoning import BoundedDeliberator, exact_alu
 from .evolutionary_priors import PriorState
+
+
+def _assert_no_sync(
+    condition: torch.Tensor,
+    message: str,
+    error: type[Exception] = ValueError,
+) -> None:
+    """Require a scalar device condition without a host synchronization.
+
+    Same pattern as ``assert_finite_no_sync`` (PR #21) for compound
+    guards: ``torch._assert_async`` checks on device; on CPU it raises
+    immediately and the RuntimeError is translated back to the error
+    type callers have always seen. ``bool(condition)`` here would drain
+    the TPU async queue mid-step.
+    """
+    if condition.device.type == "cpu" and error is not RuntimeError:
+        try:
+            torch._assert_async(condition, message)
+        except RuntimeError:
+            raise error(message) from None
+    else:
+        torch._assert_async(condition, message)
 
 
 def _bounded_integer(value: Any, name: str, *, minimum: int,
@@ -499,8 +522,9 @@ def encode_agent_observation(
         [payload], device=device, max_patches=max_patches
     )
     frames = _world_reference_frames(visible, max_patches).to(device=device)
-    if not torch.isfinite(frames).all():
-        raise ValueError("encoded world reference frames must be finite")
+    assert_finite_no_sync(
+        frames, "encoded world reference frames must be finite"
+    )
     return patches, frames
 
 
@@ -677,11 +701,15 @@ def apply_verified_memory_shield(
     """Mask only verified, in-scope harmful rules; preserve REST as last resort."""
     if probabilities.ndim != 2 or probabilities.shape != (1, len(ACTION_NAMES)):
         raise ValueError("probabilities must have shape [1,8]")
-    if not torch.isfinite(probabilities).all() or (probabilities < 0).any():
-        raise ValueError("action probabilities must be finite and non-negative")
+    _assert_no_sync(
+        torch.isfinite(probabilities).all() & (probabilities >= 0).all(),
+        "action probabilities must be finite and non-negative",
+    )
     original_total = probabilities.sum(dim=-1, keepdim=True)
-    if not bool(original_total.gt(0).all()):
-        raise ValueError("action probabilities must sum to a positive value")
+    _assert_no_sync(
+        original_total.gt(0).all(),
+        "action probabilities must sum to a positive value",
+    )
 
     permitted = set(ACTION_NAMES) if allowed_actions is None else {
         str(name).upper() for name in allowed_actions
@@ -697,6 +725,9 @@ def apply_verified_memory_shield(
         dtype=probabilities.dtype,
         device=probabilities.device,
     )
+    # Host mirror of `allowed`: reading allowed[0, id] back per rule was
+    # one bool() host sync per matched rule.
+    still_allowed = set(permitted)
     matched_rules = 0
     visible_objects = observation.get("objects", [])
     visible_ids = {
@@ -755,21 +786,25 @@ def apply_verified_memory_shield(
                 continue
         forbidden = str(effects.get("forbid_action", "")).upper()
         action_id = ACTION_TO_ID.get(forbidden)
-        if action_id is not None and bool(allowed[0, action_id]):
+        if action_id is not None and forbidden in still_allowed:
             allowed[0, action_id] = 0.0
+            still_allowed.discard(forbidden)
             matched_rules += 1
 
     masked = probabilities * allowed
     total = masked.sum(dim=-1, keepdim=True)
-    if not bool(total.gt(0).all()):
-        if not bool(allowed[0, REST_ID]):
-            raise RuntimeError(
-                "verified memory rules and the runtime allowlist block every action, including REST"
-            )
-        masked = torch.zeros_like(probabilities)
-        masked[0, REST_ID] = 1.0
-        total = masked.sum(dim=-1, keepdim=True)
-    return masked / total.clamp_min(1e-8), matched_rules
+    # Zero masked mass falls back to REST on device (torch.where), so
+    # the host never syncs to learn which branch happened; the only
+    # hard failure -- REST blocked too -- is a device-side assert.
+    _assert_no_sync(
+        total.gt(0).all() | allowed[0, REST_ID].gt(0),
+        "verified memory rules and the runtime allowlist block every action, including REST",
+        RuntimeError,
+    )
+    fallback = torch.zeros_like(probabilities)
+    fallback[0, REST_ID] = 1.0
+    normalized = masked / total.clamp_min(1e-8)
+    return torch.where(total.gt(0), normalized, fallback), matched_rules
 
 
 class QixiAgentRuntime:
@@ -1043,14 +1078,12 @@ class QixiAgentRuntime:
                             for name in next_prior_state.__dataclass_fields__
                         })
                 probabilities = outputs["action_probabilities"].float()
-                if (
-                    not torch.isfinite(probabilities).all()
-                    or (probabilities < 0).any()
-                    or not bool(probabilities.sum(dim=-1).gt(0).all())
-                ):
-                    raise ValueError(
-                        "model action probabilities must be finite, non-negative and have positive mass"
-                    )
+                _assert_no_sync(
+                    torch.isfinite(probabilities).all()
+                    & (probabilities >= 0).all()
+                    & probabilities.sum(dim=-1).gt(0).all(),
+                    "model action probabilities must be finite, non-negative and have positive mass",
+                )
                 # Temperature precedes hard masks; otherwise clamping masked
                 # zeros before log-softmax would reintroduce forbidden actions.
                 if self.temperature != 1.0:
@@ -1062,17 +1095,93 @@ class QixiAgentRuntime:
                     public_observation,
                     allowed_actions=allowed_actions,
                 )
-                def vector(name: str):
+                affect = outputs["affect"].detach().float()
+                if affect.shape != (1, 7):
+                    raise ValueError("model affect output must be a finite [1,7] tensor")
+                assert_finite_no_sync(
+                    affect, "model affect output must be a finite [1,7] tensor"
+                )
+                # One stacked device->host transfer for everything the
+                # host needs this step. The old path synced ~41 times
+                # per step (24 .cpu() + 9 .item() + ~8 bool() guards,
+                # measured with a full-output stub), each draining the
+                # TPU async queue. float64 carries float32/bf16 values,
+                # integer ticks and the halted flag exactly, so the
+                # host lists/floats/ints below are bit-identical to the
+                # per-tensor .cpu().tolist()/.item() reads they replace.
+                vector_names = (
+                    "action_scores", "expected_free_energy", "preference",
+                    "risk", "ambiguity", "epistemic_value",
+                    "rollout_candidate_efe",
+                )
+                first_names = (
+                    "total_drive", "boredom", "curiosity_gain", "disgust",
+                    "safe_eta", "coupled_bond", "calibrated_conf",
+                    "sys1_gate", "tick_budget",
+                )
+                parts = [probabilities.reshape(-1)]
+                spans: dict[str, tuple[int, int] | None] = {}
+                cursor = parts[0].numel()
+                for name in vector_names:
                     value = outputs.get(name)
-                    return (
-                        None if value is None
-                        else value.detach().float().cpu().reshape(-1).tolist()
-                    )
+                    if value is None:
+                        spans[name] = None
+                        continue
+                    flat = value.detach().reshape(-1)
+                    parts.append(flat)
+                    spans[name] = (cursor, cursor + flat.numel())
+                    cursor += flat.numel()
+                parts.append(affect.reshape(-1))
+                spans["affect"] = (cursor, cursor + affect.numel())
+                cursor += affect.numel()
+                for name in (
+                    "certainty", "critic_uncertainty", "repair_drive",
+                    "thought_ticks", "cortical_stages_used",
+                    "cortical_halted",
+                ):
+                    value = outputs.get(name)
+                    if value is None:
+                        spans[name] = None
+                        continue
+                    if value.numel() == 0:
+                        raise IndexError(
+                            f"model output {name!r} must be non-empty"
+                        )
+                    parts.append(value.detach().reshape(-1)[:1])
+                    spans[name] = (cursor, cursor + 1)
+                    cursor += 1
+                parts.append(probabilities.argmax(dim=-1).reshape(-1))
+                spans["argmax_id"] = (cursor, cursor + 1)
+                cursor += 1
+                for name in first_names:
+                    value = outputs.get(name)
+                    if value is None:
+                        spans[name] = None
+                        continue
+                    if value.numel() == 0:
+                        raise IndexError(
+                            f"model output {name!r} must be non-empty"
+                        )
+                    # Only element [0] was ever returned for these.
+                    parts.append(value.detach().reshape(-1)[:1])
+                    spans[name] = (cursor, cursor + 1)
+                    cursor += 1
+                host = torch.cat(
+                    [part.double() for part in parts]
+                ).cpu().tolist()
 
-                certainty = float(outputs["certainty"][0].item())
-                critic_uncertainty = float(outputs["critic_uncertainty"][0].item())
+                def vector(name: str):
+                    span = spans[name]
+                    return None if span is None else host[span[0]:span[1]]
+
+                def scalar(name: str):
+                    span = spans[name]
+                    return None if span is None else host[span[0]]
+
+                certainty = float(scalar("certainty"))
+                critic_uncertainty = float(scalar("critic_uncertainty"))
                 deliberation = self.deliberator.choose(
-                    probabilities[0].detach().cpu().tolist(),
+                    host[:len(ACTION_NAMES)],
                     certainty=certainty,
                     critic_uncertainty=critic_uncertainty,
                     preference=vector("preference"),
@@ -1083,24 +1192,26 @@ class QixiAgentRuntime:
                 )
                 if deliberation["engaged"]:
                     selected = int(deliberation["selected_id"])
+                elif self.deterministic:
+                    selected = int(scalar("argmax_id"))
                 else:
-                    selected = (
-                        int(probabilities.argmax(dim=-1)[0].item())
-                        if self.deterministic
-                        else int(torch.multinomial(probabilities[0], num_samples=1).item())
+                    # Sampling stays after deliberation (RNG must not
+                    # advance when deliberation engages), so the
+                    # stochastic path pays one extra .item() sync.
+                    selected = int(
+                        torch.multinomial(probabilities[0], num_samples=1).item()
                     )
-                affect = outputs["affect"].detach().float()
-                if affect.shape != (1, 7) or not torch.isfinite(affect).all():
-                    raise ValueError("model affect output must be a finite [1,7] tensor")
                 # Store a normal tensor, not an inference tensor: callers may
                 # reset or serialize this recurrent state outside inference_mode.
                 with torch.inference_mode(False):
                     self.affect_state = affect.clone()
+                stages = scalar("cortical_stages_used")
+                halted = scalar("cortical_halted")
                 return {
                     "action": ACTION_NAMES[selected],
                     "deliberation": deliberation,
                     "action_id": selected,
-                    "action_probabilities": probabilities[0].detach().cpu().tolist(),
+                    "action_probabilities": host[:len(ACTION_NAMES)],
                     "action_scores": vector("action_scores"),
                     "expected_free_energy": vector("expected_free_energy"),
                     "preference": vector("preference"),
@@ -1108,28 +1219,26 @@ class QixiAgentRuntime:
                     "ambiguity": vector("ambiguity"),
                     "epistemic_value": vector("epistemic_value"),
                     "rollout_candidate_efe": vector("rollout_candidate_efe"),
-                    "thought_ticks": int(outputs["thought_ticks"][0].item()),
+                    "thought_ticks": int(scalar("thought_ticks")),
                     "cortical_stages_used": (
-                        int(outputs["cortical_stages_used"][0].item())
-                        if outputs.get("cortical_stages_used") is not None else None
+                        None if stages is None else int(stages)
                     ),
                     "cortical_halted": (
-                        bool(outputs["cortical_halted"][0].item())
-                        if outputs.get("cortical_halted") is not None else None
+                        None if halted is None else bool(halted)
                     ),
-                    "certainty": float(outputs["certainty"][0].item()),
-                    "critic_uncertainty": float(outputs["critic_uncertainty"][0].item()),
-                    "affect": self.affect_state[0].detach().cpu().tolist(),
-                    "repair_drive": float(outputs["repair_drive"][0].item()),
-                    "total_drive": vector("total_drive")[0] if outputs.get("total_drive") is not None else None,
-                    "boredom": vector("boredom")[0] if outputs.get("boredom") is not None else None,
-                    "curiosity_gain": vector("curiosity_gain")[0] if outputs.get("curiosity_gain") is not None else None,
-                    "disgust": vector("disgust")[0] if outputs.get("disgust") is not None else None,
-                    "safe_eta": vector("safe_eta")[0] if outputs.get("safe_eta") is not None else None,
-                    "coupled_bond": vector("coupled_bond")[0] if outputs.get("coupled_bond") is not None else None,
-                    "calibrated_conf": vector("calibrated_conf")[0] if outputs.get("calibrated_conf") is not None else None,
-                    "sys1_gate": vector("sys1_gate")[0] if outputs.get("sys1_gate") is not None else None,
-                    "tick_budget": vector("tick_budget")[0] if outputs.get("tick_budget") is not None else None,
+                    "certainty": certainty,
+                    "critic_uncertainty": critic_uncertainty,
+                    "affect": vector("affect"),
+                    "repair_drive": float(scalar("repair_drive")),
+                    "total_drive": scalar("total_drive"),
+                    "boredom": scalar("boredom"),
+                    "curiosity_gain": scalar("curiosity_gain"),
+                    "disgust": scalar("disgust"),
+                    "safe_eta": scalar("safe_eta"),
+                    "coupled_bond": scalar("coupled_bond"),
+                    "calibrated_conf": scalar("calibrated_conf"),
+                    "sys1_gate": scalar("sys1_gate"),
+                    "tick_budget": scalar("tick_budget"),
                     "memory_records": len(records),
                     "matched_harmful_rules": matched_rules,
                     "rule_revision": public_observation["rule_revision"],
