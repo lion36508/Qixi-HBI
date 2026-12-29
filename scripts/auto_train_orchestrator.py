@@ -29,6 +29,8 @@ KERNEL_NAME = os.environ.get("KAGGLE_KERNEL_SLUG", "qixi-v2-gpu").strip()
 SLOTS = (f"{KERNEL_NAME}-a", f"{KERNEL_NAME}-b")
 TRAINER = "kaggle/headless_train.py"
 INDEX = "qixi_ckpt_index.json"
+# Private Kaggle dataset holding the rclone config used for Drive uploads.
+DRIVE_DATASET = os.environ.get("QIXI_DRIVE_DATASET", "lionebk1india/qixi-rclone-conf").strip()
 POLL_SECONDS = 90
 MAX_WAIT_HOURS = 13
 
@@ -144,7 +146,7 @@ def read_json(p: Path):
         return None
 
 
-def plan(user: str) -> dict:
+def plan(user: str, preview: bool = False) -> dict:
     """Pick the slot to run and the slot holding the newest checkpoint."""
     r = run_cmd(["kaggle", "kernels", "list", "--mine", "--page-size", "100", "--format", "json"])
     if r.returncode != 0:
@@ -161,6 +163,10 @@ def plan(user: str) -> dict:
         if slug not in existing:
             continue
         st = kernel_status(slug)
+        if preview and st in ("running", "queued", "new_script"):
+            # Dry run only: show the handover that will follow the running session.
+            return {"target": f"{user}/{SLOTS[1] if s == SLOTS[0] else SLOTS[0]}", "source": slug, "step": 0,
+                    "preview_after": st}
         if st in ("running", "queued", "new_script", "unknown"):
             die("busy", 4, kernel=slug, kernel_status=st)
         with tempfile.TemporaryDirectory() as t:
@@ -211,7 +217,7 @@ def prepare_kaggle_bundle(p: dict, hours: float, batch: int) -> Path:
     meta = {"id": p["target"], "title": p["target"].split("/")[1], "code_file": "kaggle_runner.py",
             "language": "python", "kernel_type": "script", "is_private": True, "enable_gpu": True,
             "enable_tpu": False, "enable_internet": True, "machine_shape": "NvidiaTeslaT4",
-            "dataset_sources": [], "competition_sources": [], "model_sources": [],
+            "dataset_sources": [DRIVE_DATASET] if DRIVE_DATASET else [], "competition_sources": [], "model_sources": [],
             "kernel_sources": [p["source"]] if p["source"] else []}
     (BUILD_DIR / "kernel-metadata.json").write_text(json.dumps(meta, indent=2))
     return BUILD_DIR
@@ -245,6 +251,8 @@ def wait(slug: str) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dry-run", action="store_true", help="smoke test and build the bundle without pushing")
+    ap.add_argument("--preview-handover", action="store_true",
+                    help="with --dry-run: preview the handover after a running session")
     ap.add_argument("--no-wait", action="store_true", help="return right after pushing")
     ap.add_argument("--hours", type=float, default=11.0, help="training hours per session (max 11)")
     ap.add_argument("--batch", type=int, default=48, help="batch per GPU")
@@ -254,7 +262,7 @@ def main(argv=None) -> int:
     user = ensure_kaggle_auth()
     smoke = cpu_smoke_test()
     for _ in range(args.sessions):
-        p = plan(user)
+        p = plan(user, preview=True) if (args.dry_run and args.preview_handover) else plan(user)
         left = gpu_hours_left()
         hours = min(args.hours, 11.0)
         if left is not None:
@@ -266,7 +274,10 @@ def main(argv=None) -> int:
         if args.dry_run:
             rp = BUILD_DIR / "kaggle_runner.py"
             compile(rp.read_text(), str(rp), "exec")
-            print(json.dumps({"status": "dry_run_ok", "smoke_test": smoke, **info}))
+            m = re.search(r'"commit": "(\w+)"', rp.read_text())
+            meta = json.loads((BUILD_DIR / "kernel-metadata.json").read_text())
+            print(json.dumps({"status": "dry_run_ok", "smoke_test": smoke, **info,
+                              "commit": m.group(1) if m else None, "dataset_sources": meta["dataset_sources"]}))
             return 0
         print(json.dumps({"status": "launching", **info}), flush=True)
         push(p["target"])
