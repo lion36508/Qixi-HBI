@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -51,15 +52,44 @@ def test_orchestrator_bundle_and_auth_fallback(tmp_path, monkeypatch):
 
     assert orch.ensure_kaggle_auth() == "demo_user"
 
+    fake_commit = "deadbeef1234567890abcdef1234567890abcdef"
+    monkeypatch.setattr(
+        orch,
+        "run_cmd",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, stdout=f"{fake_commit}\trefs/heads/v2-implementation\n", stderr=""
+        ),
+    )
+    monkeypatch.setattr(
+        orch.urllib.request,
+        "urlopen",
+        lambda url, timeout=60: io.BytesIO(b"print('headless trainer')\n"),
+    )
+
     monkeypatch.setattr(orch, "BUILD_DIR", tmp_path / "kaggle_build")
-    bundle = orch.prepare_kaggle_bundle("demo_user")
+    bundle = orch.prepare_kaggle_bundle(
+        {"target": "demo_user/qixi-v2-gpu-b", "source": "demo_user/qixi-v2-gpu-a", "step": 200},
+        11.0,
+        48,
+    )
     runner = (bundle / "kaggle_runner.py").read_text()
     compile(runner, str(bundle / "kaggle_runner.py"), "exec")
 
-    assert "pip install" not in runner
-    assert "downloads.rclone.org" in runner
-    assert (bundle / "train.py").exists()
+    assert "QIXI_CFG" in runner
+    assert fake_commit in runner
+    assert '"expect_step": 200' in runner
     meta = json.loads((bundle / "kernel-metadata.json").read_text())
-    assert meta["id"] == "demo_user/auto-gpu-trainer"
+    assert meta["id"] == "demo_user/qixi-v2-gpu-b"
+    assert meta["title"] == "qixi-v2-gpu-b"
     assert meta["is_private"] is True
     assert meta["enable_gpu"] is True
+    assert meta["machine_shape"] == "NvidiaTeslaT4"
+    assert meta["kernel_sources"] == ["demo_user/qixi-v2-gpu-a"]
+
+    fresh = orch.prepare_kaggle_bundle(
+        {"target": "demo_user/qixi-v2-gpu-a", "source": None, "step": 0},
+        10.5,
+        48,
+    )
+    fresh_meta = json.loads((fresh / "kernel-metadata.json").read_text())
+    assert fresh_meta["kernel_sources"] == []
