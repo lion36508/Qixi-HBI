@@ -6,16 +6,19 @@
 ## Completed
 - Headless trainer `kaggle/headless_train.py`: ep2 on T4 x2, batch 48/GPU, 11h sessions; lossless ckpt ~13-16 GB
 - `scripts/auto_train_orchestrator.py`: alternates qixi-v2-gpu-a/-b, resumes via kernel_sources, pins latest v2-implementation commit
-- qixi-v2-gpu-a running since 2026-12-29 18:38 JST (~18 s/step, old code 610f441)
-- v2 fast path (f14d14b): fused blocks, batched MoE, time-batched loss (~3.5x fewer ops), async pinned data prep, batch autotune 48-96; auto-fallback
+- qixi-v2-gpu-a finished at step 1868; qixi-v2-gpu-b resumed from it on 2026-12-30 06:11 JST
+- v2 fast path (f14d14b): fused blocks, batched MoE, time-batched loss, async data prep, batch autotune; ~6 s/step on gpu-b
+- Host RAM fix (abe2a2d): compact replay, streaming saves, RAM logging/guard, one lean retry after SIGKILL
 - Checkpoints every 100 steps / 30 min, uploaded in background to gdrive:qixi_v2_runs/headless (newest 3 kept)
 - rclone config reaches kernels via private dataset lionebk1india/qixi-rclone-conf; resume falls back to Drive
 ## Next task
-- After gpu-a ends (~05:38 JST Dec 30), run `python scripts/auto_train_orchestrator.py --no-wait`
-- Check gpu-b log for `fast=2`, s/step and `drive: uploaded`: `kaggle kernels logs -f lionebk1india/qixi-v2-gpu-b`
+- After gpu-b ends, run `python scripts/auto_train_orchestrator.py --no-wait`
+- Check next session log for `fast=2`, s/step and `RAM(GB)`
 - Merge PR #29 (`v2-implementation`)
 ## Known issues
-- v2 fast path verified on CPU only (no free Kaggle GPU while gpu-a ran)
+- gpu-b worker SIGKILLed at 08:32 JST Dec 30 while saving ckpt 2800 (likely host OOM); it fell back to fast=1 (~21 s/step)
+- Host RAM fix abe2a2d verified on CPU only
+- Drive uploads take 20-50 min per 14 GB checkpoint (shared rclone client, rate limits)
 - Old step 38/58 checkpoints remain in Drive `qixi_v2_runs/t4` (unused, untouched)
 - Mid-session checkpoints live in /tmp and Drive; published to /kaggle/working/ckpt at session end
 - Replay capped at 100k transitions per GPU; Minecraft client bridge not built
