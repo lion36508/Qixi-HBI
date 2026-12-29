@@ -231,3 +231,26 @@ def test_drive_sync_roundtrip(tmp_path):
     assert (remote / "qixi_v2_runs" / "t4" / "step_00000001" / "x").exists()
     with pytest.raises(ValueError):
         drive_sync.DriveSync("rclone", "", str(tmp_path / "s"), print, "gdrive:qixi_v2_runs/t4")
+
+
+def test_pipeline_matches_sequential_p1(tmp_path, handle):
+    c = _cfg(phases={"p1": 100, "p2": 10, "p3": 10}, ckpt_every=3)
+    runs = []
+    for i in (0, 1):
+        t = _trainer(c, tmp_path / str(i), jitter=False)
+        hd = handle(t)
+        seen = []
+        inner = t.train_step
+        t.train_step = lambda b, inner=inner, seen=seen: (seen.append(b[0].actions.clone()), inner(b))[1]
+        torch.manual_seed(7)
+        (fast_data.Pipeline(hd).fit if i else t.fit)(5, log_every=1)
+        runs.append((t, seen))
+    (a, sa), (b, sb) = runs
+    assert all(torch.equal(x, y) for x, y in zip(sa, sb)) and len(sa) == len(sb) == 5
+    assert a.buf.total == b.buf.total and a.rng.random() == b.rng.random()
+
+
+def test_pipeline_later_phases(tmp_path, handle):
+    t = _trainer(_cfg(), tmp_path, jitter=False)
+    fast_data.Pipeline(handle(t)).fit(8, log_every=1)
+    assert t.step == 8

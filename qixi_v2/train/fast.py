@@ -305,16 +305,21 @@ class Fast:
                 or m.keep_obs or not m.training or not torch.is_grad_enabled():
             return self.stock_loss(batch, actor_on)
         dev = m.device
-        acts, beh, forb = batch.actions.to(dev), batch.beh_prob.to(dev), batch.forbidden.to(dev)
+        mv = lambda v: v.to(dev, non_blocking=True)
+        acts, beh, forb = mv(batch.actions), mv(batch.beh_prob), mv(batch.forbidden)
         B, T = acts.shape
         A, L, k = m.A, cfg.moe.layers, cfg.moe.top_k
         N = cfg.self_model.train_ticks
         d, dz = cfg.model.d_model, cfg.model.d_latent
-        fbd = _stack_fb([batch.fb0] + list(batch.fb), dev)
+        packed = getattr(batch, "packed", None)
+        if packed:
+            fbd = {kk: v for ks, vs in packed[1].values() for kk, v in zip(ks, mv(vs).unbind(0))}
+        else:
+            fbd = _stack_fb([batch.fb0] + list(batch.fb), dev)
         fbin = [Feedback(**{kk: v[i] for kk, v in fbd.items()}) for i in range(T + 1)]
 
         # time-independent front end, batched over T
-        obs = _stack_obs(batch.obs, dev)
+        obs = Observation(**{kk: mv(v).flatten(0, 1) for kk, v in packed[0].items()}, raw=[]) if packed             else _stack_obs(batch.obs, dev)
         tail = lambda n: Observation(**{kk: getattr(obs, kk)[n:] for kk in OBS_F}, raw=[])
         seg = lambda i, j: Observation(**{kk: getattr(obs, kk)[i:j] for kk in OBS_F}, raw=[])
         step_ = max(B, (256 // B) * B)   # bound the encoder's transient memory

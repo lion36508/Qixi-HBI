@@ -13,14 +13,14 @@ Config: JSON in the QIXI_CFG environment variable or in the CFG_JSON global.
 """
 import glob,json,os,re,shutil,subprocess,sys,time,traceback
 T0=time.time()
-CFG={"commit":"","hours":11.0,"grace_min":25,"batch":48,"first":20,"every":100,"every_min":30,"fast":2,"drive":1,"drive_keep":3,"drive_wait_min":20,
+CFG={"commit":"","hours":11.0,"grace_min":25,"batch":48,"first":20,"every":100,"every_min":30,"fast":2,"tune":[64,96],"tune_gain":1.15,"tune_gb":12.5,"drive":1,"drive_keep":3,"drive_wait_min":20,
      "max_steps":0,"expect_step":0,"replay_cap":100000,"replay_mb":900,"retries":2,
      "stall_min":30,"init_min":45,"run_id":"local","repo":"https://github.com/lion36508/Qixi-HBI"}
 CFG.update(json.loads(os.environ.get("QIXI_CFG") or globals().get("CFG_JSON") or "{}"))
 os.environ["QIXI_CFG"]=json.dumps(CFG)
 OUT=os.environ.get("QOUT","/kaggle/working"); INP=os.environ.get("QINP","/kaggle/input")
 H=os.environ.get("QH","/tmp/qixi"); REPO=os.environ.get("QREPO",H+"/repo"); DEV=os.environ.get("QDEV","cuda")
-TINY=DEV=="cpu"; LADDER=[16,24,32,48] if not TINY else [2,4]; FIRST=CFG["first"]
+TINY=DEV=="cpu"; LADDER=[16,24,32,48,64] if not TINY else [2,4]; FIRST=CFG["first"]
 W=os.environ.get("QW",H+"/work")
 IDX="qixi_ckpt_index.json"
 def log(*a): print(time.strftime("[%H:%M:%S]"),*a,flush=True)
@@ -274,7 +274,9 @@ def worker(a):
     return g
   class Wk(T.Trainer):
     saved=None; stop=False; skips=0; ts=0; prev=0
+    pipe=None
     def save(s):
+      if s.pipe: s.pipe.wait()
       if s.saved!=s.step: s.last=super().save(); s.saved=s.step; s.ts=s.prev=time.time()
       return s.last
     def ensure_window(s):
@@ -300,10 +302,13 @@ def worker(a):
       now=time.time(); k=s.step-st0; dt=now-s.prev; s.prev=now; HIST.append(dt)
       if k<=10 or k%10==0:
         pk=allg(round(L.get("peak_gb",0),2)); w_=HIST[-10:]
-        say(f"step {s.step} loss={L['loss']:.4f} gn={L['grad_norm']:.2f} {dt:.2f}s/step avg{len(w_)}={sum(w_)/len(w_):.2f}s (collect {PH.pop('col',0):.1f} batch {PH.pop('smp',0):.1f} train {PH.pop('train',0):.1f}) VRAM(GB)={pk} batch={s.cfg.train.batch}x{n}")
+        cpu=time.process_time(); cu=(cpu-s.cpu0)/max(1e-6,now-s.cpu_t); s.cpu0,s.cpu_t=cpu,now
+        bg=""
+        if s.pipe: bg=f" bg-data {s.pipe.busy/max(1,k-s.bgk):.1f}"; s.pipe.busy=0; s.bgk=k
+        say(f"step {s.step} loss={L['loss']:.4f} gn={L['grad_norm']:.2f} {dt:.2f}s/step avg{len(w_)}={sum(w_)/len(w_):.2f}s (collect {PH.pop('col',0):.1f} batch {PH.pop('smp',0):.1f} train {PH.pop('train',0):.1f}{bg}) cpu={cu:.1f}cores VRAM(GB)={pk} batch={s.cfg.train.batch}x{n}")
         if r==0: wj(H+"/step",{"step":s.step,"loss":L["loss"],"s_per_step":sum(w_)/len(w_),"vram_gb":pk,"batch":s.cfg.train.batch,"gpus":n})
       PH.clear()
-      if FAST>=2 and cuda and k==12 and mx(sum(HIST[-8:])/8)>30: raise RuntimeError("fast path slower than 30 s/step")
+      if FAST>=2 and cuda and k==12 and mx(sum(HIST[-8:])/8)>30*max(1,s.cfg.train.batch/48): raise RuntimeError("fast path slower than 30 s/step")
       if r==0: wj(H+"/beat",now)
       if mx(os.path.exists(H+"/STOP")): s.stop=True
       elif s.step%cfg.train.ckpt_every and (k==FIRST or mx(now-s.ts>CFG["every_min"]*60)): s.save()
@@ -322,11 +327,54 @@ def worker(a):
   st0=t.step; say("start at step",st0,("(resumed)" if st0 else "(fresh)"))
   if st0: t.collector.rng=np.random.default_rng(cfg.seed+st0*7+r)
   t.ensure_window()
-  best=B0
-  setB(best or cfg.train.batch); say(f"CHOSEN batch {t.cfg.train.batch} per GPU")
+  best=B0 or cfg.train.batch
+  up=[b for b in (CFG["tune"] if cuda else CFG.get("tune_cpu",[])) if b>best] if FAST==2 and a.get("tune",True) else []
+  if up:
+    import copy,gc
+    from qixi_v2.train import fast_data as FD
+    setB(best)
+    while not t.buf.can_sample(cfg.train.seq_len): FD.collect_p1(t.collector,cfg.train.seq_len,0.)
+    core={k:v.detach().cpu().clone() for k,v in T.core_state(m).items()}
+    keep=(copy.deepcopy(t.scaler.state_dict()),t.demand.clone(),t.in_window,copy.deepcopy(t.rng.bit_generator.state),t.monitor.low)
+    from qixi_v2.train.checkpoint import rng_state,set_rng_state
+    rs=rng_state()
+    t.ctx,t.per_rank,solo[0]=QD.DistCtx(device=dev),False,True
+    res=None if (t.opt.state or not cuda) else torch.empty(sum(p.numel()*8 for g in t.opt.param_groups for p in g["params"]),dtype=torch.uint8,device=dev)
+    t.in_window=0
+    sstep=t.store.step; t.opt.step=lambda *x:None; t.store.step=lambda *x:t.store.zero_grad()
+    top=0
+    for B in [best]+up:
+      try:
+        gc.collect()
+        if cuda: torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
+        bt=t._sample(B,[])
+        for i in range(2):
+          t.step=st0; a0=time.time(); t.train_step([bt])
+        o=(round(torch.cuda.max_memory_allocated()/1e9,2) if cuda else 0,round(time.time()-a0,2),"")
+      except Exception as e:
+        if B==best and "memory" not in repr(e).lower(): raise
+        o=(99,1,repr(e)[:120])
+      bt=None; t._zero(); t._routes=[]; clear()
+      A=allg(o); say(f"tune batch {B}/GPU: (VRAM GB, s/step, err) {A}")
+      thr=B/max(x[1] for x in A)
+      if max(x[0] for x in A)>CFG["tune_gb"]: break
+      if top and thr<top*CFG["tune_gain"]: break
+      best,top=B,thr
+    del res; del t.opt.step; t.store.step=sstep; T.load_core(m,core)
+    if keep[0]: t.scaler.load_state_dict(keep[0])
+    t.demand,t.in_window,t.monitor.low=keep[1],keep[2],keep[4]; t.rng.bit_generator.state=keep[3]; set_rng_state(rs)
+    t.step,t._good,t.ctx,t.per_rank,solo[0]=st0,0,ctx,ep,False; clear()
+    gc.collect()
+    if cuda: torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
+  setB(best); say(f"CHOSEN batch {t.cfg.train.batch} per GPU")
   if r==0: wj(H+"/batch",t.cfg.train.batch)
-  clear(); PH.clear(); t.ts=t.prev=time.time()
-  try: t.fit(a.get("max") or None,log_every=10)
+  clear(); PH.clear(); t.ts=t.prev=t.cpu_t=time.time(); t.cpu0=time.process_time(); t.bgk=0
+  try:
+    if FAST>=2:
+      from qixi_v2.train.fast_data import Pipeline
+      t.pipe=Pipeline(fh,lambda s:s-st0==FIRST or time.time()-t.ts>CFG["every_min"]*60-60)
+      t.pipe.fit(a.get("max") or None,log_every=10)
+    else: t.fit(a.get("max") or None,log_every=10)
   except Stop: t.save()
   bar(); os._exit(0)
 
@@ -430,14 +478,14 @@ def main():
   env=dict(os.environ,QH=H,QREPO=REPO,QW=W,OMP_NUM_THREADS=str(max(1,(os.cpu_count() or 2)//2)),PYTHONUNBUFFERED="1",PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
   env.pop("MPLBACKEND",None)
   deadline=T0+CFG["hours"]*3600; hard=deadline+CFG["grace_min"]*60
-  B=CFG["batch"]; fails=0; err=""; fast=int(os.environ.get("QFAST",CFG["fast"]))
+  B=CFG["batch"]; fails=0; err=""; fast=int(os.environ.get("QFAST",CFG["fast"])); tuned_off=False
   while True:
     for f in ("STOP","saved","beat"):
       if os.path.exists(H+"/"+f): os.remove(H+"/"+f)
     for o in glob.glob(W+"/rank?/.tmp_*"): rm(o)
     cur=common(W)
     if cur: srcs=cur
-    a={"mode":"ep2","batch":B,"srcs":srcs,"max":CFG["max_steps"],"fast":fast}
+    a={"mode":"ep2","batch":B,"srcs":srcs,"max":CFG["max_steps"],"fast":fast,"tune":not tuned_off}
     log(f"training ep2 on 2 devices, batch {B}/device, src={srcs[0] if srcs else 'fresh'}")
     lf=open(OUT+"/train.log","a"); start=os.path.getsize(OUT+"/train.log")
     p=subprocess.Popen([sys.executable,"-m","torch.distributed.run","--standalone","--nproc_per_node=2",me,json.dumps(a)],env=env,stdout=lf,stderr=subprocess.STDOUT,start_new_session=True)
@@ -465,6 +513,7 @@ def main():
     if time.time()>deadline: break
     oom="OutOfMemory" in out or "out of memory" in out.lower()
     if fast>=2:   # any failure on the v2 path: degrade instead of shrinking the batch or giving up
+      tuned_off=tuned_off or (rj(H+"/batch") or B)>B or oom
       fast=3 if (fast==2 and oom) else 1; fails=0; log(f"fast path failed (rc={rc}): {(why or ' '.join(re.findall(r'^\w*(?:Error|Exception)\b.*$',out,re.M)[:2]))[:500]}"); log("falling back to fast =",fast); continue
     if oom:
       low=[b for b in LADDER if b<B]
