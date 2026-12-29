@@ -514,7 +514,8 @@ def main():
     oom="OutOfMemory" in out or "out of memory" in out.lower()
     if fast>=2:   # any failure on the v2 path: degrade instead of shrinking the batch or giving up
       tuned_off=tuned_off or (rj(H+"/batch") or B)>B or oom
-      fast=3 if (fast==2 and oom) else 1; fails=0; log(f"fast path failed (rc={rc}): {(why or ' '.join(re.findall(r'^\w*(?:Error|Exception)\b.*$',out,re.M)[:2]))[:500]}"); log("falling back to fast =",fast); continue
+      reason=(why or ' '.join(re.findall(r'^\w*(?:Error|Exception)\b.*$',out,re.M)[:2]))[:500]
+      fast=3 if (fast==2 and oom) else 1; fails=0; log(f"fast path failed (rc={rc}): {reason}"); log("falling back to fast =",fast); continue
     if oom:
       low=[b for b in LADDER if b<B]
       if low: B=low[-1]; fails=0; log("OOM, retry with batch",B); continue
