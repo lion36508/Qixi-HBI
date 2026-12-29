@@ -45,6 +45,9 @@ def save_checkpoint(root, step, cfg, core, extra, shards=(), keep=2) -> Path:
     torch.save({"rng": rng_state(), **extra}, tmp / "extra.pt")
     names = []
     for name, data in shards:
+        # A view would serialize its whole backing storage (4x bloat for bank layers).
+        data = {k: (v.clone() if torch.is_tensor(v) and v.untyped_storage().nbytes() > v.numel() * v.element_size() else v)
+                for k, v in data.items()}
         torch.save(data, tmp / f"{name}.pt")
         names.append(name)
     (tmp / "manifest.json").write_text(json.dumps({"step": step, "config": cfg.to_dict(), "shards": names}))

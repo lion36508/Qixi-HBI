@@ -1,0 +1,452 @@
+"""QIXI-HBI v2 headless trainer for Kaggle batch kernels (GPU T4 x2).
+
+Reuses the fast 2-GPU (ep2) path of kaggle_cell_v2.py. Checkpoints are lossless
+(~13-16 GB) and are staged on scratch disk; the newest one is published to
+/kaggle/working/ckpt when the session ends, so the next session can mount it
+through kernel_sources. No credentials are needed inside the kernel.
+
+Config: JSON in the QIXI_CFG environment variable or in the CFG_JSON global.
+"""
+import glob,json,os,re,shutil,subprocess,sys,time,traceback
+T0=time.time()
+CFG={"commit":"","hours":11.0,"grace_min":25,"batch":48,"first":20,"every":200,"every_min":60,
+     "max_steps":0,"expect_step":0,"replay_cap":100000,"replay_mb":900,"retries":2,
+     "stall_min":30,"init_min":45,"run_id":"local","repo":"https://github.com/lion36508/Qixi-HBI"}
+CFG.update(json.loads(os.environ.get("QIXI_CFG") or globals().get("CFG_JSON") or "{}"))
+os.environ["QIXI_CFG"]=json.dumps(CFG)
+OUT=os.environ.get("QOUT","/kaggle/working"); INP=os.environ.get("QINP","/kaggle/input")
+H=os.environ.get("QH","/tmp/qixi"); REPO=os.environ.get("QREPO",H+"/repo"); DEV=os.environ.get("QDEV","cuda")
+TINY=DEV=="cpu"; LADDER=[16,24,32,48] if not TINY else [2,4]; FIRST=CFG["first"]
+W=os.environ.get("QW",H+"/work")
+IDX="qixi_ckpt_index.json"
+def log(*a): print(time.strftime("[%H:%M:%S]"),*a,flush=True)
+def rj(p):
+  try:
+    with open(p) as f: return json.load(f)
+  except Exception: return None
+def wj(p,d):
+  with open(p+".w","w") as f: json.dump(d,f)
+  os.replace(p+".w",p)
+def rm(d): shutil.rmtree(d,ignore_errors=True)
+def dsize(d): return sum(os.path.getsize(os.path.join(a,f)) for a,_,fs in os.walk(d) for f in fs)
+
+# ---- fast path (same math): quantize weights once per step, accumulate bank grads in place ----
+def install_fast():
+  import torch,torch.nn.functional as F
+  from qixi_v2.ops import bitlinear as BL
+  from qixi_v2.model import moe as MO
+  from qixi_v2.train import bank_store as BK
+  from qixi_v2.train.optim import BLOCK,M_BOOK,V_BOOK
+  qw,qa,cdt=BL.quantize_weight,BL.quantize_act,BL._compute_dtype
+  on=[True]; cache={}
+  olin,olay,orot=BL.BitLinear.forward,MO.CorticalMoELayer.forward,BK.BankStore.rotate
+  class Core(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx,x,w,eps):
+      dt=cdt(x,w); k=(id(w),dt); c=cache.get(k)
+      if c is None or c[0] is not w:
+        with torch.no_grad(): c=cache[k]=(w,qw(w,eps,dt))
+      xq=qa(x.float(),eps).to(dt); ctx.save_for_backward(xq,c[1]); ctx.xdt,ctx.wdt=x.dtype,w.dtype
+      return F.linear(xq,c[1])
+    @staticmethod
+    def backward(ctx,g):
+      xq,q=ctx.saved_tensors; g=g.to(q.dtype)
+      gx=torch.matmul(g,q).to(ctx.xdt) if ctx.needs_input_grad[0] else None
+      gw=(g.reshape(-1,g.shape[-1]).t()@xq.reshape(-1,xq.shape[-1])).to(ctx.wdt) if ctx.needs_input_grad[1] else None
+      return gx,gw,None
+  BL.BitLinear.forward=lambda s,x:Core.apply(x,s.weight,s.eps) if on[0] and s.ternary else olin(s,x)
+
+  class Bank(torch.autograd.Function):
+    # w.data already holds the ternary weights; grads go straight into w.acc32
+    @staticmethod
+    def forward(ctx,x,w,sl,eps):
+      q=w.data[sl[0]] if type(sl) is tuple else (w.data[sl] if type(sl) is int else w.data.index_select(0,sl))
+      if q.dim()==2: q=q[None]
+      dt=cdt(x,w); q=q.to(dt); xq=qa(x.float(),eps).to(dt)
+      ctx.save_for_backward(xq,q); ctx.w,ctx.sl,ctx.xdt,ctx.wg=w,sl,x.dtype,w.requires_grad
+      return torch.bmm(xq,q.transpose(1,2))
+    @staticmethod
+    def backward(ctx,g):
+      xq,q=ctx.saved_tensors; g=g.to(q.dtype)
+      gx=torch.bmm(g,q).to(ctx.xdt) if ctx.needs_input_grad[0] else None
+      if ctx.wg:
+        w=ctx.w; gw=torch.bmm(g.transpose(1,2),xq).to(w.dtype); a=getattr(w,"acc32",None)
+        if a is None: a=w.acc32=torch.zeros(w.shape,dtype=torch.float32,device=w.device)
+        sl=ctx.sl
+        if type(sl) is int: a[sl].add_(gw[0])
+        elif type(sl) is tuple: a[sl[0]].add_(gw)
+        else: a.index_add_(0,sl,gw.float())
+      return gx,None,None,None
+
+  def bits(x,route,gates,s):
+    B,K,d=x.shape; k=route.shape[1]
+    def fn(slots,xg):
+      if slots==list(range(slots[0],slots[-1]+1)) and len(slots)>1: sl=(slice(slots[0],slots[-1]+1),)
+      elif len(slots)==1: sl=slots[0]
+      else: sl=torch.as_tensor(slots,device=x.device)
+      h=Bank.apply(xg,s.w1,sl,s.q.eps)
+      gn=s.gain[slots[0]:slots[0]+1] if type(sl) is int else s.gain[sl[0] if type(sl) is tuple else sl]
+      h=MO.rms_norm(BL.relu2(h),gn[:,None].to(x.dtype))
+      return Bank.apply(h,s.w2,sl,s.q.eps)
+    flat=[s.fast[i] for i in route.reshape(-1).tolist()]; groups={}
+    for j,v in enumerate(flat): groups.setdefault(v,[]).append(j)
+    ks=sorted(groups); cnt=[len(groups[v]) for v in ks]
+    order=[j for v in ks for j in groups[v]]; st=[0]
+    for c in cnt: st.append(st[-1]+c)
+    dev=x.device; o=torch.as_tensor(order,device=dev); samp=o//k; gs=gates.reshape(-1).float()[o]
+    out=torch.zeros(B,K,d,device=dev); xs=x[samp]
+    if max(cnt)*len(ks)>2*B*k or B==1:
+      y=torch.cat([fn([v],xs[st[i]:st[i+1]].reshape(1,-1,d))[0].view(cnt[i],K,d) for i,v in enumerate(ks)])
+      return out.index_add(0,samp,y.float()*gs[:,None,None]).to(x.dtype)
+    ys=[]
+    for c0 in range(0,len(ks),8):
+      cs=cnt[c0:c0+8]; cap=max(cs); pad=[]; live=[]
+      for i,c in enumerate(cs):
+        b0=st[c0+i]
+        for j in range(cap):
+          pad.append(b0+(j if j<c else 0))
+          if j<c: live.append(i*cap+j)
+      pi=torch.as_tensor(pad,device=dev); li=torch.as_tensor(live,device=dev)
+      y=fn(ks[c0:c0+8],xs[pi].reshape(len(cs),cap*K,d)).reshape(-1,K,d)
+      ys.append(y[li])
+    y=torch.cat(ys)
+    return out.index_add(0,samp,y.float()*gs[:,None,None]).to(x.dtype)
+
+  def lay(s,x,route):
+    if not on[0] or getattr(s.banks,"fast",None) is None: return olay(s,x,route)
+    x=x+s.attn(x).to(x.dtype); o=s.router.logits(x); r=MO.restrict(o,s.banks.eligible_mask)
+    if route is None: route=r.topk(s.c.top_k,-1).indices
+    gates=r.gather(1,route).softmax(-1); bal,zl,dem=MO.balance_losses(o,s.c.top_k)
+    sh=s.shared.delta(x)
+    return x+sh.to(x.dtype)+bits(s.norm(x),route,gates,s.banks).to(x.dtype),route,bal,zl,dem
+  MO.CorticalMoELayer.forward=lay
+
+  @torch.no_grad()
+  def fix(s,l,r=slice(None)):
+    b=s.sets[l]; m=s.stage[l][0][r]
+    for p,src in zip((b.w1,b.w2),s.split(m)[:2]):
+      for i in range(0,len(m),4):
+        # quantize from the same rounded values the stock path sees
+        p.data[r][i:i+4]=qw(src[i:i+4].to(p.dtype),s.cfg.quant.eps,p.dtype)
+  @torch.no_grad()
+  def upd(m,g,mq,mmax,vq,vmax,stp,lr,betas,wd,eps=1e-8):
+    b1,b2=betas; G,N=m.shape; cut=N-N%BLOCK; c1=(1-b1**stp).float()[:,None]; c2=(1-b2**stp).float()[:,None]
+    segs=[(slice(0,G),j,min(j+BLOCK*1024,cut)) for j in range(0,cut,BLOCK*1024)]
+    if cut<N: segs+=[(slice(i,i+1),cut,N) for i in range(G)]
+    for r,u,v in segs:
+      bs=slice(u//BLOCK,(v-1)//BLOCK+1); gg=g[r,u:v].reshape(-1); w=m[r,u:v]; n=len(w)
+      mo=M_BOOK.dequant(mq[r,u:v].reshape(-1),mmax[r,bs].reshape(-1)).lerp_(gg,1-b1)
+      vo=V_BOOK.dequant(vq[r,u:v].reshape(-1),vmax[r,bs].reshape(-1)).mul_(b2).addcmul_(gg,gg,value=1-b2)
+      if wd: w.mul_(1-lr*wd)
+      w.addcdiv_(mo.view(n,-1)/c1[r],(vo.view(n,-1)/c2[r]).sqrt_().add_(eps),value=-lr)
+      mq[r,u:v],mmax[r,bs]=(t.view(n,-1) for t in M_BOOK.quant(mo))
+      vq[r,u:v],vmax[r,bs]=(t.view(n,-1) for t in V_BOOK.quant(vo))
+  def rot(s,d=None):
+    o=orot(s,d)
+    for l,b in enumerate(s.sets):
+      b.fast={e:i for i,e in enumerate(o[l].tolist())}; fix(s,l)
+    return o
+  def gsq(s):
+    t=torch.zeros((),device=s.device)
+    for l in range(s.L):
+      for g in s._grads(l):
+        if g is not None: t=t+torch.linalg.vector_norm(g,dtype=torch.float32)**2
+    return t
+  @torch.no_grad()
+  def step(s,lr,unscale=1.0):
+    tc=s.cfg.train
+    for l,b in enumerate(s.sets):
+      ix=s.touched[l].nonzero().flatten().tolist(); gr=s._grads(l)
+      if not ix or all(g is None for g in gr): continue
+      ps=(b.w1,b.w2,b.gain); st=s.stage[l]; loc=(s.resident[l]-s.lo)[ix]; s.steps[l,loc]+=1
+      stp=s.steps[l,loc].double().to(s.device); k=0
+      while k<len(ix):
+        a=ix[k]; c=1
+        while k+c<len(ix) and ix[k+c]==a+c and c<4: c+=1
+        r=slice(a,a+c)
+        g=torch.cat([(gi[r] if gi is not None else torch.zeros_like(p[r])).flatten(1).float() for gi,p in zip(gr,ps)],1)*unscale
+        upd(st[0][r],g,*[z[r] for z in st[1:]],stp[k:k+c],lr,tc.betas,tc.weight_decay)
+        b.gain.data[r].copy_(s.split(st[0][r])[2]); fix(s,l,r); k+=c
+    s.zero_grad()
+  S=BK.BankStore; S.rotate,S.grad_sq,S.step=rot,gsq,step
+  @torch.no_grad()
+  def stock(s):   # restore the original code path (used for finalize)
+    on[0]=False; cache.clear()
+    for l,b in enumerate(s.sets):
+      b.fast=None
+      for p,src in zip((b.w1,b.w2),s.split(s.stage[l][0])[:2]): p.data.copy_(src)
+  return cache.clear,stock
+
+def worker(a):
+  import pickle,datetime,numpy as np,torch,torch.distributed as D
+  from collections import deque
+  sys.path.insert(0,REPO); os.chdir(REPO)
+  from qixi_v2.config import load_config,tiny_config
+  from qixi_v2.model.brain import QixiV2
+  from qixi_v2.train import trainer as T
+  from qixi_v2.train import distributed as QD
+  from qixi_v2.train.bank_store import BankStore as BS
+  from qixi_v2.train.checkpoint import save_checkpoint as sc
+  from qixi_v2.types import Feedback,Transition
+  mode,B0,srcs=a["mode"],a["batch"],a["srcs"]; ep=mode=="ep2"; n=2 if ep else 1; r=int(os.environ.get("RANK",0))
+  cuda=DEV=="cuda"; dev=torch.device(f"cuda:{r}" if cuda else "cpu"); ctx=QD.DistCtx(r,n,dev); solo=[False]
+  torch.set_num_threads(max(1,os.cpu_count()//n)); torch.backends.cudnn.benchmark=True
+  if ep:
+    if cuda: torch.cuda.set_device(r)
+    D.init_process_group("nccl" if cuda else "gloo",timeout=datetime.timedelta(minutes=30))
+  ov={"offload":{"mode":mode},"train":{"amp":"fp16","ckpt_every":CFG["every"]}}
+  if TINY: ov={"offload":{"mode":mode,"resident_per_layer":2,"hot_per_layer":1},"train":{"ckpt_every":CFG["every"],"phases":{"p1":5,"p2":5000,"p3":5}}}
+  cfg=(tiny_config() if TINY else load_config()).replace(**ov)
+  def say(*x):
+    if r==0: log(*x)
+  def allg(o):
+    if not ep: return [o]
+    out=[None]*2; D.all_gather_object(out,o); return out
+  def mx(x):
+    if not ep: return x
+    t=torch.tensor([float(x)],device=dev); D.all_reduce(t,op=D.ReduceOp.MAX); return t.item()
+  def bar():
+    if ep: D.barrier()
+  clear,stock=install_fast() if os.environ.get("QFAST","1")=="1" else (lambda:None,lambda s:None)
+  g0=BS.grad_sq
+  def gsq(s):
+    t=g0(s).float().reshape(1)
+    if ep and not solo[0]: D.all_reduce(t); t/=2
+    return t[0]
+  BS.grad_sq=gsq
+  def ar(m,c):
+    if not c.on: return
+    ps=[p for _,p in m.core_parameters() if p.requires_grad]
+    u=torch.tensor([float(p.grad is not None) for p in ps],device=dev); D.all_reduce(u)
+    ps=[p for p,k in zip(ps,u.tolist()) if k]
+    for p in ps:
+      if p.grad is None: p.grad=torch.zeros_like(p)
+    f=torch.cat([p.grad.flatten() for p in ps]); D.all_reduce(f); f/=2
+    for p,g in zip(ps,f.split([p.numel() for p in ps])): p.grad.copy_(g.view_as(p))
+  T.allreduce_core_grads=ar
+  def save(root,step,*x):
+    bar(); t_=time.time()
+    need=1e6 if TINY else 17e9
+    for o in glob.glob(str(root)+"/.tmp_*"): rm(o)
+    if mx(shutil.disk_usage(W).free<need):
+      for o in glob.glob(str(root)+"/step_*"): rm(o)
+    o=sc(root,step,*x); bar()
+    for o2 in sorted(glob.glob(str(root)+"/step_*"))[:-1]: rm(o2)
+    bar()
+    if r==0:
+      wj(H+"/saved",step); say(f"saved checkpoint {step} ({dsize(W)/1e9:.2f} GB) in {time.time()-t_:.0f}s")
+    return o
+  T.save_checkpoint=save
+  # compact replay storage
+  def E(v):
+    if torch.is_tensor(v): v=v.detach().cpu(); v=v.float() if v.dtype==torch.bfloat16 else v; return v.numpy()
+    return {k:E(x) for k,x in vars(v).items()} if isinstance(v,Feedback) else v
+  def U(v):
+    if isinstance(v,np.ndarray): return torch.from_numpy(v.copy())
+    return Feedback(**{k:U(x) for k,x in v.items()}) if isinstance(v,dict) else v
+  RB=T.ReplayBuffer; old=RB.load_state_dict
+  def sd(b):
+    keep=[]; used=0; lim=CFG["replay_mb"]*1e6
+    for e in reversed(b.eps):   # newest episodes first, bounded so the checkpoint fits /kaggle/working
+      used+=sum(len(t.obs)+len(t.next_obs)+1500 for t in e)
+      if used>lim and keep: break
+      keep.append(e)
+    keep.reverse(); ids={e[0].episode for e in keep if e}
+    return {"blob":np.frombuffer(pickle.dumps([[{k:E(x) for k,x in vars(t).items()} for t in e] for e in keep]),np.uint8),"eps":[],"total":b.total,"next":b._next,"stamp":{k:v for k,v in b.stamp.items() if k in ids}}
+  RB.state_dict=sd
+  def ld(b,d):
+    if "blob" not in d: return old(b,d)
+    b.eps=deque([Transition(**{k:U(x) for k,x in t.items()}) for t in e] for e in pickle.loads(np.asarray(d["blob"]).tobytes()))
+    b.total,b._next,b.stamp,b.open=d["total"],d["next"],d["stamp"],{}; b.n=sum(map(len,b.eps))
+  RB.load_state_dict=ld
+  class Stop(BaseException): pass
+  PH={}; HIST=[]
+  def timed(key,f):
+    def g(*x,**y):
+      a0=time.time()
+      try: return f(*x,**y)
+      finally: PH[key]=PH.get(key,0)+time.time()-a0
+    return g
+  class Wk(T.Trainer):
+    saved=None; stop=False; skips=0; ts=0; prev=0
+    def save(s):
+      if s.saved!=s.step: s.last=super().save(); s.saved=s.step; s.ts=s.prev=time.time()
+      return s.last
+    def ensure_window(s):
+      if s.stop: raise Stop
+      super().ensure_window()
+    def validate(s):
+      try: clear(); return super().validate()
+      except Exception as e: say("validate failed",e); return {}
+    def finalize(s):
+      try: stock(s.store); super().finalize()
+      except Exception: traceback.print_exc()
+    def train_step(s,b):
+      clear(); pk_t=time.time(); L=super().train_step(b); clear(); PH["train"]=PH.get("train",0)+time.time()-pk_t
+      if solo[0]: return L
+      ok="skipped" not in L; s.skips=0 if ok else s.skips+1
+      if not ok:
+        if r==0 and s.skips%10==1: log("non-finite step skipped",s.skips)
+        if mx(s.skips)>60: raise RuntimeError("too many non-finite steps")
+        return L
+      if ep:
+        bf=list(s.m.ac.buffers(recurse=False)); f=torch.stack([x.float() for x in bf]); D.broadcast(f,0)
+        for x,y in zip(bf,f): x.copy_(y)
+      now=time.time(); k=s.step-st0; dt=now-s.prev; s.prev=now; HIST.append(dt)
+      if k<=10 or k%10==0:
+        pk=allg(round(L.get("peak_gb",0),2)); w_=HIST[-10:]
+        say(f"step {s.step} loss={L['loss']:.4f} gn={L['grad_norm']:.2f} {dt:.2f}s/step avg{len(w_)}={sum(w_)/len(w_):.2f}s (collect {PH.pop('col',0):.1f} batch {PH.pop('smp',0):.1f} train {PH.pop('train',0):.1f}) VRAM(GB)={pk} batch={s.cfg.train.batch}x{n}")
+        if r==0: wj(H+"/step",{"step":s.step,"loss":L["loss"],"s_per_step":sum(w_)/len(w_),"vram_gb":pk,"batch":s.cfg.train.batch,"gpus":n})
+      PH.clear()
+      if r==0: wj(H+"/beat",now)
+      if mx(os.path.exists(H+"/STOP")): s.stop=True
+      elif s.step%cfg.train.ckpt_every and (k==FIRST or mx(now-s.ts>CFG["every_min"]*60)): s.save()
+      return L
+  torch.manual_seed(cfg.seed); say("building 2B model,",mode,"..."); m=QixiV2(cfg,allocate_banks=False).to(dev); t=Wk(m,W,ctx)
+  t.monitor.patience=10**9; t.buf.capacity=min(t.buf.capacity,CFG["replay_cap"])
+  t.collector.collect=timed("col",t.collector.collect); t._sample=timed("smp",t._sample)
+  say(f"threads/rank={torch.get_num_threads()} fast={os.environ.get('QFAST','1')}")
+  def setB(B):
+    t.cfg=t.collector.cfg=cfg.replace(train={"batch":B}); t.collector.B=B; t.collector.envs=[]; t.collector.st=None
+  if srcs: t.load(srcs[r])
+  st0=t.step; say("start at step",st0,("(resumed)" if st0 else "(fresh)"))
+  if st0: t.collector.rng=np.random.default_rng(cfg.seed+st0*7+r)
+  t.ensure_window()
+  best=B0
+  setB(best or cfg.train.batch); say(f"CHOSEN batch {t.cfg.train.batch} per GPU")
+  if r==0: wj(H+"/batch",t.cfg.train.batch)
+  clear(); PH.clear(); t.ts=t.prev=time.time()
+  try: t.fit(a.get("max") or None,log_every=10)
+  except Stop: t.save()
+  bar(); os._exit(0)
+
+
+# ---------------- supervisor ----------------
+REP={"status":"started","run_id":CFG["run_id"],"metrics":{},"error":""}
+def report(**k):
+  REP.update(k); REP["elapsed_h"]=round((time.time()-T0)/3600,3)
+  with open(OUT+"/run_report.json","w") as f: json.dump(REP,f,indent=2)
+def sh(c): return subprocess.run(c,shell=True,capture_output=True,text=True)
+def find_input():
+  best=None
+  for d,_,fs in os.walk(INP,followlinks=True):
+    if IDX in fs:
+      i=rj(os.path.join(d,IDX))
+      if i and (best is None or i["step"]>best[1]["step"]): best=(d,i)
+  return best
+def common(work):
+  """Newest step present for both ranks."""
+  sets=[{os.path.basename(os.path.dirname(p)) for p in glob.glob(f"{work}/rank{r}/step_*/manifest.json")} for r in (0,1)]
+  c=sorted(sets[0]&sets[1])
+  return [f"{work}/rank{r}/{c[-1]}" for r in (0,1)] if c else []
+def publish():
+  ps=common(W)
+  if not ps: return None
+  step=int(ps[0][-8:]); tot=sum(dsize(p) for p in ps)
+  if not W.startswith(OUT+"/") and tot>shutil.disk_usage(OUT).free-2e8:
+    raise RuntimeError(f"checkpoint {tot/1e9:.1f} GB does not fit in {OUT}")
+  t_=time.time(); dst=OUT+"/ckpt"; files={}
+  for p in ps:
+    rel=os.path.relpath(p,W); d=dst+"/"+rel
+    if os.path.abspath(p)!=os.path.abspath(d):
+      os.makedirs(os.path.dirname(d),exist_ok=True); rm(d); shutil.move(p,d)
+    for f in os.listdir(d): files[f"ckpt/{rel}/{f}"]=os.path.getsize(d+"/"+f)
+  if os.path.exists(W+"/log.jsonl") and os.path.abspath(W)!=os.path.abspath(dst): shutil.copy(W+"/log.jsonl",dst+"/log.jsonl")
+  i={"step":step,"mode":"ep2","bytes":tot,"files":files,"run_id":CFG["run_id"],"commit":CFG["commit"],"batch":rj(H+"/batch")}
+  wj(OUT+"/"+IDX,i); log(f"published checkpoint {step} ({tot/1e9:.2f} GB) to {dst} in {time.time()-t_:.0f}s")
+  return i
+def kill(p):
+  try: os.killpg(p.pid,9)
+  except OSError: pass
+  p.wait()
+def tail(n=30):
+  try:
+    with open(OUT+"/train.log",errors="replace") as f: return "".join(f.readlines()[-n:])
+  except OSError: return ""
+
+def main():
+  global H,REPO,W
+  os.makedirs(OUT,exist_ok=True); report()
+  if not TINY:
+    log(sh("nvidia-smi -L; free -g; nproc; df -h /tmp /kaggle/working").stdout)
+    ng=sh("nvidia-smi -L").stdout.count("GPU ")
+    if ng<2: raise RuntimeError(f"need 2 GPUs (T4 x2), found {ng}")
+  os.makedirs(H,exist_ok=True)
+  if "QW" not in os.environ and not TINY and (os.stat(H).st_dev==os.stat(OUT).st_dev or shutil.disk_usage(H).free<20e9):
+    W=OUT+"/ckpt"
+  os.makedirs(W,exist_ok=True)
+  if not os.path.isdir(REPO+"/qixi_v2"):
+    for k in range(4):
+      rm(REPO); r_=sh(f"git clone -q -b v2-implementation {CFG['repo']} {REPO}")
+      if r_.returncode==0: break
+      time.sleep(15)
+    else: raise RuntimeError("git clone failed: "+r_.stderr[-300:])
+    if CFG["commit"] and sh(f"git -C {REPO} checkout -q {CFG['commit']}").returncode: raise RuntimeError("checkout failed")
+  found=find_input(); srcs=[]; s0=0
+  if found:
+    d,i=found
+    bad=[f for f,n in i["files"].items() if not os.path.exists(d+"/"+f) or os.path.getsize(d+"/"+f)!=n]
+    if bad: raise RuntimeError(f"input checkpoint incomplete: {bad[:3]}")
+    srcs=sorted(os.path.dirname(d+"/"+f) for f in i["files"] if f.endswith("manifest.json")); s0=i["step"]
+    log(f"found input checkpoint step {s0} in {d}")
+  if s0<CFG["expect_step"]: raise RuntimeError(f"expected checkpoint >= {CFG['expect_step']} under {INP}, found {s0}; refusing to restart")
+  report(status="running",resumed_from=s0,work=W)
+  me=H+"/q.py"
+  with open(__file__) as f, open(me,"w") as g: g.write(f.read())
+  env=dict(os.environ,QH=H,QREPO=REPO,QW=W,OMP_NUM_THREADS=str(max(1,(os.cpu_count() or 2)//2)),PYTHONUNBUFFERED="1",PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
+  env.pop("MPLBACKEND",None)
+  deadline=T0+CFG["hours"]*3600; hard=deadline+CFG["grace_min"]*60
+  B=CFG["batch"]; fails=0; err=""
+  while True:
+    for f in ("STOP","saved","beat"):
+      if os.path.exists(H+"/"+f): os.remove(H+"/"+f)
+    for o in glob.glob(W+"/rank?/.tmp_*"): rm(o)
+    cur=common(W)
+    if cur: srcs=cur
+    a={"mode":"ep2","batch":B,"srcs":srcs,"max":CFG["max_steps"]}
+    log(f"training ep2 on 2 devices, batch {B}/device, src={srcs[0] if srcs else 'fresh'}")
+    lf=open(OUT+"/train.log","a"); start=os.path.getsize(OUT+"/train.log")
+    p=subprocess.Popen([sys.executable,"-m","torch.distributed.run","--standalone","--nproc_per_node=2",me,json.dumps(a)],env=env,stdout=lf,stderr=subprocess.STDOUT,start_new_session=True)
+    rf=open(OUT+"/train.log",errors="replace"); rf.seek(start); t1=time.time(); why=""
+    while True:
+      rc=p.poll(); chunk=rf.read()
+      if chunk: print(chunk,end="",flush=True)
+      if rc is not None: break
+      now=time.time(); beat=rj(H+"/beat")
+      if now>deadline and not os.path.exists(H+"/STOP"):
+        open(H+"/STOP","w").close(); log("time budget reached, saving and stopping")
+      if now>hard: why="hard time limit"
+      elif beat and now-beat>CFG["stall_min"]*60: why="training stalled"
+      elif not beat and now-t1>CFG["init_min"]*60: why="startup stalled"
+      if why: log(why); kill(p); rc=1; break
+      time.sleep(1 if TINY else 5)
+    kill(p); lf.close(); rf.close()
+    m=rj(H+"/step")
+    if m: report(metrics=m)
+    if rc==0: err=""; break
+    with open(OUT+"/train.log",errors="replace") as f: f.seek(start); out=f.read()[-20000:]
+    err=(why+"\n" if why else "")+tail()
+    fails=0 if rj(H+"/saved") else fails+1
+    if time.time()>deadline: break
+    if "OutOfMemory" in out or "out of memory" in out.lower():
+      low=[b for b in LADDER if b<B]
+      if low: B=low[-1]; fails=0; log("OOM, retry with batch",B); continue
+    if fails>CFG["retries"]: break
+    log(f"worker failed (rc={rc}), retrying")
+  return err
+
+if len(sys.argv)>1 and sys.argv[1].startswith("{"):
+  try: worker(json.loads(sys.argv[1]))
+  except BaseException: traceback.print_exc(); sys.stdout.flush(); sys.stderr.flush(); os._exit(1)
+else:
+  err=""
+  try: err=main()
+  except BaseException: err=traceback.format_exc(); print(err,flush=True)
+  pub=None
+  try: pub=publish()
+  except BaseException: err+=traceback.format_exc(); print(err,flush=True)
+  m=rj(H+"/step") or REP["metrics"]
+  report(status="error" if err else "complete",error=err[-4000:],metrics=m,ckpt_step=pub and pub["step"],ckpt_bytes=pub and pub["bytes"])
+  log("RUN",REP["status"],json.dumps(m))
+  # Exit cleanly when a checkpoint was saved so Kaggle keeps the output; run_report.json carries the error.
+  if err and not pub: sys.exit(1)
