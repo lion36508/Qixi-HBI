@@ -1,28 +1,41 @@
-"""Headless Kaggle CLI GPU training orchestrator for auto-train.
+"""Headless Kaggle CLI GPU training orchestrator for auto-train (QIXI-HBI v2, T4 x2).
+
+Two private kernels alternate. Each session mounts the newest checkpoint from the
+other kernel's output (kernel_sources) and leaves its own in /kaggle/working.
 
 Usage:
-  python scripts/auto_train_orchestrator.py [--dry-run]
+  python scripts/auto_train_orchestrator.py [--dry-run] [--no-wait] [--hours H] [--sessions N]
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
 from pathlib import Path
 
-# --- Configuration ---
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 BUILD_DIR = PROJECT_DIR / "kaggle_build"
 OUT_DIR = PROJECT_DIR / "kaggle_out"
-DEFAULT_REPO_URL = "https://github.com/lion36508/Qixi-HBI.git"
+DEFAULT_REPO_URL = "https://github.com/lion36508/Qixi-HBI"
 DEFAULT_BRANCH = "v2-implementation"
-KERNEL_NAME = os.environ.get("KAGGLE_KERNEL_SLUG", "auto-gpu-trainer").strip()
+KERNEL_NAME = os.environ.get("KAGGLE_KERNEL_SLUG", "qixi-v2-gpu").strip()
+SLOTS = (f"{KERNEL_NAME}-a", f"{KERNEL_NAME}-b")
+TRAINER = "kaggle/headless_train.py"
+INDEX = "qixi_ckpt_index.json"
 POLL_SECONDS = 90
-MAX_WAIT_HOURS = 11.5
+MAX_WAIT_HOURS = 13
+
+
+def die(status, code=1, **kw):
+    print(json.dumps({"status": status, **kw}), flush=True)
+    sys.exit(code)
 
 
 def run_cmd(cmd, cwd=PROJECT_DIR, capture=True, env=None):
@@ -112,257 +125,155 @@ def cpu_smoke_test() -> dict:
         return {"status": "ok", "raw": lines[-1] if lines else ""}
 
 
-def prepare_kaggle_bundle(kaggle_user: str) -> Path:
+def kernel_status(slug: str) -> str:
+    r = run_cmd(["kaggle", "kernels", "status", slug])
+    m = re.search(r'status "?(?:KernelWorkerStatus\.)?(\w+)', r.stdout + r.stderr)
+    return m.group(1).lower() if m else "unknown"
+
+
+def fetch_small(slug: str, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    run_cmd(["kaggle", "kernels", "output", slug, "-p", str(dest), "-o", "-q", "--page-size", "200",
+             "--file-pattern", r"(qixi_ckpt_index|run_report)\.json$|train\.log$|log\.jsonl$"])
+
+
+def read_json(p: Path):
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def plan(user: str) -> dict:
+    """Pick the slot to run and the slot holding the newest checkpoint."""
+    r = run_cmd(["kaggle", "kernels", "list", "--mine", "--page-size", "100", "--format", "json"])
+    if r.returncode != 0:
+        die("error", stage="list_kernels", detail=(r.stderr or r.stdout)[-500:])
+    try:
+        existing = {k["ref"] for k in json.loads(r.stdout)}
+    except ValueError:
+        if "not found" not in r.stdout.lower():
+            die("error", stage="list_kernels", detail=r.stdout[-500:])
+        existing = set()
+    best, best_step = None, 0
+    for s in SLOTS:
+        slug = f"{user}/{s}"
+        if slug not in existing:
+            continue
+        st = kernel_status(slug)
+        if st in ("running", "queued", "new_script", "unknown"):
+            die("busy", 4, kernel=slug, kernel_status=st)
+        with tempfile.TemporaryDirectory() as t:
+            run_cmd(["kaggle", "kernels", "output", slug, "-p", t, "-o", "-q", "--page-size", "200",
+                     "--file-pattern", INDEX + "$"])
+            idx = read_json(Path(t) / INDEX)
+            if idx is None:
+                files = run_cmd(["kaggle", "kernels", "files", slug, "--page-size", "200"]).stdout
+                if INDEX in files:
+                    die("error", stage="read_index", detail=f"could not download {INDEX} from {slug}")
+            elif idx["step"] > best_step:
+                best, best_step = slug, idx["step"]
+    target = f"{user}/{SLOTS[1] if best == f'{user}/{SLOTS[0]}' else SLOTS[0]}"
+    return {"target": target, "source": best, "step": best_step}
+
+
+def gpu_hours_left():
+    r = run_cmd(["kaggle", "quota"])
+    m = re.search(r"GPU\s+[\d.]+h\s+([\d.]+)h", r.stdout)
+    return float(m.group(1)) if m else None
+
+
+def prepare_kaggle_bundle(p: dict, hours: float, batch: int) -> Path:
     if BUILD_DIR.exists():
         shutil.rmtree(BUILD_DIR)
     BUILD_DIR.mkdir(parents=True)
-
-    repo_url = os.environ.get("GITHUB_REPO_URL", DEFAULT_REPO_URL).strip() or DEFAULT_REPO_URL
-    repo_branch = os.environ.get("QIXI_BRANCH", DEFAULT_BRANCH).strip() or DEFAULT_BRANCH
-
-    wrapper_code = f'''
-import base64
-import json
-import os
-import shutil
-import subprocess
-import sys
-import traceback
-import urllib.request
-import zipfile
-from pathlib import Path
-
-REPORT = {{"status": "started", "metrics": {{}}, "error": ""}}
-REPO_URL = os.environ.get("GITHUB_REPO_URL", {repo_url!r})
-REPO_BRANCH = os.environ.get("QIXI_BRANCH", {repo_branch!r})
-RCLONE_B64 = os.environ.get("RCLONE_CONF_B64", "")
-DRIVE_DIR = "gdrive:auto_train_checkpoints/{KERNEL_NAME}"
-LOCAL_CKPT = Path("/kaggle/working/checkpoints")
-LOCAL_CKPT.mkdir(parents=True, exist_ok=True)
-
-
-def install_rclone_binary() -> str | None:
-    existing = shutil.which("rclone")
-    if existing:
-        return existing
-    apt = subprocess.run(
-        ["apt-get", "update", "-qq"],
-        capture_output=True,
-        check=False,
+    repo = os.environ.get("GITHUB_REPO_URL", DEFAULT_REPO_URL).strip().removesuffix(".git")
+    branch = os.environ.get("QIXI_BRANCH", DEFAULT_BRANCH).strip()
+    r = run_cmd(["git", "ls-remote", repo, f"refs/heads/{branch}"])
+    if r.returncode or not r.stdout.strip():
+        die("error", stage="ls_remote", detail=r.stderr[-500:])
+    commit = r.stdout.split()[0]
+    raw = repo.replace("github.com", "raw.githubusercontent.com") + f"/{commit}/{TRAINER}"
+    with urllib.request.urlopen(raw, timeout=60) as f:
+        body = f.read().decode()
+    cfg = {"commit": commit, "hours": hours, "batch": batch, "expect_step": p["step"],
+           "run_id": f"run-{int(time.time())}", "repo": repo}
+    # Write the trainer to a real file so torchrun workers can re-execute it.
+    runner = (
+        "import json, os, subprocess, sys\n"
+        f"CFG = {json.dumps(cfg)!r}\n"
+        f"BODY = {body!r}\n"
+        "os.makedirs('/tmp/qixi', exist_ok=True)\n"
+        "open('/tmp/qixi/main.py', 'w').write(BODY)\n"
+        "sys.exit(subprocess.call([sys.executable, '-u', '/tmp/qixi/main.py'], env=dict(os.environ, QIXI_CFG=CFG)))\n"
     )
-    if apt.returncode == 0:
-        subprocess.run(["apt-get", "install", "-y", "-qq", "rclone"], capture_output=True, check=False)
-        existing = shutil.which("rclone")
-        if existing:
-            return existing
-    try:
-        zip_path = Path("/tmp/rclone.zip")
-        extract_dir = Path("/tmp/rclone_extract")
-        urllib.request.urlretrieve(
-            "https://downloads.rclone.org/rclone-current-linux-amd64.zip", zip_path
-        )
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(extract_dir)
-        for cand in extract_dir.rglob("rclone"):
-            if cand.is_file():
-                target = Path("/usr/local/bin/rclone")
-                try:
-                    shutil.copy2(cand, target)
-                    os.chmod(target, 0o755)
-                    return str(target)
-                except PermissionError:
-                    local_bin = Path.home() / ".local" / "bin"
-                    local_bin.mkdir(parents=True, exist_ok=True)
-                    target = local_bin / "rclone"
-                    shutil.copy2(cand, target)
-                    os.chmod(target, 0o755)
-                    return str(target)
-    except Exception:
-        return None
-    return None
-
-
-def setup_rclone() -> str | None:
-    if not RCLONE_B64:
-        return None
-    rclone_bin = install_rclone_binary()
-    if not rclone_bin:
-        return None
-    conf_dir = Path.home() / ".config" / "rclone"
-    conf_dir.mkdir(parents=True, exist_ok=True)
-    (conf_dir / "rclone.conf").write_bytes(base64.b64decode(RCLONE_B64))
-    return rclone_bin
-
-
-def sync_from_drive(rclone_bin: str | None) -> None:
-    if rclone_bin:
-        subprocess.run([rclone_bin, "copy", DRIVE_DIR, str(LOCAL_CKPT)], check=False)
-
-
-def sync_to_drive(rclone_bin: str | None) -> None:
-    if rclone_bin:
-        subprocess.run([rclone_bin, "copy", str(LOCAL_CKPT), DRIVE_DIR], check=False)
-
-
-def ensure_v2_checkout() -> Path | None:
-    if Path("qixi_v2").is_dir():
-        return Path.cwd()
-    repo_dir = Path("/kaggle/working/qixi_repo")
-    if not (repo_dir / "qixi_v2").is_dir():
-        subprocess.run(
-            ["git", "clone", "--depth", "1", "-b", REPO_BRANCH, REPO_URL, str(repo_dir)],
-            check=True,
-        )
-    return repo_dir
-
-
-try:
-    rclone_bin = setup_rclone()
-    sync_from_drive(rclone_bin)
-    v2_dir = ensure_v2_checkout()
-
-    env = dict(os.environ)
-    if v2_dir is not None:
-        env["QIXI_V2_DIR"] = str(v2_dir)
-        env["PYTHONPATH"] = f"{{v2_dir}}:{{env.get('PYTHONPATH', '')}}".rstrip(":")
-
-    proc = subprocess.run(
-        [sys.executable, "train.py", "--ckpt-dir", str(LOCAL_CKPT), "--resume"],
-        text=True,
-        capture_output=True,
-        env=env,
-    )
-    Path("/kaggle/working/train_stdout.log").write_text(proc.stdout[-15000:])
-    Path("/kaggle/working/train_stderr.log").write_text(proc.stderr[-15000:])
-
-    sync_to_drive(rclone_bin)
-
-    if proc.returncode != 0:
-        REPORT["status"] = "error"
-        REPORT["error"] = "\\n".join((proc.stderr or proc.stdout).splitlines()[-30:])
-    else:
-        REPORT["status"] = "complete"
-        metrics_file = LOCAL_CKPT / "metrics.json"
-        if metrics_file.exists():
-            REPORT["metrics"] = json.loads(metrics_file.read_text())
-except Exception:
-    REPORT["status"] = "error"
-    REPORT["error"] = traceback.format_exc()[-4000:]
-finally:
-    Path("/kaggle/working/run_report.json").write_text(json.dumps(REPORT, indent=2))
-'''
-    (BUILD_DIR / "kaggle_runner.py").write_text(wrapper_code.strip() + "\n")
-
-    # Copy train.py and bundled source packages when present (skip heavy data/git folders)
-    train_py = PROJECT_DIR / "train.py"
-    if train_py.exists():
-        shutil.copy2(train_py, BUILD_DIR / "train.py")
-
-    for subdir in ("qixi_v2", "configs"):
-        src_dir = PROJECT_DIR / subdir
-        if src_dir.is_dir():
-            shutil.copytree(
-                src_dir,
-                BUILD_DIR / subdir,
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-            )
-
-    metadata = {
-        "id": f"{kaggle_user}/{KERNEL_NAME}",
-        "title": KERNEL_NAME.replace("-", " ").title(),
-        "code_file": "kaggle_runner.py",
-        "language": "python",
-        "kernel_type": "script",
-        "is_private": True,
-        "enable_gpu": True,
-        "enable_tpu": False,
-        "enable_internet": True,
-        "dataset_sources": [],
-        "competition_sources": [],
-        "kernel_sources": [],
-    }
-    (BUILD_DIR / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2))
+    (BUILD_DIR / "kaggle_runner.py").write_text(runner)
+    meta = {"id": p["target"], "title": p["target"].split("/")[1], "code_file": "kaggle_runner.py",
+            "language": "python", "kernel_type": "script", "is_private": True, "enable_gpu": True,
+            "enable_tpu": False, "enable_internet": True, "machine_shape": "NvidiaTeslaT4",
+            "dataset_sources": [], "competition_sources": [], "model_sources": [],
+            "kernel_sources": [p["source"]] if p["source"] else []}
+    (BUILD_DIR / "kernel-metadata.json").write_text(json.dumps(meta, indent=2))
     return BUILD_DIR
 
 
-def push_and_wait(kaggle_user: str) -> None:
-    slug = f"{kaggle_user}/{KERNEL_NAME}"
-    push_res = run_cmd(["kaggle", "kernels", "push", "-p", str(BUILD_DIR)])
-    if push_res.returncode != 0:
-        err = (push_res.stderr or push_res.stdout).strip()
-        quota_hit = "quota" in err.lower() or "gpu" in err.lower()
-        print(
-            json.dumps(
-                {
-                    "status": "fallback_colab" if quota_hit else "push_error",
-                    "detail": err[-1000:],
-                }
-            )
-        )
-        sys.exit(3 if quota_hit else 1)
+def push(slug: str) -> None:
+    r = run_cmd(["kaggle", "kernels", "push", "-p", str(BUILD_DIR), "--accelerator", "NvidiaTeslaT4"])
+    out = (r.stdout + r.stderr).strip()
+    if r.returncode != 0 or "successfully pushed" not in out:
+        die("fallback_colab" if "quota" in out.lower() else "push_error", 3, detail=out[-1000:])
+    print(json.dumps({"status": "pushed", "kernel": slug, "detail": out[-500:]}), flush=True)
 
-    start_time = time.time()
-    max_seconds = MAX_WAIT_HOURS * 3600
 
+def wait(slug: str) -> dict:
+    t0 = time.time()
     while True:
         time.sleep(POLL_SECONDS)
-        st = run_cmd(["kaggle", "kernels", "status", slug])
-        output = (st.stdout or st.stderr).lower()
-
-        if "complete" in output:
+        st = kernel_status(slug)
+        if st in ("complete", "error") or st.startswith("cancel"):
             break
-        if "error" in output or "cancel" in output:
-            break
-        if time.time() - start_time > max_seconds:
-            print(json.dumps({"status": "timeout", "detail": "Exceeded 11.5h Kaggle session limit"}))
-            sys.exit(1)
-
+        if time.time() - t0 > MAX_WAIT_HOURS * 3600:
+            die("timeout", kernel=slug)
     if OUT_DIR.exists():
         shutil.rmtree(OUT_DIR)
-    OUT_DIR.mkdir(parents=True)
-    run_cmd(["kaggle", "kernels", "output", slug, "-p", str(OUT_DIR)])
-
-    report_path = OUT_DIR / "run_report.json"
-    if report_path.exists():
-        print(report_path.read_text())
-        data = json.loads(report_path.read_text())
-        sys.exit(0 if data.get("status") == "complete" else 1)
-    else:
-        log_files = list(OUT_DIR.glob("*.log"))
-        tail = "\n".join(log_files[0].read_text().splitlines()[-30:]) if log_files else "No report generated"
-        print(json.dumps({"status": "error", "stage": "kaggle_runtime", "traceback": tail}))
-        sys.exit(1)
+    fetch_small(slug, OUT_DIR)
+    rep = read_json(OUT_DIR / "run_report.json") or {"status": "error", "stage": "kaggle_runtime", "kernel_status": st}
+    print(json.dumps(rep), flush=True)
+    return rep
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="verify auth, run CPU smoke test, and build Kaggle bundle without pushing",
-    )
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dry-run", action="store_true", help="smoke test and build the bundle without pushing")
+    ap.add_argument("--no-wait", action="store_true", help="return right after pushing")
+    ap.add_argument("--hours", type=float, default=11.0, help="training hours per session (max 11)")
+    ap.add_argument("--batch", type=int, default=48, help="batch per GPU")
+    ap.add_argument("--sessions", type=int, default=1, help="chain this many sessions")
     args = ap.parse_args(argv)
 
-    kaggle_user = ensure_kaggle_auth()
+    user = ensure_kaggle_auth()
     smoke = cpu_smoke_test()
-    bundle_dir = prepare_kaggle_bundle(kaggle_user)
-
-    if args.dry_run:
-        runner_path = bundle_dir / "kaggle_runner.py"
-        compile(runner_path.read_text(), str(runner_path), "exec")
-        print(
-            json.dumps(
-                {
-                    "status": "dry_run_ok",
-                    "kaggle_user": kaggle_user,
-                    "smoke_test": smoke,
-                    "bundle_files": sorted(p.name for p in bundle_dir.iterdir()),
-                }
-            )
-        )
-        return 0
-
-    push_and_wait(kaggle_user)
+    for _ in range(args.sessions):
+        p = plan(user)
+        left = gpu_hours_left()
+        hours = min(args.hours, 11.0)
+        if left is not None:
+            hours = min(hours, round(left - 0.9, 2))
+        if hours < 0.5:
+            die("fallback_colab", 3, detail=f"only {left}h GPU quota left")
+        prepare_kaggle_bundle(p, hours, args.batch)
+        info = {**p, "hours": hours, "gpu_hours_left": left}
+        if args.dry_run:
+            rp = BUILD_DIR / "kaggle_runner.py"
+            compile(rp.read_text(), str(rp), "exec")
+            print(json.dumps({"status": "dry_run_ok", "smoke_test": smoke, **info}))
+            return 0
+        print(json.dumps({"status": "launching", **info}), flush=True)
+        push(p["target"])
+        if args.no_wait:
+            return 0
+        if wait(p["target"]).get("status") != "complete":
+            return 1
     return 0
 
 
