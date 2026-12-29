@@ -5,11 +5,15 @@ Reuses the fast 2-GPU (ep2) path of kaggle_cell_v2.py. Checkpoints are lossless
 /kaggle/working/ckpt when the session ends, so the next session can mount it
 through kernel_sources. No credentials are needed inside the kernel.
 
+The v2 fast path (qixi_v2/train/fast.py) is used by default and falls back to
+the v1 path below on any failure. Checkpoints are uploaded to Google Drive in the
+background when the rclone config dataset is attached.
+
 Config: JSON in the QIXI_CFG environment variable or in the CFG_JSON global.
 """
 import glob,json,os,re,shutil,subprocess,sys,time,traceback
 T0=time.time()
-CFG={"commit":"","hours":11.0,"grace_min":25,"batch":48,"first":20,"every":200,"every_min":60,
+CFG={"commit":"","hours":11.0,"grace_min":25,"batch":48,"first":20,"every":100,"every_min":30,"fast":2,"drive":1,"drive_keep":3,"drive_wait_min":20,
      "max_steps":0,"expect_step":0,"replay_cap":100000,"replay_mb":900,"retries":2,
      "stall_min":30,"init_min":45,"run_id":"local","repo":"https://github.com/lion36508/Qixi-HBI"}
 CFG.update(json.loads(os.environ.get("QIXI_CFG") or globals().get("CFG_JSON") or "{}"))
@@ -207,13 +211,14 @@ def worker(a):
     t=torch.tensor([float(x)],device=dev); D.all_reduce(t,op=D.ReduceOp.MAX); return t.item()
   def bar():
     if ep: D.barrier()
-  clear,stock=install_fast() if os.environ.get("QFAST","1")=="1" else (lambda:None,lambda s:None)
-  g0=BS.grad_sq
+  FAST=int(a.get("fast",os.environ.get("QFAST","1")))   # 0 stock, 1 v1 fast, 2 v2 fast, 3 v2 fast low-memory
+  clear,stock=install_fast() if FAST==1 else (lambda:None,lambda s:None)
+  g0=[BS.grad_sq]
   def gsq(s):
-    t=g0(s).float().reshape(1)
+    t=g0[0](s).float().reshape(1)
     if ep and not solo[0]: D.all_reduce(t); t/=2
     return t[0]
-  BS.grad_sq=gsq
+  if FAST<2: BS.grad_sq=gsq
   def ar(m,c):
     if not c.on: return
     ps=[p for _,p in m.core_parameters() if p.requires_grad]
@@ -298,14 +303,19 @@ def worker(a):
         say(f"step {s.step} loss={L['loss']:.4f} gn={L['grad_norm']:.2f} {dt:.2f}s/step avg{len(w_)}={sum(w_)/len(w_):.2f}s (collect {PH.pop('col',0):.1f} batch {PH.pop('smp',0):.1f} train {PH.pop('train',0):.1f}) VRAM(GB)={pk} batch={s.cfg.train.batch}x{n}")
         if r==0: wj(H+"/step",{"step":s.step,"loss":L["loss"],"s_per_step":sum(w_)/len(w_),"vram_gb":pk,"batch":s.cfg.train.batch,"gpus":n})
       PH.clear()
+      if FAST>=2 and cuda and k==12 and mx(sum(HIST[-8:])/8)>30: raise RuntimeError("fast path slower than 30 s/step")
       if r==0: wj(H+"/beat",now)
       if mx(os.path.exists(H+"/STOP")): s.stop=True
       elif s.step%cfg.train.ckpt_every and (k==FIRST or mx(now-s.ts>CFG["every_min"]*60)): s.save()
       return L
   torch.manual_seed(cfg.seed); say("building 2B model,",mode,"..."); m=QixiV2(cfg,allocate_banks=False).to(dev); t=Wk(m,W,ctx)
+  if FAST>=2:
+    from qixi_v2.train import fast as FF
+    fh=FF.install(t,recompute=FAST==3); g_=t.store.grad_sq; g0[0]=lambda s:g_(); t.store.grad_sq=lambda:gsq(t.store)
+    clear,stock=fh.clear,(lambda s:fh.uninstall())
   t.monitor.patience=10**9; t.buf.capacity=min(t.buf.capacity,CFG["replay_cap"])
   t.collector.collect=timed("col",t.collector.collect); t._sample=timed("smp",t._sample)
-  say(f"threads/rank={torch.get_num_threads()} fast={os.environ.get('QFAST','1')}")
+  say(f"threads/rank={torch.get_num_threads()} fast={FAST}")
   def setB(B):
     t.cfg=t.collector.cfg=cfg.replace(train={"batch":B}); t.collector.B=B; t.collector.envs=[]; t.collector.st=None
   if srcs: t.load(srcs[r])
@@ -355,6 +365,15 @@ def publish():
   i={"step":step,"mode":"ep2","bytes":tot,"files":files,"run_id":CFG["run_id"],"commit":CFG["commit"],"batch":rj(H+"/batch")}
   wj(OUT+"/"+IDX,i); log(f"published checkpoint {step} ({tot/1e9:.2f} GB) to {dst} in {time.time()-t_:.0f}s")
   return i
+DRV=None
+def offer():
+  if DRV is None: return
+  try:
+    sv=rj(H+"/saved")
+    if sv and sv>DRV.seen:
+      ps=common(W)
+      if ps: DRV.offer(ps)
+  except Exception as e: log("drive: offer failed:",type(e).__name__)
 def kill(p):
   try: os.killpg(p.pid,9)
   except OSError: pass
@@ -389,6 +408,21 @@ def main():
     if bad: raise RuntimeError(f"input checkpoint incomplete: {bad[:3]}")
     srcs=sorted(os.path.dirname(d+"/"+f) for f in i["files"] if f.endswith("manifest.json")); s0=i["step"]
     log(f"found input checkpoint step {s0} in {d}")
+  global DRV
+  if CFG["drive"]:
+    try:
+      import importlib.util
+      sp=importlib.util.spec_from_file_location("drive_sync",REPO+"/qixi_v2/train/drive_sync.py")
+      DS=importlib.util.module_from_spec(sp); sp.loader.exec_module(DS)
+      DRV=DS.setup(INP,H,log,os.environ.get("QDRIVE_ROOT",DS.ROOT),CFG["drive_keep"])
+      log("drive: upload enabled ->",DRV.root) if DRV else log("drive: no rclone config attached, upload disabled")
+    except Exception as e:
+      DRV=None; log("drive: setup FAILED:",type(e).__name__,str(e)[:200])
+      if not srcs: raise RuntimeError("drive setup failed and no local checkpoint; refusing to restart from 0")
+  if DRV and not srcs:
+    s0,srcs=DRV.fetch_latest(H+"/drive_in")
+    if srcs: log(f"found Drive checkpoint step {s0}")
+  if DRV and srcs: DRV.seen=max(DRV.seen,s0)
   if s0<CFG["expect_step"]: raise RuntimeError(f"expected checkpoint >= {CFG['expect_step']} under {INP}, found {s0}; refusing to restart")
   report(status="running",resumed_from=s0,work=W)
   me=H+"/q.py"
@@ -396,14 +430,14 @@ def main():
   env=dict(os.environ,QH=H,QREPO=REPO,QW=W,OMP_NUM_THREADS=str(max(1,(os.cpu_count() or 2)//2)),PYTHONUNBUFFERED="1",PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
   env.pop("MPLBACKEND",None)
   deadline=T0+CFG["hours"]*3600; hard=deadline+CFG["grace_min"]*60
-  B=CFG["batch"]; fails=0; err=""
+  B=CFG["batch"]; fails=0; err=""; fast=int(os.environ.get("QFAST",CFG["fast"]))
   while True:
     for f in ("STOP","saved","beat"):
       if os.path.exists(H+"/"+f): os.remove(H+"/"+f)
     for o in glob.glob(W+"/rank?/.tmp_*"): rm(o)
     cur=common(W)
     if cur: srcs=cur
-    a={"mode":"ep2","batch":B,"srcs":srcs,"max":CFG["max_steps"]}
+    a={"mode":"ep2","batch":B,"srcs":srcs,"max":CFG["max_steps"],"fast":fast}
     log(f"training ep2 on 2 devices, batch {B}/device, src={srcs[0] if srcs else 'fresh'}")
     lf=open(OUT+"/train.log","a"); start=os.path.getsize(OUT+"/train.log")
     p=subprocess.Popen([sys.executable,"-m","torch.distributed.run","--standalone","--nproc_per_node=2",me,json.dumps(a)],env=env,stdout=lf,stderr=subprocess.STDOUT,start_new_session=True)
@@ -413,6 +447,7 @@ def main():
       if chunk: print(chunk,end="",flush=True)
       if rc is not None: break
       now=time.time(); beat=rj(H+"/beat")
+      offer()
       if now>deadline and not os.path.exists(H+"/STOP"):
         open(H+"/STOP","w").close(); log("time budget reached, saving and stopping")
       if now>hard: why="hard time limit"
@@ -420,7 +455,7 @@ def main():
       elif not beat and now-t1>CFG["init_min"]*60: why="startup stalled"
       if why: log(why); kill(p); rc=1; break
       time.sleep(1 if TINY else 5)
-    kill(p); lf.close(); rf.close()
+    kill(p); lf.close(); rf.close(); offer()
     m=rj(H+"/step")
     if m: report(metrics=m)
     if rc==0: err=""; break
@@ -428,7 +463,10 @@ def main():
     err=(why+"\n" if why else "")+tail()
     fails=0 if rj(H+"/saved") else fails+1
     if time.time()>deadline: break
-    if "OutOfMemory" in out or "out of memory" in out.lower():
+    oom="OutOfMemory" in out or "out of memory" in out.lower()
+    if fast>=2:   # any failure on the v2 path: degrade instead of shrinking the batch or giving up
+      fast=3 if (fast==2 and oom) else 1; fails=0; log(f"fast path failed (rc={rc}): {(why or ' '.join(re.findall(r'^\w*(?:Error|Exception)\b.*$',out,re.M)[:2]))[:500]}"); log("falling back to fast =",fast); continue
+    if oom:
       low=[b for b in LADDER if b<B]
       if low: B=low[-1]; fails=0; log("OOM, retry with batch",B); continue
     if fails>CFG["retries"]: break
@@ -443,6 +481,14 @@ else:
   try: err=main()
   except BaseException: err=traceback.format_exc(); print(err,flush=True)
   pub=None
+  if DRV is not None:
+    try:
+      ps=common(W)
+      if ps: DRV.offer(ps)
+      # stay inside Kaggle's 12 h cap
+      wait_=max(0,min(CFG["drive_wait_min"]*60,T0+min(11.75*3600,CFG["hours"]*3600+40*60)-time.time()))
+      REP["drive_step"]=DRV.close(wait_); REP["drive_failed"]=DRV.failed
+    except Exception as e: log("drive: shutdown failed:",type(e).__name__)
   try: pub=publish()
   except BaseException: err+=traceback.format_exc(); print(err,flush=True)
   m=rj(H+"/step") or REP["metrics"]

@@ -59,3 +59,7 @@ python -m qixi_v2.scripts.run_bench --weights model.packed.pt --baseline baselin
 - Check the spec's open risk that windowed residency during training differs from full routing at inference.
 - Optionally add CUDA-graph capture. Live Minecraft use needs a separate client bridge that speaks the protocol in `qixi_v2/env/minecraft.py`.
 - Provision about 19 GB of host RAM (the spec's estimate) or set `offload.master_store=mmap`.
+
+## Accelerated headless training
+
+`qixi_v2/train/fast.py` (with `fast_ops`, `fast_moe`, `fast_optim`, `fast_data`) is an opt-in path used by `kaggle/headless_train.py`. It fuses the ternary blocks, batches MoE banks, defers bank weight gradients and batches time-independent work over the sequence. The math and the checkpoint layout are unchanged. In P1 the scripted collector skips the unused model forward. `drive_sync.py` uploads checkpoints to Drive in the background.
