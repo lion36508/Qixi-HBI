@@ -99,7 +99,8 @@ class DriveSync:
 
     def rc(self, *args, timeout=600, track=False):
         cmd = [self.exe, "--config", self.conf, "--ask-password=false", "--retries", "3", *args]
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
+                             env={**os.environ, "GOMEMLIMIT": os.environ.get("GOMEMLIMIT", "600MiB")})
         if track:
             self.proc = p
         try:
@@ -216,7 +217,7 @@ class DriveSync:
         t0 = time.time()
         dst = self.path(step)
         self.log(f"drive: uploading checkpoint {step} ({tot / 1e9:.2f} GB) to {dst}")
-        code, _, err = self.rc("copy", d, dst, "--transfers", "6", "--drive-chunk-size", "128M", timeout=5400, track=True)
+        code, _, err = self.rc("copy", d, dst, "--transfers", "4", "--drive-chunk-size", "32M", "--buffer-size", "4M", timeout=5400, track=True)
         if code:
             raise RuntimeError(err or f"rc={code}")
         code, out, err = self.rc("lsjson", "-R", "--files-only", dst, timeout=300)

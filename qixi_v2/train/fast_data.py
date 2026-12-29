@@ -184,7 +184,9 @@ def draw(trainer, B, fresh):
 def install(h, trainer):
     c = trainer.collector
     orig = c.collect
-    h.pin = trainer.cuda
+    # Pageable host batches: pinning saves milliseconds per 6 s step but parks
+    # locked, power-of-two rounded blocks in the CUDA host allocator.
+    h.pin = False
 
     def collect(n_steps, phase="p1", progress=0.0):
         if phase == "p1" and h.skip_p1_model:
@@ -287,7 +289,9 @@ class Pipeline:
                             self.fut = self.pool.submit(self._timed, self._p1, nprog, fresh)
                         elif phase != "p1":
                             self.fut = self.pool.submit(self._timed, self._prep, phase, list(fresh))
+                prepped = None
                 logs = t.train_step(batches)
+                batches = None
                 if self.fut is not None:
                     ready, self.fut = (phase, self.fut.result()), None
                 if "skipped" in logs:

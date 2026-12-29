@@ -36,6 +36,22 @@ def set_rng_state(r):
         torch.cuda.set_rng_state_all([s.cpu() for s in r["cuda"]])
 
 
+def _own_storage(v):
+    """A view would serialize its whole backing storage (4x bloat for bank layers).
+    Re-wrap contiguous CPU views in a storage of their own instead of copying them."""
+    if not torch.is_tensor(v) or v.untyped_storage().nbytes() <= v.numel() * v.element_size():
+        return v
+    if v.device.type == "cpu" and v.is_contiguous() and not v.requires_grad and v.numel() \
+            and v.dtype not in (torch.bfloat16,):
+        try:
+            w = torch.from_numpy(v.numpy())
+            if w.dtype == v.dtype and w.untyped_storage().nbytes() == v.numel() * v.element_size():
+                return w
+        except (TypeError, RuntimeError):
+            pass
+    return v.clone()
+
+
 def save_checkpoint(root, step, cfg, core, extra, shards=(), keep=2) -> Path:
     root = Path(root)
     final, tmp = root / f"step_{step:08d}", root / f".tmp_{step:08d}"
@@ -45,9 +61,7 @@ def save_checkpoint(root, step, cfg, core, extra, shards=(), keep=2) -> Path:
     torch.save({"rng": rng_state(), **extra}, tmp / "extra.pt")
     names = []
     for name, data in shards:
-        # A view would serialize its whole backing storage (4x bloat for bank layers).
-        data = {k: (v.clone() if torch.is_tensor(v) and v.untyped_storage().nbytes() > v.numel() * v.element_size() else v)
-                for k, v in data.items()}
+        data = {k: _own_storage(v) for k, v in data.items()}
         torch.save(data, tmp / f"{name}.pt")
         names.append(name)
     (tmp / "manifest.json").write_text(json.dumps({"step": step, "config": cfg.to_dict(), "shards": names}))

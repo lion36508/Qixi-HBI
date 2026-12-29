@@ -6,7 +6,7 @@ Reuses the fast 2-GPU (ep2) path of kaggle_cell_v2.py. Checkpoints are lossless
 through kernel_sources. No credentials are needed inside the kernel.
 
 The v2 fast path (qixi_v2/train/fast.py) is used by default and falls back to
-the v1 path below on any failure. Checkpoints are uploaded to Google Drive in the
+the v1 path below on failure (a host OOM kill is first retried in lean mode). Checkpoints are uploaded to Google Drive in the
 background when the rclone config dataset is attached.
 
 Config: JSON in the QIXI_CFG environment variable or in the CFG_JSON global.
@@ -15,7 +15,7 @@ import glob,json,os,re,shutil,subprocess,sys,time,traceback
 T0=time.time()
 CFG={"commit":"","hours":11.0,"grace_min":25,"batch":48,"first":20,"every":100,"every_min":30,"fast":2,"tune":[64,96],"tune_gain":1.15,"tune_gb":12.5,"drive":1,"drive_keep":3,"drive_wait_min":20,
      "max_steps":0,"expect_step":0,"replay_cap":100000,"replay_mb":900,"retries":2,
-     "stall_min":30,"init_min":45,"run_id":"local","repo":"https://github.com/lion36508/Qixi-HBI"}
+     "stall_min":30,"ram_log_min":5,"ram_min_gb":3.0,"host_retries":1,"init_min":45,"run_id":"local","repo":"https://github.com/lion36508/Qixi-HBI"}
 CFG.update(json.loads(os.environ.get("QIXI_CFG") or globals().get("CFG_JSON") or "{}"))
 os.environ["QIXI_CFG"]=json.dumps(CFG)
 OUT=os.environ.get("QOUT","/kaggle/working"); INP=os.environ.get("QINP","/kaggle/input")
@@ -182,8 +182,7 @@ def install_fast():
   return cache.clear,stock
 
 def worker(a):
-  import pickle,datetime,numpy as np,torch,torch.distributed as D
-  from collections import deque
+  import datetime,numpy as np,torch,torch.distributed as D
   sys.path.insert(0,REPO); os.chdir(REPO)
   from qixi_v2.config import load_config,tiny_config
   from qixi_v2.model.brain import QixiV2
@@ -191,7 +190,7 @@ def worker(a):
   from qixi_v2.train import distributed as QD
   from qixi_v2.train.bank_store import BankStore as BS
   from qixi_v2.train.checkpoint import save_checkpoint as sc
-  from qixi_v2.types import Feedback,Transition
+  from qixi_v2.train import hostmem as HM
   mode,B0,srcs=a["mode"],a["batch"],a["srcs"]; ep=mode=="ep2"; n=2 if ep else 1; r=int(os.environ.get("RANK",0))
   cuda=DEV=="cuda"; dev=torch.device(f"cuda:{r}" if cuda else "cpu"); ctx=QD.DistCtx(r,n,dev); solo=[False]
   torch.set_num_threads(max(1,os.cpu_count()//n)); torch.backends.cudnn.benchmark=True
@@ -229,41 +228,39 @@ def worker(a):
     f=torch.cat([p.grad.flatten() for p in ps]); D.all_reduce(f); f/=2
     for p,g in zip(ps,f.split([p.numel() for p in ps])): p.grad.copy_(g.view_as(p))
   T.allreduce_core_grads=ar
+  LEAN=bool(a.get("lean"))
   def save(root,step,*x):
-    bar(); t_=time.time()
+    bar(); t_=time.time(); HM.trim()
     need=1e6 if TINY else 17e9
     for o in glob.glob(str(root)+"/.tmp_*"): rm(o)
     if mx(shutil.disk_usage(W).free<need):
       for o in glob.glob(str(root)+"/step_*"): rm(o)
-    o=sc(root,step,*x); bar()
+    if r==0: wj(H+"/saving",step)
+    if LEAN and ep:   # one rank at a time halves the transient peak
+      for i in (0,1):
+        if r==i: o=sc(root,step,*x); HM.trim()
+        bar()
+    else: o=sc(root,step,*x)
+    bar()
+    if r==0 and os.path.exists(H+"/saving"): os.remove(H+"/saving")
     for o2 in sorted(glob.glob(str(root)+"/step_*"))[:-1]: rm(o2)
     bar()
     if r==0:
-      wj(H+"/saved",step); say(f"saved checkpoint {step} ({dsize(W)/1e9:.2f} GB) in {time.time()-t_:.0f}s")
+      wj(H+"/saved",step); say(f"saved checkpoint {step} ({dsize(W)/1e9:.2f} GB) in {time.time()-t_:.0f}s, rank0 rss={HM.gb(HM.rss()[0])}GB peak={HM.gb(HM.rss()[1])}GB")
     return o
   T.save_checkpoint=save
-  # compact replay storage
-  def E(v):
-    if torch.is_tensor(v): v=v.detach().cpu(); v=v.float() if v.dtype==torch.bfloat16 else v; return v.numpy()
-    return {k:E(x) for k,x in vars(v).items()} if isinstance(v,Feedback) else v
-  def U(v):
-    if isinstance(v,np.ndarray): return torch.from_numpy(v.copy())
-    return Feedback(**{k:U(x) for k,x in v.items()}) if isinstance(v,dict) else v
-  RB=T.ReplayBuffer; old=RB.load_state_dict
-  def sd(b):
-    keep=[]; used=0; lim=CFG["replay_mb"]*1e6
-    for e in reversed(b.eps):   # newest episodes first, bounded so the checkpoint fits /kaggle/working
-      used+=sum(len(t.obs)+len(t.next_obs)+1500 for t in e)
-      if used>lim and keep: break
-      keep.append(e)
-    keep.reverse(); ids={e[0].episode for e in keep if e}
-    return {"blob":np.frombuffer(pickle.dumps([[{k:E(x) for k,x in vars(t).items()} for t in e] for e in keep]),np.uint8),"eps":[],"total":b.total,"next":b._next,"stamp":{k:v for k,v in b.stamp.items() if k in ids}}
-  RB.state_dict=sd
+  # compact replay storage (legacy blob layout)
+  RB=T.ReplayBuffer; old=RB.load_state_dict; IT=HM.Interner()
+  RB.state_dict=lambda b:HM.dump_replay(b,CFG["replay_mb"]*1e6,IT,H)
   def ld(b,d):
     if "blob" not in d: return old(b,d)
-    b.eps=deque([Transition(**{k:U(x) for k,x in t.items()}) for t in e] for e in pickle.loads(np.asarray(d["blob"]).tobytes()))
-    b.total,b._next,b.stamp,b.open=d["total"],d["next"],d["stamp"],{}; b.n=sum(map(len,b.eps))
+    HM.load_replay(b,d,IT)
   RB.load_state_dict=ld
+  warned=[False]
+  def once(rec):   # the VRAM budget warning would otherwise repeat every step
+    if rec.msg!=T.GRAD_WARN: return True
+    w=warned[0]; warned[0]=True; return not w
+  T.log.addFilter(once)
   class Stop(BaseException): pass
   PH={}; HIST=[]
   def timed(key,f):
@@ -277,7 +274,7 @@ def worker(a):
     pipe=None
     def save(s):
       if s.pipe: s.pipe.wait()
-      if s.saved!=s.step: s.last=super().save(); s.saved=s.step; s.ts=s.prev=time.time()
+      if s.saved!=s.step: s.last=super().save(); s.saved=s.step; HM.trim(); s.ts=s.prev=time.time()
       return s.last
     def ensure_window(s):
       if s.stop: raise Stop
@@ -301,12 +298,17 @@ def worker(a):
         for x,y in zip(bf,f): x.copy_(y)
       now=time.time(); k=s.step-st0; dt=now-s.prev; s.prev=now; HIST.append(dt)
       if k<=10 or k%10==0:
-        pk=allg(round(L.get("peak_gb",0),2)); w_=HIST[-10:]
+        both=allg((round(L.get("peak_gb",0),2),round(HM.rss()[0]/1e9,1))); pk=[x[0] for x in both]; ram=[x[1] for x in both]; w_=HIST[-10:]
+        free=HM.host()[1]/1e9
+        if k>10 and not TINY and mx(free<CFG["ram_min_gb"]):
+          if s.pipe: s.pipe.wait()
+          HM.trim(); HM.shrink(s.buf,max(20000,min(s.buf.n,s.buf.capacity)*3//4)); HM.trim()
+          say(f"host RAM low ({free:.1f} GB free): replay capped at {s.buf.capacity}")
         cpu=time.process_time(); cu=(cpu-s.cpu0)/max(1e-6,now-s.cpu_t); s.cpu0,s.cpu_t=cpu,now
         bg=""
         if s.pipe: bg=f" bg-data {s.pipe.busy/max(1,k-s.bgk):.1f}"; s.pipe.busy=0; s.bgk=k
-        say(f"step {s.step} loss={L['loss']:.4f} gn={L['grad_norm']:.2f} {dt:.2f}s/step avg{len(w_)}={sum(w_)/len(w_):.2f}s (collect {PH.pop('col',0):.1f} batch {PH.pop('smp',0):.1f} train {PH.pop('train',0):.1f}{bg}) cpu={cu:.1f}cores VRAM(GB)={pk} batch={s.cfg.train.batch}x{n}")
-        if r==0: wj(H+"/step",{"step":s.step,"loss":L["loss"],"s_per_step":sum(w_)/len(w_),"vram_gb":pk,"batch":s.cfg.train.batch,"gpus":n})
+        say(f"step {s.step} loss={L['loss']:.4f} gn={L['grad_norm']:.2f} {dt:.2f}s/step avg{len(w_)}={sum(w_)/len(w_):.2f}s (collect {PH.pop('col',0):.1f} batch {PH.pop('smp',0):.1f} train {PH.pop('train',0):.1f}{bg}) cpu={cu:.1f}cores VRAM(GB)={pk} RAM(GB)={ram} free={free:.1f} batch={s.cfg.train.batch}x{n}")
+        if r==0: wj(H+"/step",{"step":s.step,"loss":L["loss"],"s_per_step":sum(w_)/len(w_),"vram_gb":pk,"ram_gb":ram,"ram_free_gb":round(free,1),"batch":s.cfg.train.batch,"gpus":n})
       PH.clear()
       if FAST>=2 and cuda and k==12 and mx(sum(HIST[-8:])/8)>30*max(1,s.cfg.train.batch/48): raise RuntimeError("fast path slower than 30 s/step")
       if r==0: wj(H+"/beat",now)
@@ -318,12 +320,13 @@ def worker(a):
     from qixi_v2.train import fast as FF
     fh=FF.install(t,recompute=FAST==3); g_=t.store.grad_sq; g0[0]=lambda s:g_(); t.store.grad_sq=lambda:gsq(t.store)
     clear,stock=fh.clear,(lambda s:fh.uninstall())
-  t.monitor.patience=10**9; t.buf.capacity=min(t.buf.capacity,CFG["replay_cap"])
+  t.monitor.patience=10**9; t.buf.capacity=min(t.buf.capacity,CFG["replay_cap"]//(2 if LEAN else 1)); HM.install(t.buf,IT)
   t.collector.collect=timed("col",t.collector.collect); t._sample=timed("smp",t._sample)
   say(f"threads/rank={torch.get_num_threads()} fast={FAST}")
   def setB(B):
     t.cfg=t.collector.cfg=cfg.replace(train={"batch":B}); t.collector.B=B; t.collector.envs=[]; t.collector.st=None
-  if srcs: t.load(srcs[r])
+  if srcs: t.load(srcs[r]); HM.trim()
+  say(f"rank0 rss after load={HM.gb(HM.rss()[0])}GB replay={t.buf.n}"+(" lean" if LEAN else ""))
   st0=t.step; say("start at step",st0,("(resumed)" if st0 else "(fresh)"))
   if st0: t.collector.rng=np.random.default_rng(cfg.seed+st0*7+r)
   t.ensure_window()
@@ -360,11 +363,11 @@ def worker(a):
       if max(x[0] for x in A)>CFG["tune_gb"]: break
       if top and thr<top*CFG["tune_gain"]: break
       best,top=B,thr
-    del res; del t.opt.step; t.store.step=sstep; T.load_core(m,core)
+    del res; del t.opt.step; t.store.step=sstep; T.load_core(m,core); del core
     if keep[0]: t.scaler.load_state_dict(keep[0])
     t.demand,t.in_window,t.monitor.low=keep[1],keep[2],keep[4]; t.rng.bit_generator.state=keep[3]; set_rng_state(rs)
     t.step,t._good,t.ctx,t.per_rank,solo[0]=st0,0,ctx,ep,False; clear()
-    gc.collect()
+    HM.trim()
     if cuda: torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
   setB(best); say(f"CHOSEN batch {t.cfg.train.batch} per GPU")
   if r==0: wj(H+"/batch",t.cfg.train.batch)
@@ -431,6 +434,14 @@ def tail(n=30):
     with open(OUT+"/train.log",errors="replace") as f: return "".join(f.readlines()[-n:])
   except OSError: return ""
 
+def load_mod(name):
+  import importlib.util
+  sp=importlib.util.spec_from_file_location(name,REPO+f"/qixi_v2/train/{name}.py")
+  mod=importlib.util.module_from_spec(sp); sp.loader.exec_module(mod); return mod
+def memline(HM,p):
+  tot,free=HM.host(); pr=getattr(DRV,"proc",None)
+  rc_=f" rclone={HM.gb(HM.rss(pr.pid)[0])}" if pr else ""
+  return f"RAM(GB) used={HM.gb(tot-free)}/{HM.gb(tot)} free={HM.gb(free)} workers=[{', '.join(HM.gb(v) for v in HM.group_rss(p.pid)[:2])}]{rc_}",free
 def main():
   global H,REPO,W
   os.makedirs(OUT,exist_ok=True); report()
@@ -449,6 +460,7 @@ def main():
       time.sleep(15)
     else: raise RuntimeError("git clone failed: "+r_.stderr[-300:])
     if CFG["commit"] and sh(f"git -C {REPO} checkout -q {CFG['commit']}").returncode: raise RuntimeError("checkout failed")
+  HM=load_mod("hostmem")
   found=find_input(); srcs=[]; s0=0
   if found:
     d,i=found
@@ -478,24 +490,29 @@ def main():
   env=dict(os.environ,QH=H,QREPO=REPO,QW=W,OMP_NUM_THREADS=str(max(1,(os.cpu_count() or 2)//2)),PYTHONUNBUFFERED="1",PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
   env.pop("MPLBACKEND",None)
   deadline=T0+CFG["hours"]*3600; hard=deadline+CFG["grace_min"]*60
-  B=CFG["batch"]; fails=0; err=""; fast=int(os.environ.get("QFAST",CFG["fast"])); tuned_off=False
+  B=CFG["batch"]; fails=0; err=""; fast=int(os.environ.get("QFAST",CFG["fast"])); tuned_off=False; lean=0
   while True:
-    for f in ("STOP","saved","beat"):
+    for f in ("STOP","saved","beat","saving"):
       if os.path.exists(H+"/"+f): os.remove(H+"/"+f)
     for o in glob.glob(W+"/rank?/.tmp_*"): rm(o)
     cur=common(W)
     if cur: srcs=cur
-    a={"mode":"ep2","batch":B,"srcs":srcs,"max":CFG["max_steps"],"fast":fast,"tune":not tuned_off}
+    a={"mode":"ep2","batch":B,"srcs":srcs,"max":CFG["max_steps"],"fast":fast,"tune":not tuned_off,"lean":lean}
     log(f"training ep2 on 2 devices, batch {B}/device, src={srcs[0] if srcs else 'fresh'}")
     lf=open(OUT+"/train.log","a"); start=os.path.getsize(OUT+"/train.log")
     p=subprocess.Popen([sys.executable,"-m","torch.distributed.run","--standalone","--nproc_per_node=2",me,json.dumps(a)],env=env,stdout=lf,stderr=subprocess.STDOUT,start_new_session=True)
-    rf=open(OUT+"/train.log",errors="replace"); rf.seek(start); t1=time.time(); why=""
+    rf=open(OUT+"/train.log",errors="replace"); rf.seek(start); t1=time.time(); why=""; low_=(1e18,""); nextlog=t1+60; k0=HM.oom_kills()
     while True:
       rc=p.poll(); chunk=rf.read()
       if chunk: print(chunk,end="",flush=True)
       if rc is not None: break
       now=time.time(); beat=rj(H+"/beat")
       offer()
+      try:
+        ml,free=memline(HM,p)
+        if free<low_[0]: low_=(free,time.strftime("[%H:%M:%S] ")+ml)
+        if now>nextlog: log(ml); nextlog=now+CFG["ram_log_min"]*60
+      except Exception: pass
       if now>deadline and not os.path.exists(H+"/STOP"):
         open(H+"/STOP","w").close(); log("time budget reached, saving and stopping")
       if now>hard: why="hard time limit"
@@ -512,6 +529,14 @@ def main():
     fails=0 if rj(H+"/saved") else fails+1
     if time.time()>deadline: break
     oom="OutOfMemory" in out or "out of memory" in out.lower()
+    k1=HM.oom_kills(); killed=bool(re.search(r"exitcode: -9|SIGKILL",out)) or rc in (-9,137)
+    hostoom=not why and not oom and (killed or (k0 is not None and k1 is not None and k1>k0))
+    if hostoom:
+      sv=rj(H+"/saving")
+      log(f"worker SIGKILLed, likely host OOM (oom_kill counter {k0}->{k1}"+(f", while saving checkpoint {sv}" if sv else "")+f"); lowest free: {low_[1] or 'n/a'}")
+      REP["host_oom"]=REP.get("host_oom",0)+1; report()
+      if fast>=2 and lean<CFG["host_retries"]:
+        lean+=1; tuned_off=True; fails=0; log("retrying fast =",fast,"in lean host-memory mode"); continue
     if fast>=2:   # any failure on the v2 path: degrade instead of shrinking the batch or giving up
       tuned_off=tuned_off or (rj(H+"/batch") or B)>B or oom
       reason=(why or ' '.join(re.findall(r'^\w*(?:Error|Exception)\b.*$',out,re.M)[:2]))[:500]
