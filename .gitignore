@@ -8,3 +8,5 @@ artifacts/
 *.sqlite3-wal
 *.sqlite3-shm
 .DS_Store
+kaggle_build/
+kaggle_out/

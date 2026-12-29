@@ -9,6 +9,7 @@
 - Live training on Kaggle 2xT4 (ep2, batch 64/GPU) via Cloudflare tunnel; Colab CPU bridges ckpts to Drive MyDrive/qixi_v2_runs/t4
 ## Next task
 - Fix slow training (~35-44 s/step vs 1-3 s spec); likely CPU-side bank offload/optimizer, OMP_NUM_THREADS=1
+- auto-train: scripts/auto_train_orchestrator.py added; repo has no train.py yet (needs --smoke-test/--ckpt-dir/--resume wrapper)
 ## Known issues
 - ep2/fsdp2 2-GPU paths and Triton/CUDA kernels not yet validated at scale
 - ~13-14 GB per checkpoint; Kaggle session state in /tmp is lost when session ends
