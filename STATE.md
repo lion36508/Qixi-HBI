@@ -6,19 +6,19 @@
 ## Completed
 - Headless trainer `kaggle/headless_train.py`: ep2 on T4 x2, batch 48/GPU, 11h sessions; lossless ckpt ~13-16 GB
 - `scripts/auto_train_orchestrator.py`: alternates qixi-v2-gpu-a/-b, resumes from the newest of kernel_sources or Drive, pins latest v2-implementation commit
-- qixi-v2-gpu-a finished at step 1868; qixi-v2-gpu-b resumed from it on 2026-12-30 06:11 JST
+- gpu-a ended at 1868; gpu-b v1 cancelled (approved) after 3200; gpu-b v2 resumed from Drive 2900 at 11:49 JST Dec 30, 10.5 h
 - v2 fast path (f14d14b): fused blocks, batched MoE, time-batched loss, async data prep, batch autotune; ~6 s/step on gpu-b
 - Host RAM fix (abe2a2d): compact replay, streaming saves, RAM logging/guard, one lean retry after SIGKILL
 - Checkpoints every 100 steps / 30 min, uploaded in background to gdrive:qixi_v2_runs/headless (newest 3 kept)
 - rclone config reaches kernels via private dataset lionebk1india/qixi-rclone-conf; trainer 6116631 prefers a newer Drive checkpoint; --resume-drive FOLDER pins one
 ## Next task
-- Cancel gpu-b in the browser (approved), then run `python scripts/auto_train_orchestrator.py --no-wait --resume-drive resume-step_00002900`
-- Check next session log for `fast=2`, s/step and `RAM(GB)`
+- After gpu-b v2 ends (~22:20 JST Dec 30), run `python scripts/auto_train_orchestrator.py --no-wait`
+- Confirm Drive backups from gpu-b v2 (first, 2920, started uploading 12:01 JST) and that RAM stays stable
 ## Known issues
-- gpu-b worker SIGKILLed at 08:32 JST Dec 30 while saving ckpt 2800 (likely host OOM); it fell back to fast=1 (~21 s/step)
-- Host RAM fix abe2a2d verified on CPU only
+- gpu-b v1 hit a likely host OOM at 08:32 JST; v2 runs fast=2 at ~6.0 s/step, batch 48x2, RAM 24.3/32.2 GB during upload
+- Supervisor `workers=[...]` RAM field shows only the launcher; per-step RAM(GB) is correct
 - Drive uploads take 20-50 min per 14 GB checkpoint (shared rclone client, rate limits)
 - Old step 38/58 checkpoints remain in Drive `qixi_v2_runs/t4` (unused, untouched)
-- Kaggle CLI/API cannot cancel a run (no public session id); step 3000 upload stalled, protected copy at resume-step_00002900
+- Kaggle CLI/API cannot cancel a run; protected copy resume-step_00002900 on Drive; stale partial step_00003000 left there
 - Mid-session checkpoints live in /tmp and Drive; published to /kaggle/working/ckpt at session end
 - Replay capped at 100k transitions per GPU; Minecraft client bridge not built
