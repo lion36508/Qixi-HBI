@@ -36,7 +36,7 @@ def quantize_act(x: Tensor, eps: float = 1e-5) -> Tensor:
 
 def _compute_dtype(x: Tensor, w: Tensor):
     dev = x.device.type
-    if dev in ("cuda", "cpu") and torch.is_autocast_enabled(dev):
+    if dev in ("cuda", "cpu", "xla") and torch.is_autocast_enabled(dev):
         return torch.get_autocast_dtype(dev)
     return w.dtype if w.dtype in (torch.float32, torch.float16, torch.bfloat16) else x.dtype
 

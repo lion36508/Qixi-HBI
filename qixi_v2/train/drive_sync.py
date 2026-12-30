@@ -329,6 +329,23 @@ class DriveSync:
             code, _, err = self.rc("purge", self.path(s), "--drive-use-trash=false")
             self.log(f"drive: removed old checkpoint {s}" if not code else f"drive: could not remove {s}: {err}")
 
+    def offer_final(self, srcs):
+        """Queue the final end-of-session checkpoint with top priority.
+        If an older checkpoint is currently uploading, abort that older upload so
+        the final checkpoint gets the entire shutdown window."""
+        step = int(os.path.basename(srcs[0])[5:])
+        self.offer(srcs)
+        with self.cv:
+            if self.busy and self.busy[0] < step:
+                old_step = self.busy[0]
+                p = self.proc
+                if p is not None:
+                    self.log(f"drive: aborting older upload {old_step} to prioritize final checkpoint {step}")
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+
     def close(self, timeout):
         """Wait up to 'timeout' seconds for queued uploads."""
         end = time.time() + timeout

@@ -13,7 +13,7 @@ Config: JSON in the QIXI_CFG environment variable or in the CFG_JSON global.
 """
 import glob,json,os,re,shutil,subprocess,sys,time,traceback
 T0=time.time()
-CFG={"commit":"","hours":11.0,"grace_min":25,"batch":48,"first":20,"every":100,"every_min":30,"fast":2,"tune":[64,96],"tune_gain":1.15,"tune_gb":12.5,"drive":1,"drive_keep":3,"drive_wait_min":20,"drive_resume":"",
+CFG={"commit":"","branch":"","tpu":0,"tpu_precision":"bf16","margin_min":60,"rewarmup_steps":None,"hours":11.0,"grace_min":25,"batch":48,"first":20,"every":100,"every_min":30,"fast":2,"tune":[64,96],"tune_gain":1.15,"tune_gb":12.5,"drive":1,"drive_keep":3,"drive_wait_min":20,"drive_resume":"",
      "max_steps":0,"expect_step":0,"replay_cap":100000,"replay_mb":900,"retries":2,
      "stall_min":30,"ram_log_min":5,"ram_min_gb":3.0,"host_retries":1,"init_min":45,"run_id":"local","repo":"https://github.com/lion36508/Qixi-HBI"}
 CFG.update(json.loads(os.environ.get("QIXI_CFG") or globals().get("CFG_JSON") or "{}"))
@@ -453,17 +453,20 @@ def memline(HM,p):
 def main():
   global H,REPO,W
   os.makedirs(OUT,exist_ok=True); report()
-  if not TINY:
+  if not TINY and not CFG.get("tpu"):
     log(sh("nvidia-smi -L; free -g; nproc; df -h /tmp /kaggle/working").stdout)
     ng=sh("nvidia-smi -L").stdout.count("GPU ")
     if ng<2: raise RuntimeError(f"need 2 GPUs (T4 x2), found {ng}")
+  elif CFG.get("tpu"):
+    log(sh("free -g; nproc; df -h /tmp /kaggle/working").stdout)
   os.makedirs(H,exist_ok=True)
   if "QW" not in os.environ and not TINY and (os.stat(H).st_dev==os.stat(OUT).st_dev or shutil.disk_usage(H).free<20e9):
     W=OUT+"/ckpt"
   os.makedirs(W,exist_ok=True)
   if not os.path.isdir(REPO+"/qixi_v2"):
     for k in range(4):
-      rm(REPO); r_=sh(f"git clone -q -b v2-implementation {CFG['repo']} {REPO}")
+      _br=CFG.get("branch") or ("tpu-path" if CFG.get("tpu") else "v2-implementation")
+      rm(REPO); r_=sh(f"git clone -q -b {_br} {CFG['repo']} {REPO}")
       if r_.returncode==0: break
       time.sleep(15)
     else: raise RuntimeError("git clone failed: "+r_.stderr[-300:])
@@ -502,6 +505,15 @@ def main():
   if DRV and srcs: DRV.seen=max(DRV.seen,s0)
   if s0<CFG["expect_step"]: raise RuntimeError(f"expected checkpoint >= {CFG['expect_step']} under {INP}, found {s0}; refusing to restart")
   report(status="running",resumed_from=s0,work=W)
+  if CFG.get("tpu"):
+    sys.path.insert(0,REPO)
+    from qixi_v2.train.tpu import run_headless_tpu, effective_train_hours
+    eff_h=effective_train_hours(CFG["hours"],CFG.get("margin_min",60))
+    log(f"TPU mode enabled: precision={CFG.get('tpu_precision','bf16')} batch={CFG['batch']}/core train_hours={eff_h:.2f} (margin>={CFG.get('margin_min',60)}m)")
+    resume_root=os.path.dirname(os.path.dirname(srcs[0])) if srcs else ""
+    dcfg={"enabled":True,"conf":DRV.conf,"remote":DRV.root,"stage":DRV.stage,"keep":CFG["drive_keep"]} if DRV is not None else None
+    run_headless_tpu(dict(CFG,t0=T0,repo_dir=REPO),W,resume_root=resume_root,drive_cfg=dcfg)
+    return ""
   me=H+"/q.py"
   with open(__file__) as f, open(me,"w") as g: g.write(f.read())
   env=dict(os.environ,QH=H,QREPO=REPO,QW=W,OMP_NUM_THREADS=str(max(1,(os.cpu_count() or 2)//2)),PYTHONUNBUFFERED="1",PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
@@ -576,9 +588,11 @@ else:
   if DRV is not None:
     try:
       ps=common(W)
-      if ps: DRV.offer(ps)
-      # stay inside Kaggle's 12 h cap
-      wait_=max(0,min(CFG["drive_wait_min"]*60,T0+min(11.75*3600,CFG["hours"]*3600+40*60)-time.time()))
+      if ps: (DRV.offer_final(ps) if CFG.get("tpu") else DRV.offer(ps))
+      # stay inside Kaggle's 12 h GPU / 9 h TPU cap
+      _cap_h=8.85 if CFG.get("tpu") else 11.75
+      _wait_cap=max(CFG["drive_wait_min"],CFG.get("margin_min",60) if CFG.get("tpu") else CFG["drive_wait_min"])*60
+      wait_=max(0,min(_wait_cap,T0+min(_cap_h*3600,CFG["hours"]*3600+(_wait_cap if CFG.get("tpu") else 40*60))-time.time()))
       REP["drive_step"]=DRV.close(wait_); REP["drive_failed"]=DRV.failed
     except Exception as e: log("drive: shutdown failed:",type(e).__name__)
   try: pub=publish()

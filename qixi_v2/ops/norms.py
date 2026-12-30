@@ -12,7 +12,7 @@ from torch import Tensor, nn
 def fp32_shield(x: Tensor | str):
     """Disable autocast for shielded computation (§8.4)."""
     dev = x if isinstance(x, str) else x.device.type
-    if dev not in ("cuda", "cpu", "xpu", "mps"):
+    if dev not in ("cuda", "cpu", "xpu", "mps", "xla"):
         yield
         return
     with torch.autocast(device_type=dev, enabled=False):
