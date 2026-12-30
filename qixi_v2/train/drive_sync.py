@@ -81,6 +81,25 @@ def _files(d):
             for a, _, fs in os.walk(d) for f in fs if f != MARK}
 
 
+def _drop_cache(d):
+    """Advise the kernel to release clean cached pages. Files and their contents stay unchanged."""
+    advise = getattr(os, "posix_fadvise", None)
+    if advise is None or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        return
+    for a, _, fs in os.walk(d):
+        for f in fs:
+            p = os.path.join(a, f)
+            try:
+                fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                try:
+                    if stat.S_ISREG(os.fstat(fd).st_mode):
+                        advise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+
+
 class DriveSync:
     def __init__(self, exe, conf, stage, log, root=ROOT, keep=3):
         self.exe, self.conf, self.stage, self.log = exe, conf, stage, log
@@ -239,7 +258,38 @@ class DriveSync:
                 self.busy = None
                 self.cv.notify_all()
 
+    cache_interval = 10.0
+
     def _upload(self, step, d):
+        """Upload while releasing checkpoint file pages, which otherwise accumulate in host memory."""
+        stop = threading.Event()
+
+        def clean():
+            while True:
+                try:
+                    _drop_cache(self.stage)
+                except Exception:
+                    pass
+                if stop.wait(self.cache_interval):
+                    return
+
+        th = threading.Thread(target=clean, daemon=True)
+        try:
+            th.start()
+        except RuntimeError:
+            th = None
+        try:
+            return self._upload_files(step, d)
+        finally:
+            stop.set()
+            if th is not None:
+                th.join()
+            try:
+                _drop_cache(self.stage)
+            except Exception:
+                pass
+
+    def _upload_files(self, step, d):
         files = _files(d)
         tot = sum(files.values())
         t0 = time.time()

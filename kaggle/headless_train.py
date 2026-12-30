@@ -270,7 +270,7 @@ def worker(a):
       finally: PH[key]=PH.get(key,0)+time.time()-a0
     return g
   class Wk(T.Trainer):
-    saved=None; stop=False; skips=0; ts=0; prev=0
+    saved=None; stop=False; skips=0; ts=0; prev=0; replay_full=None
     pipe=None
     def save(s):
       if s.pipe: s.pipe.wait()
@@ -300,10 +300,18 @@ def worker(a):
       if k<=10 or k%10==0:
         both=allg((round(L.get("peak_gb",0),2),round(HM.rss()[0]/1e9,1))); pk=[x[0] for x in both]; ram=[x[1] for x in both]; w_=HIST[-10:]
         free=HM.host()[1]/1e9
-        if k>10 and not TINY and mx(free<CFG["ram_min_gb"]):
+        # One collective for all ranks: 2 = any rank low, 0 = every rank has ample memory.
+        level=mx(2 if free<CFG["ram_min_gb"] else 0 if free>=max(10.0,3*CFG["ram_min_gb"]) else 1) if k>10 and not TINY else 1
+        if level==2:
           if s.pipe: s.pipe.wait()
-          HM.trim(); HM.shrink(s.buf,max(20000,min(s.buf.n,s.buf.capacity)*3//4)); HM.trim()
+          HM.trim()
+          if s.replay_full is None: s.replay_full=s.buf.capacity
+          HM.shrink(s.buf,max(20000,min(s.buf.n,s.buf.capacity)*3//4)); HM.trim()
           say(f"host RAM low ({free:.1f} GB free): replay capped at {s.buf.capacity}")
+        elif level==0 and s.replay_full is not None:
+          if s.pipe: s.pipe.wait()
+          s.buf.capacity=max(s.buf.capacity,s.replay_full); s.replay_full=None
+          say(f"host RAM recovered ({free:.1f} GB free): replay capacity restored to {s.buf.capacity}")
         cpu=time.process_time(); cu=(cpu-s.cpu0)/max(1e-6,now-s.cpu_t); s.cpu0,s.cpu_t=cpu,now
         bg=""
         if s.pipe: bg=f" bg-data {s.pipe.busy/max(1,k-s.bgk):.1f}"; s.pipe.busy=0; s.bgk=k
