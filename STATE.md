@@ -1,24 +1,18 @@
 # STATE — Qixi-HBI
 ## Structure
 - v1 brain: src/, train_*.py, scripts/, tests/, configs in 2b.yaml, model_profiles.yaml
-- v2 spec: QIXI_HBI_V2_TECHNICAL_SPEC.md (2B sparse MoE, ~144M active, T4)
-- v2 code: branch `v2-implementation` (PR #29, to merge): qixi_v2/, configs/t4_2b_sparse.yaml, kaggle/
+- v2 code: branch `v2-implementation` (GPU) and `tpu-path` (TPU v5e-8): qixi_v2/, configs/t4_2b_sparse.yaml, kaggle/
 ## Completed
-- Headless trainer `kaggle/headless_train.py`: ep2 on T4 x2, batch 48/GPU, 11h sessions; lossless ckpt ~13-16 GB
-- `scripts/auto_train_orchestrator.py`: alternates qixi-v2-gpu-a/-b, resumes from the newest of kernel_sources or Drive, pins latest v2-implementation commit
-- gpu-a ended at 1868; gpu-b v1 cancelled (approved) after 3200; gpu-b v2 resumed from Drive 2900 at 11:49 JST Dec 30, 10.5 h
-- v2 fast path (f14d14b): fused blocks, batched MoE, time-batched loss, async data prep, batch autotune; ~6 s/step on gpu-b
-- Host RAM fix (abe2a2d): compact replay, streaming saves, RAM logging/guard, one lean retry; next session (46a6644) drops upload file cache and restores replay capacity after RAM recovers
-- Checkpoints every 100 steps / 30 min, uploaded in background to gdrive:qixi_v2_runs/headless (newest 3 kept)
-- rclone config reaches kernels via private dataset lionebk1india/qixi-rclone-conf; trainer 6116631 prefers a newer Drive checkpoint; --resume-drive FOLDER pins one
+- GPU sessions: gpu-a ended at 1868; gpu-b v2 reached step 8162 (loss 3.31); GPU quota 0.53h/30h left (resets Jan 2 09:00 JST)
+- TPU v5e-8 path on `tpu-path` (e40fddc): PJRT 8-core + CPU fallback (`qixi_v2/train/tpu.py`), lossless static-shape MoE (`tpu_moe.py`), GPU ep2 merge/save (`tpu_ckpt.py`), fp32 masters/AdamW, `--tpu-precision bf16|fp32`, LR scale + re-warmup
+- Safe Drive shutdown: `DriveSync.offer_final()` aborts older in-flight uploads; TPU stops >=60 min before 9h cap (7.5h default)
+- Orchestrator `--tpu` mode (`scripts/auto_train_orchestrator.py`): targets `qixi-v2-tpu-a/-b` (`TpuV5E8`), checks TPU quota (20.0h/20.0h), `--dry-run` verified
+- CPU tests: 131 passed, 1 skipped in `qixi-hbi/tests/v2`; 3 passed in `project/tests/test_auto_train.py`
 ## Next task
-- After gpu-b v2 ends (~22:20 JST Dec 30), run `python scripts/auto_train_orchestrator.py --no-wait`
-- gpu-b v2 Drive backups through 4400 confirmed complete; verify next session runs 46a6644 at fast=2 with stable RAM
+- Once step-8162 Drive backup (`gpu-b-final-step_00008162`) finishes and user approves launch, run:
+  `python scripts/auto_train_orchestrator.py --tpu --resume-drive gpu-b-final-step_00008162 --no-wait`
 ## Known issues
-- gpu-b v1 hit a likely host OOM at 08:32 JST; v2 runs fast=2 at ~6.0 s/step, batch 48x2, RAM 24.3/32.2 GB during upload
-- Supervisor `workers=[...]` RAM field shows only the launcher; per-step RAM(GB) is correct
-- Drive uploads take 20-50 min per 14 GB checkpoint (shared rclone client, rate limits)
-- Old step 38/58 checkpoints remain in Drive `qixi_v2_runs/t4` (unused, untouched)
-- Kaggle CLI/API cannot cancel a run; protected copy resume-step_00002900 on Drive; stale partial step_00003000 left there
-- Mid-session checkpoints live in /tmp and Drive; published to /kaggle/working/ckpt at session end
-- Replay capped at 100k transitions per GPU; Minecraft client bridge not built
+- TPU speed is unmeasured (no Kaggle TPU session started per user rule); 0.2 s/step target needs a real run
+- First XLA graph compile on TPU v5e-8 will add startup time; verify HBM headroom with batch 12/core (96 global)
+- Drive uploads take 20-50 min per 14 GB checkpoint (shared rclone client rate limits); step-8162 backup still in progress
+- Old step 38/58 checkpoints in Drive `qixi_v2_runs/t4` and partial `step_00008162` (4/15 files) untouched

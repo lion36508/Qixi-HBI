@@ -35,7 +35,7 @@ INDEX = "qixi_ckpt_index.json"
 DRIVE_DATASET = os.environ.get("QIXI_DRIVE_DATASET", "lionebk1india/qixi-rclone-conf").strip()
 DRIVE_ROOT = os.environ.get("QIXI_DRIVE_ROOT", "gdrive:qixi_v2_runs/headless").strip().rstrip("/")
 DRIVE_MARK = "drive_index.json"
-DRIVE_DIR = re.compile(r"^(?:resume-)?step_(\d{8})/?$")
+DRIVE_DIR = re.compile(r"^(?:(?:resume|[a-z]+-[ab]-final)-)?step_(\d{8})/?$")
 POLL_SECONDS = 90
 MAX_WAIT_HOURS = 13
 
@@ -223,7 +223,7 @@ def with_drive(p: dict, name: str = "") -> dict:
             "kaggle_source": p["source"], "kaggle_step": p["step"]}
 
 
-def plan(user: str, preview: bool = False, assume_cancelled: bool = False) -> dict:
+def plan(user: str, preview: bool = False, assume_cancelled: bool = False, slots=SLOTS) -> dict:
     """Pick the slot to run and the slot holding the newest checkpoint."""
     r = run_cmd(["kaggle", "kernels", "list", "--mine", "--page-size", "100", "--format", "json"])
     if r.returncode != 0:
@@ -235,14 +235,14 @@ def plan(user: str, preview: bool = False, assume_cancelled: bool = False) -> di
             die("error", stage="list_kernels", detail=r.stdout[-500:])
         existing = set()
     best, best_step = None, 0
-    for s in SLOTS:
+    for s in slots:
         slug = f"{user}/{s}"
         if slug not in existing:
             continue
         st = kernel_status(slug)
         if preview and st in ("running", "queued", "new_script"):
             # Dry run only: show the handover that will follow the running session.
-            return {"target": f"{user}/{SLOTS[1] if s == SLOTS[0] else SLOTS[0]}", "source": slug, "step": 0,
+            return {"target": f"{user}/{slots[1] if s == slots[0] else slots[0]}", "source": slug, "step": 0,
                     "preview_after": st}
         if assume_cancelled and st in ("running", "queued", "new_script"):
             continue  # Dry run only: a cancelled session leaves no output.
@@ -258,7 +258,7 @@ def plan(user: str, preview: bool = False, assume_cancelled: bool = False) -> di
                     die("error", stage="read_index", detail=f"could not download {INDEX} from {slug}")
             elif idx["step"] > best_step:
                 best, best_step = slug, idx["step"]
-    target = f"{user}/{SLOTS[1] if best == f'{user}/{SLOTS[0]}' else SLOTS[0]}"
+    target = f"{user}/{slots[1] if best == f'{user}/{slots[0]}' else slots[0]}"
     return {"target": target, "source": best, "step": best_step}
 
 
@@ -268,12 +268,27 @@ def gpu_hours_left():
     return float(m.group(1)) if m else None
 
 
-def prepare_kaggle_bundle(p: dict, hours: float, batch: int) -> Path:
+def tpu_hours_left():
+    r = run_cmd(["kaggle", "quota"])
+    m = re.search(r"TPU\s+[\d.]+h\s+([\d.]+)h", r.stdout)
+    return float(m.group(1)) if m else None
+
+
+def prepare_kaggle_bundle(
+    p: dict,
+    hours: float,
+    batch: int,
+    *,
+    tpu: bool = False,
+    tpu_precision: str = "bf16",
+    rewarmup_steps: int | None = None,
+    branch: str = "",
+) -> Path:
     if BUILD_DIR.exists():
         shutil.rmtree(BUILD_DIR)
     BUILD_DIR.mkdir(parents=True)
     repo = os.environ.get("GITHUB_REPO_URL", DEFAULT_REPO_URL).strip().removesuffix(".git")
-    branch = os.environ.get("QIXI_BRANCH", DEFAULT_BRANCH).strip()
+    branch = branch or os.environ.get("QIXI_BRANCH", "tpu-path" if tpu else DEFAULT_BRANCH).strip()
     r = run_cmd(["git", "ls-remote", repo, f"refs/heads/{branch}"])
     if r.returncode or not r.stdout.strip():
         die("error", stage="ls_remote", detail=r.stderr[-500:])
@@ -281,13 +296,19 @@ def prepare_kaggle_bundle(p: dict, hours: float, batch: int) -> Path:
     raw = repo.replace("github.com", "raw.githubusercontent.com") + f"/{commit}/{TRAINER}"
     with urllib.request.urlopen(raw, timeout=60) as f:
         body = f.read().decode()
-    cfg = {"commit": commit, "hours": hours, "batch": batch, "expect_step": p["step"],
+    cfg = {"commit": commit, "branch": branch, "hours": hours, "batch": batch, "expect_step": p["step"],
            "run_id": f"run-{int(time.time())}", "repo": repo}
+    if tpu:
+        cfg["tpu"] = 1
+        cfg["tpu_precision"] = tpu_precision
+        cfg["margin_min"] = 60
+        if rewarmup_steps is not None:
+            cfg["rewarmup_steps"] = int(rewarmup_steps)
     if p.get("drive"):
         if '"drive_resume"' not in body:
             die("error", stage="bundle", detail=f"trainer at {commit} cannot resume from a named Drive folder")
         cfg["drive_resume"] = p["drive"]
-    # Write the trainer to a real file so torchrun workers can re-execute it.
+    # Write the trainer to a real file so torchrun / PJRT workers can re-execute it.
     runner = (
         "import json, os, subprocess, sys\n"
         f"CFG = {json.dumps(cfg)!r}\n"
@@ -297,17 +318,18 @@ def prepare_kaggle_bundle(p: dict, hours: float, batch: int) -> Path:
         "sys.exit(subprocess.call([sys.executable, '-u', '/tmp/qixi/main.py'], env=dict(os.environ, QIXI_CFG=CFG)))\n"
     )
     (BUILD_DIR / "kaggle_runner.py").write_text(runner)
+    accel = "TpuV5E8" if tpu else "NvidiaTeslaT4"
     meta = {"id": p["target"], "title": p["target"].split("/")[1], "code_file": "kaggle_runner.py",
-            "language": "python", "kernel_type": "script", "is_private": True, "enable_gpu": True,
-            "enable_tpu": False, "enable_internet": True, "machine_shape": "NvidiaTeslaT4",
+            "language": "python", "kernel_type": "script", "is_private": True, "enable_gpu": not tpu,
+            "enable_tpu": bool(tpu), "enable_internet": True, "machine_shape": accel,
             "dataset_sources": [DRIVE_DATASET] if DRIVE_DATASET else [], "competition_sources": [], "model_sources": [],
             "kernel_sources": [p["source"]] if p["source"] else []}
     (BUILD_DIR / "kernel-metadata.json").write_text(json.dumps(meta, indent=2))
     return BUILD_DIR
 
 
-def push(slug: str) -> None:
-    r = run_cmd(["kaggle", "kernels", "push", "-p", str(BUILD_DIR), "--accelerator", "NvidiaTeslaT4"])
+def push(slug: str, accelerator: str = "NvidiaTeslaT4") -> None:
+    r = run_cmd(["kaggle", "kernels", "push", "-p", str(BUILD_DIR), "--accelerator", accelerator])
     out = (r.stdout + r.stderr).strip()
     if r.returncode != 0 or "successfully pushed" not in out:
         die("fallback_colab" if "quota" in out.lower() else "push_error", 3, detail=out[-1000:])
@@ -341,38 +363,74 @@ def main(argv=None) -> int:
     ap.add_argument("--resume-drive", default="", metavar="FOLDER",
                     help="resume from this Drive folder, e.g. resume-step_00002900")
     ap.add_argument("--no-wait", action="store_true", help="return right after pushing")
-    ap.add_argument("--hours", type=float, default=11.0, help="training hours per session (max 11)")
-    ap.add_argument("--batch", type=int, default=48, help="batch per GPU")
+    ap.add_argument("--tpu", action="store_true", help="build/launch Kaggle TPU v5e-8 session instead of GPU")
+    ap.add_argument("--tpu-precision", choices=("bf16", "fp32"), default="bf16",
+                    help="TPU autocast matmul precision (master weights & optimizer stay fp32)")
+    ap.add_argument("--tpu-rewarmup", type=int, default=None,
+                    help="optional LR re-warmup steps on resume when global batch changes")
+    ap.add_argument("--branch", default="", help="override git branch (default: tpu-path for --tpu, v2-implementation for GPU)")
+    ap.add_argument("--skip-drive-check", action="store_true",
+                    help="with --dry-run: skip live rclone Drive API probing and pass --resume-drive through as-is")
+    ap.add_argument("--hours", type=float, default=None, help="training hours per session (max 11 GPU / 7.5 TPU default, 8.0 TPU cap)")
+    ap.add_argument("--batch", type=int, default=None, help="batch per device (default: 48 GPU, 12 TPU core = 96 global)")
     ap.add_argument("--sessions", type=int, default=1, help="chain this many sessions")
     args = ap.parse_args(argv)
+
+    tpu_slots = ("qixi-v2-tpu-a", "qixi-v2-tpu-b")
+    slots = tpu_slots if args.tpu else SLOTS
+    batch = args.batch if args.batch is not None else (12 if args.tpu else 48)
+    req_hours = args.hours if args.hours is not None else (7.5 if args.tpu else 11.0)
+    max_hours = 8.0 if args.tpu else 11.0
+    accel = "TpuV5E8" if args.tpu else "NvidiaTeslaT4"
 
     user = ensure_kaggle_auth()
     smoke = cpu_smoke_test()
     for _ in range(args.sessions):
         if args.dry_run and args.preview_cancel:
-            p = plan(user, assume_cancelled=True)
+            p = plan(user, assume_cancelled=True, slots=slots)
         else:
-            p = plan(user, preview=True) if (args.dry_run and args.preview_handover) else plan(user)
-        p = with_drive(p, args.resume_drive)
+            p = plan(user, preview=True, slots=slots) if (args.dry_run and args.preview_handover) else plan(user, slots=slots)
+        if args.dry_run and args.skip_drive_check:
+            if args.resume_drive:
+                p = {"target": p["target"], "source": None, "step": p["step"], "drive": args.resume_drive}
+        else:
+            p = with_drive(p, args.resume_drive)
         args.resume_drive = ""
-        left = gpu_hours_left()
-        hours = min(args.hours, 11.0)
+        left = tpu_hours_left() if args.tpu else gpu_hours_left()
+        hours = min(req_hours, max_hours)
         if left is not None:
-            hours = min(hours, round(left - 0.9, 2))
+            margin_h = 1.0 if args.tpu else 0.9
+            hours = min(hours, round(left - margin_h, 2))
         if hours < 0.5:
-            die("fallback_colab", 3, detail=f"only {left}h GPU quota left")
-        prepare_kaggle_bundle(p, hours, args.batch)
-        info = {**p, "hours": hours, "gpu_hours_left": left}
+            die("fallback_colab", 3, detail=f"only {left}h {'TPU' if args.tpu else 'GPU'} quota left")
+        prepare_kaggle_bundle(
+            p, hours, batch,
+            tpu=args.tpu,
+            tpu_precision=args.tpu_precision,
+            rewarmup_steps=args.tpu_rewarmup,
+            branch=args.branch,
+        )
+        quota_key = "tpu_hours_left" if args.tpu else "gpu_hours_left"
+        info = {**p, "hours": hours, "batch": batch, "accelerator": accel, quota_key: left}
+        if args.tpu:
+            info["tpu_precision"] = args.tpu_precision
+            info["global_batch"] = batch * 8
         if args.dry_run:
             rp = BUILD_DIR / "kaggle_runner.py"
             compile(rp.read_text(), str(rp), "exec")
             m = re.search(r'"commit": "(\w+)"', rp.read_text())
             meta = json.loads((BUILD_DIR / "kernel-metadata.json").read_text())
-            print(json.dumps({"status": "dry_run_ok", "smoke_test": smoke, **info,
-                              "commit": m.group(1) if m else None, "dataset_sources": meta["dataset_sources"]}))
+            print(json.dumps({
+                "status": "dry_run_ok",
+                "smoke_test": smoke,
+                **info,
+                "commit": m.group(1) if m else None,
+                "dataset_sources": meta["dataset_sources"],
+                "kernel_metadata": meta,
+            }))
             return 0
         print(json.dumps({"status": "launching", **info}), flush=True)
-        push(p["target"])
+        push(p["target"], accelerator=accel)
         if args.no_wait:
             return 0
         if wait(p["target"]).get("status") != "complete":
