@@ -9,8 +9,9 @@
 - Expanded curriculum on `curriculum-v2` (/workspace/qixi-curriculum): NumPy material physics (water flow/swim/drown/extinguish, soil dig/hydrate/plant, wood/sand/stone/fire), 9 tasks across Stages 1–4 (materials_physics, body_schema, causal_logic, oneshot_rule, npc_coop, decision_delay, object_qa, idk_calibration, npc_dialogue), fp32-shielded measurable valence + probe heads (~266K params), P1 invariance, legacy ckpt/opt compat, `CURRICULUM.md`
 - CPU tests: 159 passed, 1 skipped in `tests/v2` (19 new curriculum/compat/invariance tests)
 - Drive `qixi_v2_runs/headless/gpu-b-final-step_00008162` complete (15 files, sizes verified)
+- Integrated curriculum and fixed TPU curriculum synchronization on `tpu-path` (9743bdd): 163 passed, 1 skipped in `tests/v2`; TPU worker enables Stage-1 physics by default; queued TPU session remains pinned to 2f11e5b
 ## Next task
-- Merge `curriculum-v2` into `tpu-path` at the next TPU session boundary (before step 20k) and resume from latest checkpoint without restart; optionally enable `train.curriculum.p1_physics: true`
+- At the next TPU session boundary, launch the already-integrated `tpu-path` (9743bdd or later) and resume from latest checkpoint without restart; no further curriculum merge needed
 ## Known issues
 - TPU speed unmeasured until active session logs steps; Drive uploads throttled by shared rclone client ID
 - Enabling `p1_physics: true` mid-P1 adds ~+0.40 initial weighted aux probe loss (core P1 loss continuous via detached probes)
