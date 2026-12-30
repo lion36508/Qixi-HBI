@@ -13,7 +13,7 @@ Config: JSON in the QIXI_CFG environment variable or in the CFG_JSON global.
 """
 import glob,json,os,re,shutil,subprocess,sys,time,traceback
 T0=time.time()
-CFG={"commit":"","hours":11.0,"grace_min":25,"batch":48,"first":20,"every":100,"every_min":30,"fast":2,"tune":[64,96],"tune_gain":1.15,"tune_gb":12.5,"drive":1,"drive_keep":3,"drive_wait_min":20,
+CFG={"commit":"","hours":11.0,"grace_min":25,"batch":48,"first":20,"every":100,"every_min":30,"fast":2,"tune":[64,96],"tune_gain":1.15,"tune_gb":12.5,"drive":1,"drive_keep":3,"drive_wait_min":20,"drive_resume":"",
      "max_steps":0,"expect_step":0,"replay_cap":100000,"replay_mb":900,"retries":2,
      "stall_min":30,"ram_log_min":5,"ram_min_gb":3.0,"host_retries":1,"init_min":45,"run_id":"local","repo":"https://github.com/lion36508/Qixi-HBI"}
 CFG.update(json.loads(os.environ.get("QIXI_CFG") or globals().get("CFG_JSON") or "{}"))
@@ -479,9 +479,18 @@ def main():
     except Exception as e:
       DRV=None; log("drive: setup FAILED:",type(e).__name__,str(e)[:200])
       if not srcs: raise RuntimeError("drive setup failed and no local checkpoint; refusing to restart from 0")
-  if DRV and not srcs:
-    s0,srcs=DRV.fetch_latest(H+"/drive_in")
-    if srcs: log(f"found Drive checkpoint step {s0}")
+  # Resume from the newest checkpoint across Kaggle input and Drive (a cancelled session leaves only Drive).
+  want=CFG["drive_resume"]
+  if want and not DRV: raise RuntimeError(f"resume from Drive {want} requested but Drive is unavailable")
+  if DRV:
+    try: c=DRV.find_latest(0 if want else s0,want)
+    except Exception as e:
+      if want or not srcs or s0<CFG["expect_step"]: raise
+      c=None; log("drive: lookup failed, keeping input checkpoint:",str(e)[:200])
+    if c:
+      if srcs: log(f"using Drive checkpoint {c[0]} instead of input checkpoint {s0}")
+      s0,srcs=DRV.fetch_latest(H+"/drive_in",name=c[1].rsplit("/",1)[1])
+      log(f"found Drive checkpoint step {s0}")
   if DRV and srcs: DRV.seen=max(DRV.seen,s0)
   if s0<CFG["expect_step"]: raise RuntimeError(f"expected checkpoint >= {CFG['expect_step']} under {INP}, found {s0}; refusing to restart")
   report(status="running",resumed_from=s0,work=W)

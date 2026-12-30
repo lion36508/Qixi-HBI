@@ -2,7 +2,8 @@
 
 Layout: <remote>/step_XXXXXXXX/rank{0,1}/step_XXXXXXXX/* plus drive_index.json,
 which is written last and marks the checkpoint complete. Only step_XXXXXXXX
-directories directly under the configured root are ever deleted.
+directories directly under the configured root are ever deleted. Protected copies
+named resume-step_XXXXXXXX are resume candidates but are never pruned.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ ROOT = "gdrive:qixi_v2_runs/headless"
 MARK = "drive_index.json"
 CONF_NAME = "rclone_conf.b64"
 STEP = re.compile(r"^step_(\d{8})/?$")
+CAND = re.compile(r"^(?:resume-)?step_(\d{8})/?$")
 
 
 def _scrub(s):
@@ -124,8 +126,8 @@ class DriveSync:
     def path(self, step):
         return f"{self.root}/step_{step:08d}"
 
-    def index(self, step):
-        code, out, err = self.rc("cat", f"{self.path(step)}/{MARK}", timeout=180)
+    def index(self, step, folder=None):
+        code, out, err = self.rc("cat", f"{folder or self.path(step)}/{MARK}", timeout=180)
         if code:
             if code in (3, 4) or "not found" in err.lower():
                 return None
@@ -137,24 +139,50 @@ class DriveSync:
         return i if i.get("step") == step and i.get("files") else None
 
     # ------------------------------------------------------------ download
-    def fetch_latest(self, dest):
+    def find_latest(self, newer_than=0, name=""):
+        """Newest complete checkpoint above newer_than as (step, folder, index), or None.
+        With 'name' only that folder under the root is considered and it must be complete."""
+        if name:
+            m = CAND.match(name)
+            if not m:
+                raise ValueError(f"not a checkpoint folder name: {name!r}")
+            cands = [(int(m.group(1)), name.rstrip("/"))]
+        else:
+            code, out, err = self.rc("lsf", "--dirs-only", self.root, timeout=180)
+            if code == 3 or (code and "not found" in err.lower()):
+                return None
+            if code:
+                raise RuntimeError(f"listing Drive failed: {err}")
+            cands = sorted(((int(m.group(1)), m.group(0).rstrip("/")) for m in map(CAND.match, out.split()) if m),
+                           reverse=True)
+        for step, n in cands:
+            if step <= newer_than:
+                break
+            folder = f"{self.root}/{n}"
+            i = self.index(step, folder)
+            if i:
+                return step, folder, i
+            if name:
+                raise RuntimeError(f"Drive checkpoint {name} is missing or incomplete")
+        return None
+
+    def fetch_latest(self, dest, newer_than=0, name=""):
         """Download the newest complete checkpoint. Returns (step, [rank dirs]) or (0, [])."""
-        for step in reversed(self.steps()):
-            i = self.index(step)
-            if not i:
-                continue
-            d = os.path.join(dest, f"step_{step:08d}")
-            shutil.rmtree(d, ignore_errors=True)
-            t0 = time.time()
-            self.log(f"drive: downloading checkpoint {step} ({i['bytes'] / 1e9:.2f} GB)")
-            code, _, err = self.rc("copy", self.path(step), d, "--transfers", "8", "--exclude", MARK, timeout=3600)
-            got = _files(d) if os.path.isdir(d) else {}
-            if code or any(got.get(f) != n for f, n in i["files"].items()):
-                raise RuntimeError(f"drive download of {step} failed: {err or 'size mismatch'}")
-            self.seen = self.done = step
-            self.log(f"drive: downloaded checkpoint {step} in {time.time() - t0:.0f}s")
-            return step, [os.path.join(d, f"rank{r}", f"step_{step:08d}") for r in (0, 1)]
-        return 0, []
+        c = self.find_latest(newer_than, name)
+        if not c:
+            return 0, []
+        step, folder, i = c
+        d = os.path.join(dest, f"step_{step:08d}")
+        shutil.rmtree(d, ignore_errors=True)
+        t0 = time.time()
+        self.log(f"drive: downloading checkpoint {step} ({i['bytes'] / 1e9:.2f} GB) from {folder}")
+        code, _, err = self.rc("copy", folder, d, "--transfers", "8", "--exclude", MARK, timeout=3600)
+        got = _files(d) if os.path.isdir(d) else {}
+        if code or any(got.get(f) != n for f, n in i["files"].items()):
+            raise RuntimeError(f"drive download of {step} failed: {err or 'size mismatch'}")
+        self.seen = self.done = step
+        self.log(f"drive: downloaded checkpoint {step} in {time.time() - t0:.0f}s")
+        return step, [os.path.join(d, f"rank{r}", f"step_{step:08d}") for r in (0, 1)]
 
     # ------------------------------------------------------------ upload
     def offer(self, srcs):

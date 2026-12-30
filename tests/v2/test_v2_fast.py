@@ -233,6 +233,34 @@ def test_drive_sync_roundtrip(tmp_path):
         drive_sync.DriveSync("rclone", "", str(tmp_path / "s"), print, "gdrive:qixi_v2_runs/t4")
 
 
+@pytest.mark.skipif(not shutil.which("rclone"), reason="needs rclone")
+def test_drive_resume_choice(tmp_path):
+    import json
+    inp, home, remote = tmp_path / "in", tmp_path / "h", tmp_path / "remote"
+    inp.mkdir(); root = remote / "qixi_v2_runs" / "headless"
+    (inp / drive_sync.CONF_NAME).write_bytes(base64.b64encode(f"[gdrive]\ntype = alias\nremote = {remote}\n".encode()))
+
+    def put(name, s, done=True):
+        files = {}
+        for r in (0, 1):
+            rel = f"rank{r}/step_{s:08d}/core.pt"
+            (root / name / rel).parent.mkdir(parents=True); (root / name / rel).write_bytes(b"x"); files[rel] = 1
+        if done:
+            (root / name / drive_sync.MARK).write_text(json.dumps({"step": s, "bytes": 2, "files": files}))
+    put("resume-step_00000300", 300); put("step_00000200", 200); put("step_00000400", 400, False)
+    put("gpu-a-final-step_00000900", 900)
+    ds = drive_sync.setup(str(inp), str(home), lambda *_: None, keep=1)
+    assert ds.find_latest(300) is None
+    assert ds.find_latest(100)[0] == 300
+    assert ds.fetch_latest(str(tmp_path / "dl"), name="step_00000200")[0] == 200
+    for bad in ("step_00000400", "../t4", "gpu-a-final-step_00000900"):
+        with pytest.raises((RuntimeError, ValueError)):
+            ds.find_latest(name=bad)
+    ds.done = 200; ds._prune()
+    assert (root / "resume-step_00000300").exists()
+    ds.close(1)
+
+
 def test_pipeline_matches_sequential_p1(tmp_path, handle):
     c = _cfg(phases={"p1": 100, "p2": 10, "p3": 10}, ckpt_every=3)
     runs = []
