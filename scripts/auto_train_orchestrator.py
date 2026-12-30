@@ -2,6 +2,8 @@
 
 Two private kernels alternate. Each session mounts the newest checkpoint from the
 other kernel's output (kernel_sources) and leaves its own in /kaggle/working.
+If Google Drive holds a newer complete checkpoint (e.g. after a cancelled session),
+the session resumes from Drive instead.
 
 Usage:
   python scripts/auto_train_orchestrator.py [--dry-run] [--no-wait] [--hours H] [--sessions N]
@@ -31,6 +33,9 @@ TRAINER = "kaggle/headless_train.py"
 INDEX = "qixi_ckpt_index.json"
 # Private Kaggle dataset holding the rclone config used for Drive uploads.
 DRIVE_DATASET = os.environ.get("QIXI_DRIVE_DATASET", "lionebk1india/qixi-rclone-conf").strip()
+DRIVE_ROOT = os.environ.get("QIXI_DRIVE_ROOT", "gdrive:qixi_v2_runs/headless").strip().rstrip("/")
+DRIVE_MARK = "drive_index.json"
+DRIVE_DIR = re.compile(r"^(?:resume-)?step_(\d{8})/?$")
 POLL_SECONDS = 90
 MAX_WAIT_HOURS = 13
 
@@ -146,7 +151,79 @@ def read_json(p: Path):
         return None
 
 
-def plan(user: str, preview: bool = False) -> dict:
+def rclone(*args):
+    try:
+        return subprocess.run(["rclone", "--log-level", "ERROR", "--ask-password=false", "--retries", "3", *args],
+                              text=True, capture_output=True, check=False, timeout=300, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        die("error", stage="drive_lookup", detail=f"rclone {args[0]} timed out")
+
+
+def _missing(r):
+    return r.returncode in (3, 4) or "not found" in (r.stderr or "").lower()
+
+
+def drive_latest(newer_than: int = 0, name: str = ""):
+    """Newest complete Drive checkpoint above newer_than as (step, folder name), or None."""
+    if not DRIVE_DATASET or not DRIVE_ROOT:
+        if name:
+            die("error", stage="drive_lookup", detail="Drive is disabled")
+        return None
+    if not shutil.which("rclone") or (":" in DRIVE_ROOT and DRIVE_ROOT.split(":")[0] + ":" not in rclone("listremotes").stdout.split()):
+        if name:
+            die("error", stage="drive_lookup", detail=f"no local rclone remote for {DRIVE_ROOT}")
+        return None  # the trainer still compares both sources inside the kernel
+    if name:
+        name = name.rstrip("/").removeprefix(DRIVE_ROOT + "/")
+        m = DRIVE_DIR.match(name)
+        if not m:
+            die("error", stage="drive_lookup", detail=f"--resume-drive must be a (resume-)step_XXXXXXXX folder in {DRIVE_ROOT}")
+        cands = [(int(m.group(1)), name)]
+    else:
+        r = rclone("lsf", "--dirs-only", DRIVE_ROOT)
+        if r.returncode:
+            if _missing(r):
+                return None
+            die("error", stage="drive_lookup", detail=r.stderr[-300:])
+        cands = sorted(((int(m.group(1)), m.group(0).rstrip("/")) for m in map(DRIVE_DIR.match, r.stdout.split()) if m),
+                       reverse=True)
+    for step, folder in cands:
+        if step <= newer_than:
+            return None
+        path = f"{DRIVE_ROOT}/{folder}"
+        r = rclone("cat", f"{path}/{DRIVE_MARK}")
+        if r.returncode and not _missing(r):
+            die("error", stage="drive_lookup", detail=r.stderr[-300:])
+        try:
+            idx = json.loads(r.stdout) if not r.returncode else {}
+        except ValueError:
+            idx = {}
+        if idx.get("step") == step and idx.get("files"):
+            r = rclone("lsjson", "-R", "--files-only", path)
+            if r.returncode:
+                die("error", stage="drive_lookup", detail=r.stderr[-300:])
+            got = {e["Path"]: e["Size"] for e in json.loads(r.stdout)}
+            bad = [f for f, n in idx["files"].items() if got.get(f) != n]
+            if bad:
+                die("error", stage="drive_lookup", detail=f"{path} size mismatch: {bad[:3]}")
+            return step, folder
+        if name:
+            die("error", stage="drive_lookup", detail=f"{path} is missing or incomplete")
+    return None
+
+
+def with_drive(p: dict, name: str = "") -> dict:
+    """Prefer Drive when it holds a newer complete checkpoint, or when one is named explicitly."""
+    if p.get("preview_after"):
+        return p
+    c = drive_latest(0 if name else p["step"], name)
+    if not c:
+        return p
+    return {"target": p["target"], "source": None, "step": c[0], "drive": c[1],
+            "kaggle_source": p["source"], "kaggle_step": p["step"]}
+
+
+def plan(user: str, preview: bool = False, assume_cancelled: bool = False) -> dict:
     """Pick the slot to run and the slot holding the newest checkpoint."""
     r = run_cmd(["kaggle", "kernels", "list", "--mine", "--page-size", "100", "--format", "json"])
     if r.returncode != 0:
@@ -167,7 +244,9 @@ def plan(user: str, preview: bool = False) -> dict:
             # Dry run only: show the handover that will follow the running session.
             return {"target": f"{user}/{SLOTS[1] if s == SLOTS[0] else SLOTS[0]}", "source": slug, "step": 0,
                     "preview_after": st}
-        if st in ("running", "queued", "new_script", "unknown"):
+        if assume_cancelled and st in ("running", "queued", "new_script"):
+            continue  # Dry run only: a cancelled session leaves no output.
+        if st in ("running", "queued", "new_script", "unknown", "cancel_requested", "cancelrequested"):
             die("busy", 4, kernel=slug, kernel_status=st)
         with tempfile.TemporaryDirectory() as t:
             run_cmd(["kaggle", "kernels", "output", slug, "-p", t, "-o", "-q", "--page-size", "200",
@@ -204,6 +283,10 @@ def prepare_kaggle_bundle(p: dict, hours: float, batch: int) -> Path:
         body = f.read().decode()
     cfg = {"commit": commit, "hours": hours, "batch": batch, "expect_step": p["step"],
            "run_id": f"run-{int(time.time())}", "repo": repo}
+    if p.get("drive"):
+        if '"drive_resume"' not in body:
+            die("error", stage="bundle", detail=f"trainer at {commit} cannot resume from a named Drive folder")
+        cfg["drive_resume"] = p["drive"]
     # Write the trainer to a real file so torchrun workers can re-execute it.
     runner = (
         "import json, os, subprocess, sys\n"
@@ -236,7 +319,7 @@ def wait(slug: str) -> dict:
     while True:
         time.sleep(POLL_SECONDS)
         st = kernel_status(slug)
-        if st in ("complete", "error") or st.startswith("cancel"):
+        if st in ("complete", "error") or (st.startswith("cancel") and "requested" not in st):
             break
         if time.time() - t0 > MAX_WAIT_HOURS * 3600:
             die("timeout", kernel=slug)
@@ -253,6 +336,10 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="smoke test and build the bundle without pushing")
     ap.add_argument("--preview-handover", action="store_true",
                     help="with --dry-run: preview the handover after a running session")
+    ap.add_argument("--preview-cancel", action="store_true",
+                    help="with --dry-run: plan as if the running session were cancelled")
+    ap.add_argument("--resume-drive", default="", metavar="FOLDER",
+                    help="resume from this Drive folder, e.g. resume-step_00002900")
     ap.add_argument("--no-wait", action="store_true", help="return right after pushing")
     ap.add_argument("--hours", type=float, default=11.0, help="training hours per session (max 11)")
     ap.add_argument("--batch", type=int, default=48, help="batch per GPU")
@@ -262,7 +349,12 @@ def main(argv=None) -> int:
     user = ensure_kaggle_auth()
     smoke = cpu_smoke_test()
     for _ in range(args.sessions):
-        p = plan(user, preview=True) if (args.dry_run and args.preview_handover) else plan(user)
+        if args.dry_run and args.preview_cancel:
+            p = plan(user, assume_cancelled=True)
+        else:
+            p = plan(user, preview=True) if (args.dry_run and args.preview_handover) else plan(user)
+        p = with_drive(p, args.resume_drive)
+        args.resume_drive = ""
         left = gpu_hours_left()
         hours = min(args.hours, 11.0)
         if left is not None:

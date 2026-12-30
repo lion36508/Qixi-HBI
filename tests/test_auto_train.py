@@ -93,3 +93,36 @@ def test_orchestrator_bundle_and_auth_fallback(tmp_path, monkeypatch):
     )
     fresh_meta = json.loads((fresh / "kernel-metadata.json").read_text())
     assert fresh_meta["kernel_sources"] == []
+
+
+def test_orchestrator_prefers_newer_drive_checkpoint(tmp_path, monkeypatch):
+    import shutil
+    if not shutil.which("rclone"):
+        pytest.skip("needs rclone")
+    orch = _load_orchestrator()
+    root = tmp_path / "headless"
+    monkeypatch.setattr(orch, "DRIVE_ROOT", str(root))
+    monkeypatch.setattr(orch, "DRIVE_DATASET", "u/conf")
+    (tmp_path / "rc.conf").write_text("")
+    monkeypatch.setenv("RCLONE_CONFIG", str(tmp_path / "rc.conf"))
+    d = root / "resume-step_00002900"
+    d.mkdir(parents=True)
+    (d / "core.pt").write_bytes(b"abc")
+    (d / "drive_index.json").write_text(json.dumps({"step": 2900, "bytes": 3, "files": {"core.pt": 3}}))
+    (root / "step_00003000").mkdir()
+    p = {"target": "u/b", "source": "u/a", "step": 1868}
+    q = orch.with_drive(p)
+    assert (q["source"], q["step"], q["drive"]) == (None, 2900, "resume-step_00002900")
+    newer = {**p, "step": 2900}
+    assert orch.with_drive(newer) == newer
+    assert orch.with_drive(p, f"{root}/resume-step_00002900/")["step"] == 2900
+    with pytest.raises(SystemExit):
+        orch.with_drive(p, "step_00003000")
+
+    monkeypatch.setattr(orch, "run_cmd", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="abc123\tx\n", stderr=""))
+    monkeypatch.setattr(orch.urllib.request, "urlopen", lambda url, timeout=60: io.BytesIO(b'C = {"drive_resume": ""}\n'))
+    monkeypatch.setattr(orch, "BUILD_DIR", tmp_path / "kb")
+    b = orch.prepare_kaggle_bundle(q, 5.0, 48)
+    runner = (b / "kaggle_runner.py").read_text()
+    assert '"expect_step": 2900' in runner and '"drive_resume": "resume-step_00002900"' in runner
+    assert json.loads((b / "kernel-metadata.json").read_text())["kernel_sources"] == []
