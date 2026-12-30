@@ -362,6 +362,8 @@ def main(argv=None) -> int:
                     help="with --dry-run: plan as if the running session were cancelled")
     ap.add_argument("--resume-drive", default="", metavar="FOLDER",
                     help="resume from this Drive folder, e.g. resume-step_00002900")
+    ap.add_argument("--resume-kernel", default="", metavar="SLUG",
+                    help="resume from this Kaggle kernel output via kernel_sources, e.g. lionebk1india/qixi-v2-gpu-b")
     ap.add_argument("--no-wait", action="store_true", help="return right after pushing")
     ap.add_argument("--tpu", action="store_true", help="build/launch Kaggle TPU v5e-8 session instead of GPU")
     ap.add_argument("--tpu-precision", choices=("bf16", "fp32"), default="bf16",
@@ -390,7 +392,15 @@ def main(argv=None) -> int:
             p = plan(user, assume_cancelled=True, slots=slots)
         else:
             p = plan(user, preview=True, slots=slots) if (args.dry_run and args.preview_handover) else plan(user, slots=slots)
-        if args.dry_run and args.skip_drive_check:
+        if args.resume_kernel:
+            with tempfile.TemporaryDirectory() as _t:
+                run_cmd(["kaggle", "kernels", "output", args.resume_kernel, "-p", _t, "-o", "-q", "--page-size", "200", "--file-pattern", INDEX + "$"])
+                _idx = read_json(Path(_t) / INDEX)
+                if _idx is None:
+                    die("error", stage="resume_kernel", detail=f"could not read {INDEX} from {args.resume_kernel}")
+                p = {"target": p["target"], "source": args.resume_kernel, "step": int(_idx["step"])}
+            args.resume_kernel = ""
+        elif args.dry_run and args.skip_drive_check:
             if args.resume_drive:
                 p = {"target": p["target"], "source": None, "step": p["step"], "drive": args.resume_drive}
         else:
