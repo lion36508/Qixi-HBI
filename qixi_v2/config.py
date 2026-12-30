@@ -332,6 +332,17 @@ class TrainLossWConfig:
     act: float = 1.0
     self: float = 0.1
     nce: float = 0.05
+    valence: float = 0.1
+    mat_prop: float = 0.1
+    self_other: float = 0.1
+    category: float = 0.1
+    idk: float = 0.1
+
+
+@dataclass(frozen=True)
+class TrainCurriculumConfig:
+    enabled: bool = True
+    p1_physics: bool = False
 
 
 @dataclass(frozen=True)
@@ -349,6 +360,7 @@ class TrainConfig:
     warmup: int = 1000
     phases: TrainPhasesConfig = field(default_factory=TrainPhasesConfig)
     loss_w: TrainLossWConfig = field(default_factory=TrainLossWConfig)
+    curriculum: TrainCurriculumConfig = field(default_factory=TrainCurriculumConfig)
     replay_size: int = 200000
     ckpt_every: int = 2000
     max_peak_gb: float = 13.5

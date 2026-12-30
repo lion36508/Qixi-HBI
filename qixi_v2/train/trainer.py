@@ -14,7 +14,7 @@ from ..lifecycle.replay import ReplayBuffer, _de, _ser, collate
 from ..lifecycle.sleep import EWC, SleepConsolidator
 from ..types import MemoryBatch, ScarMatch, tree_map
 from .bank_store import BankStore
-from .checkpoint import core_state, latest, load_core, load_file, read_manifest, save_checkpoint, set_rng_state
+from .checkpoint import core_state, latest, load_core, load_file, load_optimizer_compat, read_manifest, save_checkpoint, set_rng_state
 from .collect import Collector
 from .distributed import DistCtx, all_ok, allreduce_core_grads, bank_range, broadcast_core, shard_fsdp2, swap_halves
 from .losses import CollapseMonitor, LossComputer, auroc, effective_rank, fit_temperature
@@ -191,7 +191,7 @@ class Trainer:
             self.store.release()
         load_core(self.m, load_file(path, "core"))
         ex = load_file(path, "extra")
-        self.opt.load_state_dict(ex["opt"])
+        load_optimizer_compat(self.opt, ex["opt"])
         self.scaler.load_state_dict(ex["scaler"])
         self.step, self.demand, self.veto_on = ex["step"], ex["demand"].clone(), ex["veto_on"]
         self.rng.bit_generator.state = ex["rng_np"]

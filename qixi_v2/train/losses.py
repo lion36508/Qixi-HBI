@@ -132,6 +132,9 @@ def total_loss(terms: dict, cfg):
     w, m = cfg.train.loss_w, cfg.moe
     weights = {"jepa": w.jepa, "roll": w.jepa, "ens": w.ens, "rew": w.rew, "out": w.out, "risk": w.risk,
                "critic": w.critic, "act": w.act, "self": getattr(w, "self"), "nce": w.nce,
+               "valence": getattr(w, "valence", 0.1), "mat_prop": getattr(w, "mat_prop", 0.1),
+               "self_other": getattr(w, "self_other", 0.1), "category": getattr(w, "category", 0.1),
+               "idk": getattr(w, "idk", 0.1),
                "bal": m.w_balance, "zl": m.w_z, "halt": cfg.self_model.halt_kl,
                "gw": cfg.workspace.balance_weight, "spk": cfg.lattice.spike_weight}
     return sum(weights[k] * v for k, v in terms.items() if k in weights)
@@ -256,6 +259,69 @@ class LossComputer:
                 i0 = int(torch.randint(0, T - off, ()))
                 same = None if batch.same_episode is None else batch.same_episode.to(dev)
                 terms["nce"] = nce_loss(m.memory.key(z[:, i0]), m.memory.key(z[:, i0 + off]), cfg.memory.nce_temp, same)
+            # Measurable internal valence head (active in P2/P3 when actor_on=True)
+            if actor_on and hasattr(m, "curriculum"):
+                val_tgt = m.curriculum.valence_target(R, v_slow, S("F_prev") - S("F"), harm)
+                val_pred = S("valence")
+                terms["valence"] = F.mse_loss(val_pred.float(), val_tgt.float())
+                stats["valence_pred"] = val_pred.detach()
+                stats["valence_tgt"] = val_tgt.detach()
+            # Static TPU path: all cores execute the same probes without host synchronization.
+            static_curr = getattr(self, "static_curriculum", False) and hasattr(m, "curriculum")
+            if static_curr and batch.curriculum is None:
+                static_curr = bool(getattr(getattr(cfg.train, "curriculum", None), "enabled", True))
+            if static_curr:
+                zf, Sf = z.detach().float(), Self.detach().float()
+                if batch.curriculum is None:
+                    zeros = torch.zeros(B, T, dtype=torch.float32, device=dev)
+                    cb = {
+                        "mat_props": torch.zeros(B, T, 6, dtype=torch.float32, device=dev),
+                        "cat_id": torch.zeros(B, T, dtype=torch.long, device=dev),
+                        "self_other": zeros, "idk_label": zeros,
+                        "mat_mask": zeros, "self_other_mask": zeros, "cat_mask": zeros, "idk_mask": zeros,
+                    }
+                else:
+                    cb = {k: v.to(dev) for k, v in batch.curriculum.items()}
+                mp = m.curriculum.mat_prop_logits(zf)
+                terms["mat_prop"] = masked_mean(
+                    F.binary_cross_entropy_with_logits(mp, cb["mat_props"].float(), reduction="none").mean(-1),
+                    cb["mat_mask"])
+                so = m.curriculum.self_other_logits(zf, Sf)
+                terms["self_other"] = masked_mean(
+                    F.binary_cross_entropy_with_logits(so, cb["self_other"].float(), reduction="none"),
+                    cb["self_other_mask"])
+                cat = m.curriculum.category_logits(zf)
+                terms["category"] = masked_mean(
+                    F.cross_entropy(cat.reshape(-1, cat.shape[-1]), cb["cat_id"].reshape(-1), reduction="none").view(B, T),
+                    cb["cat_mask"])
+                idk = m.curriculum.idk_logits(zf, Sf)
+                terms["idk"] = masked_mean(
+                    F.binary_cross_entropy_with_logits(idk, cb["idk_label"].float(), reduction="none"),
+                    cb["idk_mask"])
+                stats["curriculum_active"] = torch.stack([
+                    (cb[k].sum() > 0).float()
+                    for k in ("mat_mask", "self_other_mask", "cat_mask", "idk_mask")
+                ])
+            # Grounded curriculum probes (active only when batch carries curriculum targets)
+            elif batch.curriculum is not None and hasattr(m, "curriculum"):
+                cb = {k: v.to(dev) for k, v in batch.curriculum.items()}
+                zf, Sf = z.detach().float(), Self.detach().float()
+                if float(cb["mat_mask"].sum()) > 0:
+                    mp_logits = m.curriculum.mat_prop_logits(zf)
+                    mp_bce = F.binary_cross_entropy_with_logits(mp_logits, cb["mat_props"].float(), reduction="none").mean(-1)
+                    terms["mat_prop"] = masked_mean(mp_bce, cb["mat_mask"])
+                if float(cb["self_other_mask"].sum()) > 0:
+                    so_logits = m.curriculum.self_other_logits(zf, Sf)
+                    so_bce = F.binary_cross_entropy_with_logits(so_logits, cb["self_other"].float(), reduction="none")
+                    terms["self_other"] = masked_mean(so_bce, cb["self_other_mask"])
+                if float(cb["cat_mask"].sum()) > 0:
+                    cat_logits = m.curriculum.category_logits(zf)
+                    cat_ce = F.cross_entropy(cat_logits.reshape(-1, cat_logits.shape[-1]), cb["cat_id"].reshape(-1), reduction="none").view(B, T)
+                    terms["category"] = masked_mean(cat_ce, cb["cat_mask"])
+                if float(cb["idk_mask"].sum()) > 0:
+                    idk_logits = m.curriculum.idk_logits(zf, Sf)
+                    idk_bce = F.binary_cross_entropy_with_logits(idk_logits, cb["idk_label"].float(), reduction="none")
+                    terms["idk"] = masked_mean(idk_bce, cb["idk_mask"])
         for k in ("gw", "bal", "zl"):
             terms[k] = torch.stack([a[k].float() for a in aux]).mean()
         terms["spk"] = (S("spk").mean() - cfg.lattice.spike_target) ** 2

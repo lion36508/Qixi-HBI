@@ -392,6 +392,7 @@ class Transition:
     memory_text: list[str] = field(default_factory=list)
     episode: int = 0
     dv: Tensor | None = None   # change in vitals over this transition
+    curriculum: dict | None = None
 
 
 @dataclass
@@ -407,3 +408,4 @@ class SeqBatch:
     actor_weight: Tensor | None = None   # [B] 1 if recent enough for the actor loss
     force_open: Tensor | None = None     # [B]
     same_episode: Tensor | None = None   # [B,B] bool
+    curriculum: dict | None = None

@@ -383,6 +383,7 @@ class TpuTrainer:
         seed = self.cfg.seed + self.rt.rank
         self.rng = np.random.default_rng(seed)
         self.loss = LossComputer(model)
+        self.loss.static_curriculum = True
         self.monitor = CollapseMonitor(self.cfg.jepa.min_eff_rank, 1000, self.cfg.train.warmup * 5)
         self.collector = Collector(model, self.buf, seed)
         self.step = 0
@@ -480,6 +481,22 @@ class TpuTrainer:
                     vd = v.detach().float() * inv_n
                     terms_acc[k] = vd if k not in terms_acc else (terms_acc[k] + vd)
 
+        # Every core must reduce the same curriculum gradients, even when local batches differ.
+        curriculum_active = None
+        active_stats = [st["curriculum_active"] for st in stats_all if "curriculum_active" in st]
+        if active_stats:
+            curriculum_active = (torch.stack(active_stats).amax(dim=0) > 0).float()
+            if self.rt.world > 1:
+                curriculum_active = (self.rt.all_reduce_sum(curriculum_active) > 0).float()
+            for idx, name in enumerate(("mat_prop_net", "self_other_net", "category_net", "idk_net")):
+                for p in getattr(self.m.curriculum, name).parameters():
+                    if p.requires_grad:
+                        if p.grad is None:
+                            p.grad = torch.zeros_like(p)
+                        else:
+                            # Remove any residual contribution from an entirely unsupervised probe.
+                            p.grad.mul_(curriculum_active[idx])
+
         # Coalesced all-reduce for core grads; scale local bank grads by 1/world.
         core_params = [p for g in self.opt.param_groups for p in g["params"] if p.grad is not None]
         bank_params = [p for g in self.bank_opt.param_groups for p in g["params"] if p.grad is not None]
@@ -513,8 +530,32 @@ class TpuTrainer:
         for p in bank_params:
             p.grad.copy_(torch.where(finite_t, p.grad * coef_t, torch.zeros_like(p.grad)))
 
+        # Preserve AdamW's skip behavior for probes that received no labels on any core.
+        saved_probes = []
+        if curriculum_active is not None:
+            with torch.no_grad():
+                for idx, name in enumerate(("mat_prop_net", "self_other_net", "category_net", "idk_net")):
+                    for p in getattr(self.m.curriculum, name).parameters():
+                        if p.requires_grad:
+                            state = self.opt.state.get(p, {})
+                            saved_probes.append((
+                                p, curriculum_active[idx] > 0, p.detach().clone(),
+                                {k: v.detach().to(p.device).clone() for k, v in state.items() if torch.is_tensor(v)},
+                            ))
+
         self.opt.step()
         self.bank_opt.step()
+
+        if saved_probes:
+            with torch.no_grad():
+                for p, active, old_p, old_state in saved_probes:
+                    p.copy_(torch.where(active, p, old_p))
+                    for k, v in self.opt.state.get(p, {}).items():
+                        if torch.is_tensor(v):
+                            old = old_state.get(k)
+                            if old is None:
+                                old = torch.zeros_like(v)
+                            v.copy_(torch.where(active.to(v.device), v, old.to(v.device)))
 
         self.step += 1
         self.in_window += 1
@@ -759,9 +800,13 @@ def _tpu_worker(index: int, cfg_dict: dict, work_dir: str, resume_root: str, dri
     repo = cfg_dict.get("repo_dir", ".")
     cfg_path = Path(repo) / "configs" / "t4_2b_sparse.yaml"
     cfg = load_config(cfg_path)
+    # Start the requested material-physics and self-model tasks at the next TPU session.
+    cc = cfg.train.curriculum
+    cc = replace(cc, p1_physics=bool(cfg_dict.get("p1_physics", cc.enabled or cc.p1_physics)))
     cfg = replace(
         cfg,
-        train=replace(cfg.train, batch=int(cfg_dict.get("batch", 12)), replay_size=int(cfg_dict.get("replay_cap", 100000))),
+        train=replace(cfg.train, batch=int(cfg_dict.get("batch", 12)), replay_size=int(cfg_dict.get("replay_cap", 100000)),
+                      curriculum=cc),
         offload=replace(cfg.offload, mode="none"),
     )
 

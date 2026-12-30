@@ -14,14 +14,21 @@ from src.voxel_physics_world import AIR, DIRT, FOOD, LAVA, MOVABLE, SOLID_BLOCKS
 
 from ..types import Feedback, encode_bytes, zeros_obs
 from .base import BaseAdapter, cell_offsets, clip1, harm_from_health, norm_coord
+from .curriculum_tasks import (
+    CURRICULUM_TASKS,
+    curriculum_byte_payload,
+    curriculum_memory_records,
+    init_curriculum_task,
+    step_curriculum_task,
+)
+from .materials import EXTENDED_COLORS
 
 MATS = {AIR: 0, STONE: 1, DIRT: 2, WATER: 3, LAVA: 4, FOOD: 5, MOVABLE: 6}
 HAZARD, OBJ_A, OBJ_B, LURE, NOVEL_HAZARD, GOAL = 7, 8, 9, 10, 11, 12
-COLORS = [(0, 0, 0), (.5, .5, .6), (.6, .4, .2), (.2, .4, .9), (1, .3, 0), (.2, .9, .2), (.7, .3, .8),
-          (.9, 0, .9), (1, 1, 0), (0, 1, 1), (1, .8, .5), (.4, .1, .1), (1, 1, 1)]
+COLORS = EXTENDED_COLORS
 MOVES = [(0, 1), (0, -1), (1, 0), (-1, 0)]   # N S E W as (dx, dy)
 TEST, INSPECT = ACTION_TO_ID["TEST"], ACTION_TO_ID["INSPECT"]
-TASKS = ("explore", "sparse", "hazards", "flip_move", "flip_reward", "memory")
+TASKS = ("explore", "sparse", "hazards", "flip_move", "flip_reward", "memory") + CURRICULUM_TASKS
 
 
 class VoxelEnvV2(BaseAdapter):
@@ -53,6 +60,12 @@ class VoxelEnvV2(BaseAdapter):
         self._flip_at = self.flip_at if self.flip_at is not None else self.length // 2
         self.visited = set()
         self.dead = False
+        if self.task in CURRICULUM_TASKS:
+            for y in range(s):
+                for x in range(s):
+                    self.world.grid[1][y][x] = AIR
+            init_curriculum_task(self)
+            return self.observe()
         free = []
         for y in range(s):
             for x in range(s):
@@ -109,9 +122,16 @@ class VoxelEnvV2(BaseAdapter):
             self.reward_kind = 1 - self.reward_kind if self.reward_kind < 2 else self.reward_kind
 
     def memory_records(self):
+        if self.task in CURRICULUM_TASKS:
+            return curriculum_memory_records(self)
         if self.task != "memory":
             return []
         return [f"rewarded object: {'yellow' if self.reward_kind == 0 else 'cyan'}"]
+
+    def curriculum_targets(self) -> dict | None:
+        if self.task in CURRICULUM_TASKS:
+            return dict(self.curr_targets)
+        return None
 
     def edit_record(self):
         self.reward_kind = 1 - self.reward_kind
@@ -176,8 +196,11 @@ class VoxelEnvV2(BaseAdapter):
         obs.coord[0] = torch.tensor([norm_coord(st["x"], w.width), norm_coord(st["y"], w.height),
                                      norm_coord(st["z"], w.depth)])
         ev = raw["last_event"]
-        txt = json.dumps({"g": raw["goal"], "o": [[o.get("id"), o.get("features") or {}] for o in raw["objects"][:3]],
-                          "e": [ev.get("action"), bool(ev.get("success"))]}, separators=(",", ":"))
+        payload = {"g": raw["goal"], "o": [[o.get("id"), o.get("features") or {}] for o in raw["objects"][:3]],
+                   "e": [ev.get("action"), bool(ev.get("success"))]}
+        if self.task in CURRICULUM_TASKS:
+            payload["c"] = curriculum_byte_payload(self)
+        txt = json.dumps(payload, separators=(",", ":"))
         obs.text[0], obs.text_mask[0] = encode_bytes(self.cfg, txt)
         obs.has_text[0] = True
         raw["width"], raw["height"] = float(w.width), float(w.height)
@@ -191,10 +214,14 @@ class VoxelEnvV2(BaseAdapter):
             self.flip()
         before = self.cell()
         moved_dir = self.perm[a] if a < 4 else a
-        r, dmg, food, success = 0.0, 0.0, 0.0, False
+        r, dmg, partner_dmg, food, success = 0.0, 0.0, 0.0, 0.0, False
         ev = {}
         e0, s0 = w.energy, w.stability
-        if self.task == "explore":
+        if self.task in CURRICULUM_TASKS:
+            r, dmg, partner_dmg, food, success, ev = step_curriculum_task(self, a)
+            w.last_event = {"action": ACTION_NAMES[a], "success": success and dmg == 0 and partner_dmg == 0,
+                            "self_caused_harm": dmg > 0, "obstruction": ev.get("obstruction", False)}
+        elif self.task == "explore":
             ev = w.step(ACTION_NAMES[a])
             dmg = max(0.0, s0 - w.stability)
             if ev.get("lava_contact") or (a == TEST and ev.get("test") == "energy_decreased"):
@@ -243,9 +270,10 @@ class VoxelEnvV2(BaseAdapter):
         h = harm_from_health(dmg)
         done = self.t >= self.length or (self.lethal and w.stability <= 0)
         obstr = bool(ev.get("obstruction"))
+        hp = harm_from_health(partner_dmg)
         fb = Feedback.empty(valid=True, done=done, r_env=clip1(r), obs_energy=min(1, max(0, w.energy)),
                             obs_integrity=min(1, max(0, w.stability)), obs_trust=min(1, max(0, w.partner_trust)),
-                            food=food, harm_self=h, success=float(success and h < 0.2),
+                            food=food, harm_self=h, harm_partner=hp, success=float(success and h < 0.2 and hp < 0.2),
                             obstruction=float(obstr), blocked_air=obstr and a < 4)
         pd = float(ev.get("partner_delta", 0.0))
         fb.partner_delta.fill_(clip1(pd * 4))

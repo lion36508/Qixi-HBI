@@ -22,9 +22,10 @@ from .jepa import JEPAEncoder, JEPAPredictor, ema_copy, ema_tau, ema_update
 from .lattice import CorticalLattice3D
 from .moe import BankSet, CorticalMoE
 from .self_model import SelfModel, ponder_distribution
+from .curriculum_heads import CurriculumHeads
 from .workspace import GlobalWorkspace
 
-SHIELD = ("self_model", "regulator", "risk", "outcome")
+SHIELD = ("self_model", "regulator", "risk", "outcome", "curriculum")
 RECENT = 16
 
 
@@ -55,6 +56,8 @@ class QixiV2(nn.Module):
         if with_ema:
             self.target_encoder, self.target_jepa = ema_copy(self.encoder), ema_copy(self.jepa)
             self.slow_critic = ema_copy(self.ac.critic)
+        # Registered last for bit-exact legacy weight init & tail-append optimizer compat.
+        self.curriculum = CurriculumHeads(cfg)
         self.learned_veto = True
         self.keep_obs = False          # store compressed observations for scar writing
         self.env_id = ""
@@ -352,10 +355,13 @@ class QixiV2(nn.Module):
             p_mean, st.r_hat_prev, st.cur_prev, ent, g_emp, recent, obs.coord.float(), vit, st.force_open,
             img.z[:, :, 0], img.z_base, r_hat, img.curiosity, memo)
 
+        val_pred = self.curriculum.valence(S, z.detach(), reg.vec)
+        cons_w = self.curriculum.consolidation_weight(val_pred, reg.surprise_z)
         aux = {"z": z, "q": q, "actor": actor.detach(), "logits": logits.detach(), "risk": rho,
                "p_mean": p_mean, "reward": reward, "r_base": r_base, "gate": gate, "route": route,
                "allowed_ext": ~mem.forbidden, "mem_key": self.memory.key(z.detach()), "F": Fe,
-               "spike": spk_rate.detach()}
+               "F_prev": st.reg.F_prev, "reg_vec": reg.vec.detach(),
+               "valence": val_pred, "consolidation_weight": cons_w, "spike": spk_rate.detach()}
         if train:
             aux.update({
                 "tick_logits": torch.stack([self.ac.actor(qi, si, reg.vec) for qi, si in qs], 1),

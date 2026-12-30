@@ -27,7 +27,7 @@ def test_analytic_2b_param_count():
     c = load_config()
     assert (c.moe.layers, c.moe.n_banks, c.moe.top_k) == (4, 64, 2)
     a = analytic_counts(c)
-    assert a["total"] == 1_965_419_023 and a["active"] == 144_202_255
+    assert a["total"] == 1_965_685_288 and a["active"] == 144_468_520
     assert within_tolerance(a, c)
 
 
