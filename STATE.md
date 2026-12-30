@@ -4,9 +4,11 @@
 - v2 code: `v2-implementation` (GPU), `tpu-path` (TPU v5e-8), `curriculum-v2` (expanded Stages 1–4 curriculum + CURRICULUM.md)
 ## Completed
 - GPU sessions: gpu-b v2 reached step 8162 (loss 3.31); GPU quota 0.53h/30h left (resets Jan 2 09:00 JST)
-- TPU v5e-8 path on `tpu-path` (e40fddc): PJRT 8-core, lossless static MoE, ep2 ckpt merge/save, fp32 masters/AdamW, 60m Drive margin
+- TPU v5e-8 path on `tpu-path` (2f11e5b): PJRT 8-core, lossless static MoE, ep2 ckpt merge/save, fp32 masters/AdamW, 60m Drive margin; in-session autotune, prefetch
+- TPU `lionebk1india/qixi-v2-tpu-a` v1 pushed 02:15 JST Dec 31, QUEUED at 03:02 JST; resumes 8162 from `qixi-v2-gpu-b` output (`--resume-kernel`); do not re-push
 - Expanded curriculum on `curriculum-v2` (/workspace/qixi-curriculum): NumPy material physics (water flow/swim/drown/extinguish, soil dig/hydrate/plant, wood/sand/stone/fire), 9 tasks across Stages 1–4 (materials_physics, body_schema, causal_logic, oneshot_rule, npc_coop, decision_delay, object_qa, idk_calibration, npc_dialogue), fp32-shielded measurable valence + probe heads (~266K params), P1 invariance, legacy ckpt/opt compat, `CURRICULUM.md`
 - CPU tests: 159 passed, 1 skipped in `tests/v2` (19 new curriculum/compat/invariance tests)
+- Drive `qixi_v2_runs/headless/gpu-b-final-step_00008162` complete (15 files, sizes verified)
 ## Next task
 - Merge `curriculum-v2` into `tpu-path` at the next TPU session boundary (before step 20k) and resume from latest checkpoint without restart; optionally enable `train.curriculum.p1_physics: true`
 ## Known issues
