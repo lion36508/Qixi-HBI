@@ -14,11 +14,49 @@ def core_state(model):
     return {k: v for k, v in model.state_dict().items() if ".banks." not in k}
 
 
-def load_core(model, state, strict=True):
+OPTIONAL_HEAD_PREFIXES = ("curriculum.",)
+
+
+def load_core(model, state, strict=True, allow_new_heads=True):
     res = model.load_state_dict(state, strict=False)
     missing = [k for k in res.missing_keys if ".banks." not in k]
+    if allow_new_heads:
+        fresh = [k for k in missing if k.startswith(OPTIONAL_HEAD_PREFIXES)]
+        missing = [k for k in missing if not k.startswith(OPTIONAL_HEAD_PREFIXES)]
+    else:
+        fresh = []
     if strict and (missing or res.unexpected_keys):
         raise RuntimeError(f"state mismatch: missing={missing[:5]} unexpected={res.unexpected_keys[:5]}")
+    return {"fresh_heads": fresh}
+
+
+def load_optimizer_compat(opt, saved_state):
+    """Load AdamW state dict; if new tail params (e.g. curriculum heads) were added,
+    restore all existing parameter moments bit-for-bit and leave new params fresh."""
+    try:
+        opt.load_state_dict(saved_state)
+        return {"partial": False}
+    except ValueError:
+        saved_groups = saved_state.get("param_groups", [])
+        if len(saved_groups) != len(opt.param_groups):
+            raise
+        old_state = saved_state.get("state", {})
+        restored = 0
+        for cur_g, old_g in zip(opt.param_groups, saved_groups):
+            old_ids = old_g["params"]
+            cur_params = cur_g["params"]
+            if len(old_ids) > len(cur_params):
+                raise ValueError(f"saved group has {len(old_ids)} params > current {len(cur_params)}")
+            for idx, (old_pid, p) in enumerate(zip(old_ids, cur_params)):
+                st = old_state.get(old_pid)
+                if st is None:
+                    continue
+                for v in st.values():
+                    if torch.is_tensor(v) and v.dim() > 0 and v.shape != p.shape:
+                        raise ValueError(f"optimizer state shape mismatch at idx {idx}: {v.shape} vs {p.shape}")
+                opt.state[p] = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in st.items()}
+                restored += 1
+        return {"partial": True, "restored": restored}
 
 
 def rng_state():

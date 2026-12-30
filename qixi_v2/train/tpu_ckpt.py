@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 from ..lifecycle.replay import _de, _ser
-from .checkpoint import core_state, latest, load_core, load_file, read_manifest, save_checkpoint, set_rng_state
+from .checkpoint import core_state, latest, load_core, load_file, load_optimizer_compat, read_manifest, save_checkpoint, set_rng_state
 from .optim import BLOCK, M_BOOK, V_BOOK
 
 _SHARD_RE = re.compile(r"^banks_L(\d+)_(\d+)$")
@@ -171,7 +171,7 @@ def load_gpu_ep2_checkpoint(
 
     # 2. Extra state (core optimizer, step, RNG, replay, val, anchors, EWC)
     ex = load_file(primary, "extra")
-    core_opt.load_state_dict(ex["opt"])
+    load_optimizer_compat(core_opt, ex["opt"])
     # Move core optimizer state tensors onto target device in fp32
     for st in core_opt.state.values():
         for k, v in list(st.items()):

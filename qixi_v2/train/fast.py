@@ -375,7 +375,7 @@ class Fast:
         scale = m.ac.ret_scale
         vc, pc, fc = cfg.veto, cfg.policy, m.moe.film_scale
         rec = {kk: [] for kk in ("reward", "r_base", "vit", "S", "r_all", "tick_logits", "haz", "tcap", "idx", "foc",
-                                 "inv", "y_g", "conf", "agency", "u", "spk", "gw_s", "gw_i", "o")}
+                                 "inv", "y_g", "conf", "agency", "u", "F_delta", "valence", "spk", "gw_s", "gw_i", "o")}
         for t in range(T):
             fb = fbin[t]
             forb_t = forb[:, t]
@@ -530,10 +530,12 @@ class Fast:
                     logits = mix_logits(cfg, tl[ar, tcap - 1].detach(), img.q, scale, img.curiosity, reg.cort, r_fast)
                     pr_ = m.veto.apply(logits, rho, scar, forb_t, reg.temp, reg.tau_eff, learned=m.learned_veto).probs
                     pol_ent = -(pr_ * pr_.clamp_min(1e-12).log()).sum(-1) / math.log(A)
+            val_pred = m.curriculum.valence(Sv, zd, reg.vec)
             for kk, v in (("reward", reward), ("r_base", r_base), ("vit", vit), ("S", Sv), ("r_all", r_all),
                           ("tick_logits", tl), ("haz", torch.stack(haz, 1)), ("tcap", tcap),
                           ("idx", torch.stack(idxs, 1)), ("foc", torch.stack(focs, 1)), ("inv", inv), ("y_g", y_g),
-                          ("conf", sel(cls)), ("agency", sel(als)), ("u", prev.u)):
+                          ("conf", sel(cls)), ("agency", sel(als)), ("u", prev.u),
+                          ("F_delta", reg_s.F_prev - Fe), ("valence", val_pred)):
                 rec[kk].append(v)
             a = acts[:, t]
             q_prev, z_prev, v_prev, a_prev, alt_ok = q, zd, v_now, a, ~forb_t
@@ -631,6 +633,31 @@ class Fast:
                 i0 = int(torch.randint(0, T - off, ()))
                 same = None if batch.same_episode is None else batch.same_episode.to(dev)
                 terms["nce"] = LS.nce_loss(m.memory.key(z[:, i0]), m.memory.key(z[:, i0 + off]), cfg.memory.nce_temp, same)
+            if actor_on and hasattr(m, "curriculum"):
+                val_tgt = m.curriculum.valence_target(R, v_slow, St("F_delta"), harm)
+                val_pred = St("valence")
+                terms["valence"] = F.mse_loss(val_pred.float(), val_tgt.float())
+                stats["valence_pred"] = val_pred.detach()
+                stats["valence_tgt"] = val_tgt.detach()
+            if batch.curriculum is not None and hasattr(m, "curriculum"):
+                cb = {k: v.to(dev) for k, v in batch.curriculum.items()}
+                zf, Sf = z.detach().float(), Self.detach().float()
+                if float(cb["mat_mask"].sum()) > 0:
+                    mp_logits = m.curriculum.mat_prop_logits(zf)
+                    mp_bce = F.binary_cross_entropy_with_logits(mp_logits, cb["mat_props"].float(), reduction="none").mean(-1)
+                    terms["mat_prop"] = LS.masked_mean(mp_bce, cb["mat_mask"])
+                if float(cb["self_other_mask"].sum()) > 0:
+                    so_logits = m.curriculum.self_other_logits(zf, Sf)
+                    so_bce = F.binary_cross_entropy_with_logits(so_logits, cb["self_other"].float(), reduction="none")
+                    terms["self_other"] = LS.masked_mean(so_bce, cb["self_other_mask"])
+                if float(cb["cat_mask"].sum()) > 0:
+                    cat_logits = m.curriculum.category_logits(zf)
+                    cat_ce = F.cross_entropy(cat_logits.reshape(-1, cat_logits.shape[-1]), cb["cat_id"].reshape(-1), reduction="none").view(B, T)
+                    terms["category"] = LS.masked_mean(cat_ce, cb["cat_mask"])
+                if float(cb["idk_mask"].sum()) > 0:
+                    idk_logits = m.curriculum.idk_logits(zf, Sf)
+                    idk_bce = F.binary_cross_entropy_with_logits(idk_logits, cb["idk_label"].float(), reduction="none")
+                    terms["idk"] = LS.masked_mean(idk_bce, cb["idk_mask"])
 
         # balance terms for every (t, tick[, layer]) at once
         M, E, k = cfg.workspace.n_modules, cfg.moe.n_banks, cfg.moe.top_k

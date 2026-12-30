@@ -115,7 +115,8 @@ def collate(seqs, cfg, model=None, weights=None, rng=None, pin=False):
                     torch.tensor([[tr.beh_prob for tr in s] for s in seqs]),
                     torch.stack([torch.stack([tr.forbidden for tr in s]) for s in seqs]), mem,
                     None if weights is None else torch.tensor(weights),
-                    torch.rand(B, generator=g) < cfg.fast_weights.force_open_frac, ep[:, None] == ep[None])
+                    torch.rand(B, generator=g) < cfg.fast_weights.force_open_frac, ep[:, None] == ep[None],
+                    RP.collate_curriculum(seqs))
     if pin:
         packed_fb = {dt: (ks, v.pin_memory()) for dt, (ks, v) in packed_fb.items()}
         for n in ("actions", "beh_prob", "forbidden", "actor_weight", "force_open", "same_episode"):
@@ -154,7 +155,7 @@ def collect_p1(c, n_steps, progress):
             o, f = e.step(a)
             blob, done = o.compress(), bool(f.done[0])
             if c.eids[i] in c.buf.open:
-                c.buf.add(Transition(c.blobs[i], blob, ids[i], f, empty, 1 / 8, forb[0], None, list(texts[i]), c.eids[i]))
+                c.buf.add(Transition(c.blobs[i], blob, ids[i], f, empty, 1 / 8, forb[0], None, list(texts[i]), c.eids[i], None, e.curriculum_targets()))
             if done:
                 seq = next((ep for ep in reversed(c.buf.eps) if ep and ep[0].episode == c.eids[i]), None)
                 if seq:

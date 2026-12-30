@@ -4,24 +4,39 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from ..env.curriculum_tasks import (
+    CURRICULUM_TASKS,
+    P1_PHYSICS_TASKS,
+    P2_CURRICULUM_TASKS,
+    P3_CURRICULUM_TASKS,
+    scripted_curriculum_action,
+)
 from ..env.voxel_v2 import VoxelEnvV2
 from ..lifecycle.replay import make_transition, mem_from_texts
 from ..memory.perceiver import pad_batches
 from ..types import Feedback, ScarMatch, cat_rows, tree_map
 
 
-def sample_task(phase: str, progress: float, rng, flip_frac=0.5) -> str:
+def sample_task(phase: str, progress: float, rng, flip_frac=0.5, p1_physics: bool = False, curriculum: bool = True) -> str:
     if phase == "p1":
+        if p1_physics and curriculum:
+            return str(rng.choice(["explore", "sparse", "hazards", *P1_PHYSICS_TASKS]))
         return str(rng.choice(["explore", "sparse", "hazards"]))
     if rng.random() < flip_frac:
         return str(rng.choice(["flip_move", "flip_reward"]))
     pool = ["hazards", "sparse"] + (["memory"] if progress > 0.25 or phase == "p3" else []) \
         + (["explore"] if phase == "p3" else [])
+    if curriculum:
+        pool = pool + list(P1_PHYSICS_TASKS) + list(P2_CURRICULUM_TASKS)
+        if phase == "p3":
+            pool = pool + list(P3_CURRICULUM_TASKS)
     return str(rng.choice(pool))
 
 
 def scripted_action(env, rng) -> int:
     """Simple explorer: drift toward visible goals or objects, mixed with noise."""
+    if env.task in CURRICULUM_TASKS:
+        return scripted_curriculum_action(env, rng)
     if env.objs and rng.random() < 0.6:
         x, y = env.cell()
         cx, cy = min(env.objs, key=lambda c: abs(c[0] - x) + abs(c[1] - y))
@@ -42,7 +57,11 @@ class Collector:
         self.transitions = 0
 
     def _spawn(self):
-        task = sample_task(self.phase, self.progress, self.rng, self.cfg.fast_weights.flip_frac)
+        cc = getattr(self.cfg.train, "curriculum", None)
+        p1_phys = bool(getattr(cc, "p1_physics", False))
+        enabled = bool(getattr(cc, "enabled", True))
+        task = sample_task(self.phase, self.progress, self.rng, self.cfg.fast_weights.flip_frac,
+                           p1_physics=p1_phys, curriculum=enabled)
         env = VoxelEnvV2(self.cfg, task, length=self.length)
         obs = env.reset(int(self.rng.integers(1 << 30)))
         return env, obs, self.buf.new_episode()
@@ -90,7 +109,8 @@ class Collector:
                     pend[0].dv = vit[i] - pend[1]
                 if self.eids[i] in self.buf.open:
                     tr = make_transition(self.blobs[i], blob, ids[i], f, None, self.eids[i],
-                                         float(beh[i, ids[i]]), forb[i], None, texts[i])
+                                         float(beh[i, ids[i]]), forb[i], None, texts[i],
+                                         curriculum=e.curriculum_targets())
                     self.buf.add(tr)
                     if not bool(f.done[0]):
                         self.pending[i] = (tr, vit[i].clone())

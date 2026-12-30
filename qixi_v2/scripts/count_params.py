@@ -9,6 +9,7 @@ import json
 import math
 
 from ..config import REFERENCE_CONFIG, load_config
+from ..env.materials import N_CATEGORIES, N_MAT_PROPS
 
 
 def analytic_counts(cfg) -> dict:
@@ -39,6 +40,13 @@ def analytic_counts(cfg) -> dict:
         "risk": g.risk_members * (l(2 * dz + ds + A, g.risk_hidden) + l(g.risk_hidden, 1)),
         "outcome": l(2 * dz, g.outcome_hidden) + l(g.outcome_hidden, 8),
         "ac": (d + ds + 16) * d + blk(d, p.ffn) + l(d, A) + critic + l(dz, p.bins),
+        "curriculum": (
+            l(ds + dz + 16, min(128, max(32, dz // 4))) + l(min(128, max(32, dz // 4)), 1)
+            + l(dz, min(64, max(16, dz // 8))) + l(min(64, max(16, dz // 8)), N_MAT_PROPS)
+            + l(dz + ds, min(64, max(16, dz // 8))) + l(min(64, max(16, dz // 8)), 1)
+            + l(dz, min(64, max(16, dz // 8))) + l(min(64, max(16, dz // 8)), N_CATEGORIES)
+            + l(dz + ds, min(64, max(16, dz // 8))) + l(min(64, max(16, dz // 8)), 1)
+        ),
     }
     return _summ(shared, 2 * d * moe.bank_hidden + moe.bank_hidden, cfg,
                  shared["encoder"] + shared["jepa"] + critic)

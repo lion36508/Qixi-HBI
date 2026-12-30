@@ -108,13 +108,46 @@ def _de(d):
     return Transition(**d)
 
 
-def make_transition(obs, next_obs, a, fb, fb_prev, eid, beh=1.0, forbidden=None, route=None, texts=(), i=0):
+def make_transition(obs, next_obs, a, fb, fb_prev, eid, beh=1.0, forbidden=None, route=None, texts=(), i=0, curriculum=None):
     cpu = lambda f: None if f is None else Feedback(**{k: v[i:i + 1].detach().cpu().clone() for k, v in vars(f).items()})
     prev = cpu(fb_prev) if fb_prev is not None else Feedback.empty()
     return Transition(obs if isinstance(obs, bytes) else obs.compress(i),
                       next_obs if isinstance(next_obs, bytes) else next_obs.compress(i), int(a), cpu(fb), prev,
                       float(beh), torch.zeros(8, dtype=torch.bool) if forbidden is None else forbidden.cpu().clone(),
-                      None if route is None else route.cpu().clone(), list(texts), eid)
+                      None if route is None else route.cpu().clone(), list(texts), eid, None, curriculum)
+
+
+def collate_curriculum(seqs):
+    if not any(getattr(tr, "curriculum", None) is not None for s in seqs for tr in s):
+        return None
+    B, T = len(seqs), len(seqs[0])
+    mat_props = torch.zeros(B, T, 6, dtype=torch.float32)
+    mat_mask = torch.zeros(B, T, dtype=torch.float32)
+    self_other = torch.zeros(B, T, dtype=torch.float32)
+    self_other_mask = torch.zeros(B, T, dtype=torch.float32)
+    cat_id = torch.zeros(B, T, dtype=torch.long)
+    cat_mask = torch.zeros(B, T, dtype=torch.float32)
+    idk_label = torch.zeros(B, T, dtype=torch.float32)
+    idk_mask = torch.zeros(B, T, dtype=torch.float32)
+    for b, s in enumerate(seqs):
+        for t, tr in enumerate(s):
+            c = getattr(tr, "curriculum", None)
+            if c is None:
+                continue
+            mat_props[b, t] = torch.tensor(c["mat_props"], dtype=torch.float32)
+            mat_mask[b, t] = float(c["mat_mask"])
+            self_other[b, t] = float(c["self_other"])
+            self_other_mask[b, t] = float(c["self_other_mask"])
+            cat_id[b, t] = int(c["cat_id"])
+            cat_mask[b, t] = float(c["cat_mask"])
+            idk_label[b, t] = float(c["idk_label"])
+            idk_mask[b, t] = float(c["idk_mask"])
+    return {
+        "mat_props": mat_props, "mat_mask": mat_mask,
+        "self_other": self_other, "self_other_mask": self_other_mask,
+        "cat_id": cat_id, "cat_mask": cat_mask,
+        "idk_label": idk_label, "idk_mask": idk_mask,
+    }
 
 
 def mem_from_texts(model, texts):
@@ -142,7 +175,8 @@ def collate(seqs, cfg, model=None, weights=None, rng=None) -> SeqBatch:
                     torch.tensor([[tr.beh_prob for tr in s] for s in seqs]),
                     torch.stack([torch.stack([tr.forbidden for tr in s]) for s in seqs]), mem,
                     None if weights is None else torch.tensor(weights),
-                    torch.rand(B, generator=g) < cfg.fast_weights.force_open_frac, ep[:, None] == ep[None])
+                    torch.rand(B, generator=g) < cfg.fast_weights.force_open_frac, ep[:, None] == ep[None],
+                    collate_curriculum(seqs))
 
 
 def compose_sleep_batch(mix, scars, replay, anchors, rng):
