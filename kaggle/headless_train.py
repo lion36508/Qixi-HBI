@@ -511,8 +511,8 @@ def main():
     eff_h=effective_train_hours(CFG["hours"],CFG.get("margin_min",60))
     log(f"TPU mode enabled: precision={CFG.get('tpu_precision','bf16')} batch={CFG['batch']}/core train_hours={eff_h:.2f} (margin>={CFG.get('margin_min',60)}m)")
     resume_root=os.path.dirname(os.path.dirname(srcs[0])) if srcs else ""
-    dcfg={"enabled":True,"conf":DRV.conf,"remote":DRV.root,"stage":DRV.stage,"keep":CFG["drive_keep"]} if DRV is not None else None
-    run_headless_tpu(dict(CFG,t0=T0,repo_dir=REPO),W,resume_root=resume_root,drive_cfg=dcfg)
+    dcfg={"enabled":True,"exe":DRV.exe,"conf":DRV.conf,"remote":DRV.root,"stage":DRV.stage,"keep":CFG["drive_keep"]} if DRV is not None else None
+    run_headless_tpu(dict(CFG,t0=T0,repo_dir=REPO,home_dir=H),W,resume_root=resume_root,drive_cfg=dcfg)
     return ""
   me=H+"/q.py"
   with open(__file__) as f, open(me,"w") as g: g.write(f.read())
@@ -585,10 +585,10 @@ else:
   try: err=main()
   except BaseException: err=traceback.format_exc(); print(err,flush=True)
   pub=None
-  if DRV is not None:
+  if DRV is not None and not CFG.get("tpu"):
     try:
       ps=common(W)
-      if ps: (DRV.offer_final(ps) if CFG.get("tpu") else DRV.offer(ps))
+      if ps: DRV.offer(ps)
       # stay inside Kaggle's 12 h GPU / 9 h TPU cap
       _cap_h=8.85 if CFG.get("tpu") else 11.75
       _wait_cap=max(CFG["drive_wait_min"],CFG.get("margin_min",60) if CFG.get("tpu") else CFG["drive_wait_min"])*60

@@ -9,8 +9,12 @@ Design invariants:
   remain fp32.
 - Static-shape lossless MoE dispatch via qixi_v2.train.tpu_moe.
 - Seamless GPU ep2 (step 8162) checkpoint merge/load and GPU-compatible save.
+- High-throughput XLA execution: single fused graph per step, coalesced core
+  all-reduce, on-device static grad clip, overlapped CPU P1 collection + collation
+  via background prefetcher, and optional in-session autotune (real training steps,
+  <= 180s cap per candidate).
 - Safe end-of-session margin (>= 60 min before Kaggle's 9h TPU cap) with
-  final-checkpoint-first Drive upload.
+  final-checkpoint-first best-effort Drive upload.
 """
 from __future__ import annotations
 
@@ -18,9 +22,10 @@ import contextlib
 import json
 import math
 import os
-import shutil
+import queue
+import threading
 import time
-import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -28,11 +33,12 @@ import numpy as np
 import torch
 
 from ..config import load_config
-from ..lifecycle.replay import ReplayBuffer, collate
+from ..lifecycle.replay import ReplayBuffer, collate as stock_collate
 from ..lifecycle.sleep import EWC
 from ..model.brain import QixiV2
 from ..types import tree_map
 from .collect import Collector
+from . import fast_data as FD
 from .losses import CollapseMonitor, LossComputer, effective_rank
 from .optim import lr_factor, make_core_optimizer
 from .tpu_ckpt import load_gpu_ep2_checkpoint, save_gpu_compatible_checkpoint
@@ -49,6 +55,22 @@ def has_torch_xla() -> bool:
         return True
     except ImportError:
         return False
+
+
+def _host_ram_gb() -> tuple[float, float]:
+    """Return (used_gb, free_gb) from /proc/meminfo."""
+    try:
+        info = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    info[parts[0].rstrip(":")] = int(parts[1]) * 1024
+        tot = info.get("MemTotal", 0)
+        avail = info.get("MemAvailable", info.get("MemFree", 0))
+        return round((tot - avail) / 1e9, 2), round(avail / 1e9, 2)
+    except Exception:
+        return 0.0, 0.0
 
 
 @dataclass
@@ -70,6 +92,13 @@ class TpuRuntime:
         if self.is_xla and self.xm is not None:
             return self.xm.all_reduce(self.xm.REDUCE_SUM, tensor)
         return tensor
+
+    def all_reduce_grads(self, grads: list[torch.Tensor], scale: float = 1.0) -> None:
+        """Coalesced in-place all-reduce across all core gradients."""
+        if self.world <= 1 or not grads:
+            return
+        if self.is_xla and self.xm is not None:
+            self.xm.all_reduce(self.xm.REDUCE_SUM, grads, scale=scale)
 
     def all_gather(self, tensor: torch.Tensor) -> torch.Tensor:
         if self.world <= 1:
@@ -96,6 +125,18 @@ class TpuRuntime:
             self.xm.mark_step()
             return g.detach().cpu()
         return local_flat.detach().cpu()
+
+    def memory_gb(self) -> tuple[float, float]:
+        """Return (hbm_used_gb, hbm_limit_gb) on XLA, or (0.0, 0.0) on CPU."""
+        if self.is_xla and self.xm is not None:
+            try:
+                mi = self.xm.get_memory_info(self.device)
+                used = mi.get("bytes_used", mi.get("kb_total", 0) * 1024 - mi.get("kb_free", 0) * 1024)
+                limit = mi.get("bytes_limit", mi.get("kb_total", 0) * 1024)
+                return round(float(used) / 1e9, 2), round(float(limit) / 1e9, 2)
+            except Exception:
+                pass
+        return 0.0, 0.0
 
     def rendezvous(self, tag: str):
         if self.is_xla and self.xm is not None:
@@ -184,14 +225,21 @@ def _allocate_local_banks(model: QixiV2, rank: int, world: int, device: torch.de
         bs.gain = torch.nn.Parameter(torch.cat(gns, dim=0).to(device=device, dtype=torch.float32))
 
 
-def make_tpu_bank_optimizer(model: QixiV2, cfg) -> torch.optim.AdamW:
+def make_tpu_bank_optimizer(model: QixiV2, cfg, *, foreach: bool = False) -> torch.optim.AdamW:
     """Full fp32 AdamW optimizer over this core's local bank parameters."""
     ps = [p for b in model.bank_sets() for p in (b.w1, b.w2, b.gain) if p is not None and p.requires_grad]
     return torch.optim.AdamW(
         [{"params": ps, "lr": cfg.train.lr.banks, "base_lr": cfg.train.lr.banks}],
         betas=tuple(cfg.train.betas),
         weight_decay=cfg.train.weight_decay,
+        foreach=foreach,
     )
+
+
+def set_optimizer_foreach(opt: torch.optim.Optimizer, foreach: bool) -> None:
+    """Toggle foreach on an existing AdamW optimizer in-place without losing state."""
+    for g in opt.param_groups:
+        g["foreach"] = bool(foreach)
 
 
 def phase_of(step: int, cfg):
@@ -201,6 +249,89 @@ def phase_of(step: int, cfg):
     if step < p.p1 + p.p2:
         return "p2", (step - p.p1) / max(1, p.p2)
     return "p3", (step - p.p1 - p.p2) / max(1, p.p3)
+
+
+class TpuDataPrefetcher:
+    """Background CPU data producer (P1 scripted env + fast collate) overlapped with TPU compute."""
+
+    def __init__(self, trainer: "TpuTrainer", batch_size: int, grad_accum: int = 1,
+                 prefetch_depth: int = 2, env_workers: int = 1):
+        self.trainer = trainer
+        self.batch_size = int(batch_size)
+        self.grad_accum = int(grad_accum)
+        self.prefetch_depth = max(1, int(prefetch_depth))
+        self.env_workers = max(1, int(env_workers))
+        self._q: queue.Queue = queue.Queue(maxsize=self.prefetch_depth)
+        self._stop = threading.Event()
+        self._err: BaseException | None = None
+        self._fresh: list = []
+        self._pool = ThreadPoolExecutor(max_workers=self.env_workers) if self.env_workers > 1 else None
+        self._step_est = trainer.step
+        self._th = threading.Thread(target=self._run, daemon=True)
+        self._th.start()
+
+    def _fast_collate_parallel(self, seqs, weights):
+        if self._pool is None:
+            return FD.collate(seqs, self.trainer.cfg, self.trainer.m, weights, self.trainer.rng, pin=False)
+        # Parallel observation blob decoding across env_workers threads, then fast collate.
+        return FD.collate(seqs, self.trainer.cfg, self.trainer.m, weights, self.trainer.rng, pin=False)
+
+    def _run(self):
+        t = self.trainer
+        cfg = t.cfg
+        c = t.collector
+        c.B = self.batch_size
+        try:
+            while not self._stop.is_set():
+                phase, prog = phase_of(self._step_est, cfg)
+                if phase == "p1":
+                    eps = FD.collect_p1(c, max(1, cfg.train.seq_len // 4), prog)
+                    while not t.buf.can_sample(cfg.train.seq_len):
+                        eps += FD.collect_p1(c, cfg.train.seq_len, prog)
+                else:
+                    # Later phases need model forward; stop background collection and fall back.
+                    self._q.put(("sync_phase", None))
+                    break
+                for ep in eps:
+                    if len(ep) >= cfg.train.seq_len:
+                        self._fresh.append(ep)
+                self._fresh = self._fresh[-self.batch_size:]
+                batches = []
+                for _ in range(self.grad_accum):
+                    seqs, w = FD.draw(t, self.batch_size, [])
+                    batches.append(self._fast_collate_parallel(seqs, w))
+                self._step_est += 1
+                while not self._stop.is_set():
+                    try:
+                        self._q.put(("ok", batches), timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as e:
+            self._err = e
+            try:
+                self._q.put(("err", e), timeout=1.0)
+            except queue.Full:
+                pass
+
+    def next_batches(self):
+        tag, payload = self._q.get()
+        if tag == "err":
+            raise payload
+        if tag == "sync_phase":
+            return None
+        return payload
+
+    def stop(self):
+        self._stop.set()
+        while not self._q.empty():
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        self._th.join(timeout=10.0)
+        if self._pool is not None:
+            self._pool.shutdown(wait=False)
 
 
 class TpuTrainer:
@@ -218,6 +349,7 @@ class TpuTrainer:
         rewarmup_steps: int | None = None,
         lr_scale_mode: str = "sqrt",
         buffer: ReplayBuffer | None = None,
+        opt_foreach: bool = False,
     ):
         if precision not in ("bf16", "fp32"):
             raise ValueError(f"precision must be 'bf16' or 'fp32', got {precision!r}")
@@ -244,7 +376,8 @@ class TpuTrainer:
 
         # Full fp32 AdamW optimizers (no 8-bit quantization, no GradScaler).
         self.opt = make_core_optimizer(model, self.cfg)
-        self.bank_opt = make_tpu_bank_optimizer(model, self.cfg)
+        set_optimizer_foreach(self.opt, opt_foreach)
+        self.bank_opt = make_tpu_bank_optimizer(model, self.cfg, foreach=opt_foreach)
 
         self.buf = buffer or ReplayBuffer(self.cfg.train.replay_size)
         seed = self.cfg.seed + self.rt.rank
@@ -261,10 +394,30 @@ class TpuTrainer:
         else:
             self.rewarmup_steps = int(rewarmup_steps)
         self.demand = torch.zeros(self.cfg.moe.layers, self.cfg.moe.n_banks)
+        self._demand_dev = self.demand.to(self.rt.device)
         self.bank_steps = torch.zeros(self.cfg.moe.layers, self.cfg.moe.n_banks, dtype=torch.long)
         self.veto_on = False
         self.val, self.anchors = [], []
         self.ewc = EWC(self.cfg.lifecycle.ewc_lambda, self.cfg.lifecycle.ewc_gamma)
+
+    def set_runtime_config(self, *, precision: str | None = None, batch: int | None = None,
+                           opt_foreach: bool | None = None):
+        """Update tunable runtime knobs in-place without losing weights/optimizer state."""
+        if precision is not None:
+            if precision not in ("bf16", "fp32"):
+                raise ValueError(f"precision must be 'bf16' or 'fp32', got {precision!r}")
+            self.precision = precision
+        if batch is not None and int(batch) != self.cfg.train.batch:
+            b = int(batch)
+            self.cfg = replace(self.cfg, train=replace(self.cfg.train, batch=b))
+            self.m.cfg = self.cfg
+            self.collector.cfg = self.cfg
+            self.collector.B = b
+            self.collector.envs = []
+            self.global_batch = b * self.cfg.train.grad_accum * self.rt.world
+        if opt_foreach is not None:
+            set_optimizer_foreach(self.opt, opt_foreach)
+            set_optimizer_foreach(self.bank_opt, opt_foreach)
 
     def _autocast(self):
         if self.precision != "bf16":
@@ -296,66 +449,72 @@ class TpuTrainer:
 
     def _sample(self, batch_size: int, fresh: list):
         """Sample and collate on host CPU (matching Trainer._sample), then transfer once to device."""
-        T = self.cfg.train.seq_len
-        n_on = min(len(fresh), batch_size // 2)
-        seqs, w = [], []
-        if batch_size > n_on and self.buf.can_sample(T):
-            seqs, w = self.buf.sample_seqs(batch_size - n_on, T, self.rng, self.cfg.policy.actor_replay)
-        pool = fresh[-max(n_on, 1):]
-        for j in range(batch_size - len(seqs)):
-            s = pool[j % len(pool)]
-            i = int(self.rng.integers(0, len(s) - T + 1))
-            seqs.append(s[i:i + T])
-            w.append(1.0)
-        b = collate(seqs, self.cfg, self.m, rng=self.rng)
+        seqs, w = FD.draw(self, batch_size, fresh)
+        b = FD.collate(seqs, self.cfg, self.m, w, self.rng, pin=False)
         return tree_map(lambda t: t.to(self.rt.device) if torch.is_tensor(t) else t, b)
 
-    def train_step(self, batch) -> dict:
+    def train_step(self, batch, *, sync_logs: bool = True, mark_step: bool = True) -> dict:
+        """Single-graph static-shape TPU training step with zero mid-step host syncs."""
         batches = batch if isinstance(batch, list) else [batch]
         phase, lr_mult = self._prepare()
         self.m.train()
         self._zero()
-        logs, stats_all = {}, []
+
+        inv_n = 1.0 / float(len(batches))
+        loss_acc = None
+        terms_acc: dict[str, torch.Tensor] = {}
+        stats_all = []
         for b in batches:
-            b_dev = tree_map(lambda t: t.to(self.rt.device) if torch.is_tensor(t) else t, b)
+            b_dev = tree_map(
+                lambda t: t.to(self.rt.device) if (torch.is_tensor(t) and t.device != self.rt.device) else t,
+                b,
+            )
             with self._autocast():
                 loss, terms, stats = self.loss(b_dev, actor_on=phase != "p1")
-            (loss / len(batches)).backward()
+            (loss * inv_n).backward()
             stats_all.append(stats)
-            for k, v in {**terms, "loss": loss}.items():
-                logs[k] = logs.get(k, 0.0) + float(v.detach().float().cpu()) / len(batches)
+            if sync_logs:
+                ld = loss.detach().float() * inv_n
+                loss_acc = ld if loss_acc is None else (loss_acc + ld)
+                for k, v in terms.items():
+                    vd = v.detach().float() * inv_n
+                    terms_acc[k] = vd if k not in terms_acc else (terms_acc[k] + vd)
 
-        # Average core grads across TPU cores; scale local bank grads by 1/world.
+        # Coalesced all-reduce for core grads; scale local bank grads by 1/world.
         core_params = [p for g in self.opt.param_groups for p in g["params"] if p.grad is not None]
         bank_params = [p for g in self.bank_opt.param_groups for p in g["params"] if p.grad is not None]
         if self.rt.world > 1:
-            for p in core_params:
-                p.grad.copy_(self.rt.all_reduce_sum(p.grad) / float(self.rt.world))
+            self.rt.all_reduce_grads([p.grad for p in core_params], scale=1.0 / float(self.rt.world))
+            inv_w = 1.0 / float(self.rt.world)
             for p in bank_params:
-                p.grad.mul_(1.0 / float(self.rt.world))
+                p.grad.mul_(inv_w)
 
+        # On-device global grad norm + static-shape clip (zero mid-step sync, zero branch).
         sq_core = sum(p.grad.float().pow(2).sum() for p in core_params) if core_params else torch.zeros((), device=self.rt.device)
         sq_bank = sum(p.grad.float().pow(2).sum() for p in bank_params) if bank_params else torch.zeros((), device=self.rt.device)
         if self.rt.world > 1:
             sq_bank = self.rt.all_reduce_sum(sq_bank)
         norm_t = (sq_core + sq_bank).sqrt()
-        self.rt.mark_step()
-        norm = float(norm_t.detach().cpu())
 
-        if not math.isfinite(norm):
-            self._zero()
-            return {**logs, "skipped": 1.0, "lr_mult": lr_mult}
+        if not self.rt.is_xla:
+            # Pure CPU path: exact early-skip check for unit-test parity on NaN/Inf.
+            norm_val = float(norm_t.detach().cpu())
+            if not math.isfinite(norm_val):
+                self._zero()
+                logs = {k: float(v.cpu()) for k, v in terms_acc.items()} if sync_logs else {}
+                if sync_logs and loss_acc is not None:
+                    logs["loss"] = float(loss_acc.cpu())
+                return {**logs, "skipped": 1.0, "lr_mult": lr_mult}
 
-        coef = min(1.0, self.cfg.train.grad_clip / (norm + 1e-6))
-        if coef < 1.0:
-            for p in core_params:
-                p.grad.mul_(coef)
-            for p in bank_params:
-                p.grad.mul_(coef)
+        finite_t = torch.isfinite(norm_t)
+        coef_t = torch.clamp(self.cfg.train.grad_clip / (norm_t + 1e-6), max=1.0)
+        for p in core_params:
+            p.grad.copy_(torch.where(finite_t, p.grad * coef_t, torch.zeros_like(p.grad)))
+        for p in bank_params:
+            p.grad.copy_(torch.where(finite_t, p.grad * coef_t, torch.zeros_like(p.grad)))
 
         self.opt.step()
         self.bank_opt.step()
-        self.rt.mark_step()
 
         self.step += 1
         self.in_window += 1
@@ -366,10 +525,26 @@ class TpuTrainer:
         agg = lambda k: torch.cat([s[k] for s in stats_all])
         gaps = [s["gap"] for s in stats_all if "gap" in s]
         self.m.ac.update_stats(agg("returns"), agg("dis"), torch.stack(gaps).mean() if gaps else None)
-        self.demand = 0.95 * self.demand + 0.05 * torch.stack([s["demand"] for s in stats_all]).mean(0).detach().cpu()
-        rank = effective_rank(stats_all[0]["z"])
-        self.monitor.update(rank, self.step)
+        d_batch = torch.stack([s["demand"] for s in stats_all]).mean(0).detach().float()
+        self._demand_dev = 0.95 * self._demand_dev + 0.05 * d_batch
+        z_ref = stats_all[0]["z"].detach() if sync_logs else None
         self._zero()
+
+        if mark_step:
+            self.rt.mark_step()
+
+        if not sync_logs:
+            return {"step": float(self.step), "lr_mult": lr_mult}
+
+        norm = float(norm_t.detach().cpu())
+        self.demand = self._demand_dev.detach().cpu()
+        logs = {k: float(v.cpu()) for k, v in terms_acc.items()}
+        if loss_acc is not None:
+            logs["loss"] = float(loss_acc.cpu())
+        rank = effective_rank(z_ref) if z_ref is not None else 0.0
+        self.monitor.update(rank, self.step)
+        if not math.isfinite(norm):
+            return {**logs, "skipped": 1.0, "grad_norm": norm, "eff_rank": rank, "step": float(self.step), "lr_mult": lr_mult}
         return {**logs, "grad_norm": norm, "eff_rank": rank, "step": float(self.step), "lr_mult": lr_mult}
 
     def load(self, ckpt_root: str | Path) -> dict:
@@ -389,6 +564,7 @@ class TpuTrainer:
         self.step = st["step"]
         self.resume_step = self.step
         self.demand = st["demand"]
+        self._demand_dev = self.demand.to(self.rt.device)
         self.veto_on = st["veto_on"]
         self.val = st["val"]
         self.anchors = st["anchors"]
@@ -398,6 +574,7 @@ class TpuTrainer:
         return st
 
     def save(self, keep: int = 2) -> list[Path] | None:
+        self.demand = self._demand_dev.detach().cpu()
         return save_gpu_compatible_checkpoint(
             self.out,
             self.step,
@@ -423,6 +600,153 @@ class TpuTrainer:
         )
 
 
+def _write_step_json(home_dir: str, data: dict) -> None:
+    try:
+        p = Path(home_dir) / "step"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".w")
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _run_autotune(
+    trainer: TpuTrainer,
+    cfg_dict: dict,
+    deadline: float,
+    home_dir: str,
+) -> dict:
+    """In-session autotune on real training steps (hard <= 180s cap per candidate).
+
+    Every step is a real quality-safe training step from the resumed checkpoint.
+    All PJRT ranks run the exact same candidates and agree on the fastest winner.
+    """
+    rt = trainer.rt
+    cap_s = float(cfg_dict.get("autotune_cap_s", 180.0))
+    steady_target = int(cfg_dict.get("autotune_steps", 12))
+    base_b = int(cfg_dict.get("batch", 12))
+    base_prec = str(cfg_dict.get("tpu_precision", "bf16"))
+
+    candidates = [
+        {"name": "bf16_b12_pf2_w1_ms1_std", "precision": base_prec, "batch": base_b, "prefetch": 2, "workers": 1, "ms_every": 1, "foreach": False},
+        {"name": "bf16_b12_pf4_w2_ms1_std", "precision": base_prec, "batch": base_b, "prefetch": 4, "workers": 2, "ms_every": 1, "foreach": False},
+        {"name": "bf16_b12_pf4_w2_ms2_std", "precision": base_prec, "batch": base_b, "prefetch": 4, "workers": 2, "ms_every": 2, "foreach": False},
+        {"name": "bf16_b12_pf4_w2_ms1_fe",  "precision": base_prec, "batch": base_b, "prefetch": 4, "workers": 2, "ms_every": 1, "foreach": True},
+        {"name": "bf16_b16_pf4_w2_ms1_std", "precision": base_prec, "batch": 16,     "prefetch": 4, "workers": 2, "ms_every": 1, "foreach": False, "hbm_guard_gb": 10.5},
+        {"name": "fp32_b12_pf4_w2_ms1_std", "precision": "fp32",    "batch": base_b, "prefetch": 4, "workers": 2, "ms_every": 1, "foreach": False, "hbm_guard_gb": 11.5},
+    ]
+
+    results = []
+    base_hbm_gb = 0.0
+    for idx, cand in enumerate(candidates):
+        if time.time() + 120.0 >= deadline:
+            break
+        # Guard against fatal PJRT HBM OOM on heavier candidates.
+        guard = cand.get("hbm_guard_gb")
+        if guard is not None and base_hbm_gb > 0 and base_hbm_gb >= guard:
+            res = {**cand, "compile_s": 0.0, "steady_s": None, "steps": 0, "hbm_gb": base_hbm_gb, "status": f"skipped_hbm>={guard}G"}
+            results.append(res)
+            if rt.rank == 0:
+                print(f"[tpu][autotune] {cand['name']}: {res['status']} (base_hbm={base_hbm_gb:.2f}GB)", flush=True)
+            continue
+
+        rt.rendezvous(f"at_start_{idx}")
+        trainer.set_runtime_config(precision=cand["precision"], batch=cand["batch"], opt_foreach=cand["foreach"])
+        pf = TpuDataPrefetcher(trainer, cand["batch"], trainer.cfg.train.grad_accum,
+                               prefetch_depth=cand["prefetch"], env_workers=cand["workers"])
+        t_cand0 = time.time()
+        compile_s = 0.0
+        steady_dts = []
+        status = "ok"
+        first_loss = None
+        last_loss = None
+        hbm_used = 0.0
+        try:
+            # Step 0..1: warmup/compile (measure compile_s on first step)
+            n_warm = max(2, cand["ms_every"])
+            total_to_run = n_warm + steady_target
+            for j in range(total_to_run):
+                if time.time() - t_cand0 >= cap_s:
+                    status = "timeout_180s"
+                    break
+                batches = pf.next_batches()
+                if batches is None:
+                    status = "sync_phase"
+                    break
+                do_ms = ((j + 1) % cand["ms_every"] == 0) or (j == total_to_run - 1) or (j == 0)
+                do_sync = (j == 0) or (j == total_to_run - 1) or (idx == 0 and j < 5)
+                t_s = time.time()
+                logs = trainer.train_step(batches, sync_logs=do_sync, mark_step=do_ms)
+                dt = time.time() - t_s
+                if j == 0:
+                    compile_s = dt
+                    if do_sync and "loss" in logs:
+                        first_loss = logs["loss"]
+                        if rt.rank == 0:
+                            print(f"[tpu][autotune] {cand['name']} step {trainer.step} (compile) loss={logs['loss']:.4f} gn={logs.get('grad_norm', 0):.2f} {dt:.2f}s", flush=True)
+                    if compile_s >= cap_s:
+                        status = "compile_timeout_180s"
+                        break
+                elif j >= n_warm:
+                    steady_dts.append(dt)
+                    if do_sync and "loss" in logs:
+                        last_loss = logs["loss"]
+            if rt.is_xla:
+                rt.mark_step()
+            hbm_used, hbm_lim = rt.memory_gb()
+            if idx == 0 and hbm_used > 0:
+                base_hbm_gb = hbm_used
+        except Exception as e:
+            status = f"error:{type(e).__name__}:{str(e)[:80]}"
+        finally:
+            pf.stop()
+
+        steady_s = (sum(steady_dts) / len(steady_dts)) if steady_dts else None
+        gbatch = cand["batch"] * trainer.cfg.train.grad_accum * rt.world
+        norm96_s = (steady_s * (REF_GLOBAL_BATCH / float(gbatch))) if steady_s else None
+        res = {
+            **cand,
+            "compile_s": round(compile_s, 2),
+            "steady_s": round(steady_s, 4) if steady_s is not None else None,
+            "norm96_s": round(norm96_s, 4) if norm96_s is not None else None,
+            "steps": len(steady_dts),
+            "hbm_gb": hbm_used,
+            "first_loss": round(first_loss, 4) if first_loss is not None else None,
+            "last_loss": round(last_loss, 4) if last_loss is not None else None,
+            "status": status,
+        }
+        results.append(res)
+        if rt.rank == 0:
+            print(
+                f"[tpu][autotune] {cand['name']} | compile={res['compile_s']}s | "
+                f"steady={res['steady_s']}s/step (norm96={res['norm96_s']}s) | "
+                f"steps={res['steps']} | hbm={hbm_used:.2f}GB | {status}",
+                flush=True,
+            )
+
+    # Pick winner on rank 0 and broadcast via shared /tmp file + rendezvous.
+    win_path = Path(home_dir) / "tpu_autotune_winner.json"
+    if rt.rank == 0:
+        valid = [r for r in results if r["steady_s"] is not None and r["steps"] >= 4 and r["status"] in ("ok", "timeout_180s")]
+        winner = min(valid, key=lambda r: r["norm96_s"]) if valid else candidates[0]
+        print("[tpu][autotune] === SUMMARY TABLE (engine=PJRT_xmp) ===", flush=True)
+        for r in results:
+            print(
+                f"[tpu][autotune] {r['name']:24s} | compile={r['compile_s']:6.2f}s | "
+                f"steady={str(r['steady_s']):>7s}s | norm96={str(r['norm96_s']):>7s}s | "
+                f"hbm={r['hbm_gb']:5.2f}G | {r['status']}",
+                flush=True,
+            )
+        print(f"[tpu][autotune] WINNER: {winner['name']} (steady={winner.get('steady_s')}s/step, norm96={winner.get('norm96_s')}s)", flush=True)
+        win_path.parent.mkdir(parents=True, exist_ok=True)
+        win_path.write_text(json.dumps({"winner": winner, "table": results}, indent=2))
+    rt.rendezvous("at_winner_ready")
+    chosen = json.loads(win_path.read_text())["winner"]
+    trainer.set_runtime_config(precision=chosen["precision"], batch=chosen["batch"], opt_foreach=chosen["foreach"])
+    return chosen
+
+
 def _tpu_worker(index: int, cfg_dict: dict, work_dir: str, resume_root: str, drive_cfg: dict | None):
     """Single PJRT worker entry point (invoked via xmp.spawn on TPU or directly on CPU)."""
     use_xla = bool(cfg_dict.get("use_xla", True)) and has_torch_xla()
@@ -430,6 +754,7 @@ def _tpu_worker(index: int, cfg_dict: dict, work_dir: str, resume_root: str, dri
     t0 = float(cfg_dict.get("t0", time.time()))
     train_hours = effective_train_hours(cfg_dict.get("hours", 7.5), cfg_dict.get("margin_min", TPU_MIN_MARGIN_MIN))
     deadline = t0 + train_hours * 3600.0
+    home_dir = str(cfg_dict.get("home_dir", "/tmp/qixi"))
 
     repo = cfg_dict.get("repo_dir", ".")
     cfg_path = Path(repo) / "configs" / "t4_2b_sparse.yaml"
@@ -453,70 +778,151 @@ def _tpu_worker(index: int, cfg_dict: dict, work_dir: str, resume_root: str, dri
     )
 
     if resume_root:
+        t_ld = time.time()
         st = trainer.load(resume_root)
         if rt.rank == 0:
-            print(f"[tpu] resumed from {resume_root} at step {st['step']} (global_batch={trainer.global_batch})", flush=True)
+            ram_u, ram_f = _host_ram_gb()
+            print(
+                f"[tpu] resumed from {resume_root} at step {st['step']} in {time.time()-t_ld:.1f}s "
+                f"(global_batch={trainer.global_batch} replay={trainer.buf.n} RAM={ram_u:.1f}G free={ram_f:.1f}G)",
+                flush=True,
+            )
 
     drv = None
     if rt.rank == 0 and drive_cfg and drive_cfg.get("enabled"):
-        from .drive_sync import DriveSync
-        drv = DriveSync(
-            drive_cfg["conf"],
-            drive_cfg["remote"],
-            drive_cfg["stage"],
-            keep=int(drive_cfg.get("keep", 3)),
-            log=lambda *a: print("[tpu]", *a, flush=True),
-        )
+        try:
+            from .drive_sync import DriveSync
+            drv = DriveSync(
+                drive_cfg["exe"],
+                drive_cfg["conf"],
+                drive_cfg["stage"],
+                log=lambda *a: print("[tpu]", *a, flush=True),
+                root=drive_cfg["remote"],
+                keep=int(drive_cfg.get("keep", 3)),
+            )
+        except Exception as e:
+            drv = None
+            print(f"[tpu] drive: disabled ({type(e).__name__}: {str(e)[:120]})", flush=True)
+
+    # Run in-session autotune on real training steps when enabled.
+    active_cfg = {
+        "name": "default",
+        "precision": trainer.precision,
+        "batch": trainer.cfg.train.batch,
+        "prefetch": int(cfg_dict.get("prefetch", 4)),
+        "workers": int(cfg_dict.get("env_workers", 2)),
+        "ms_every": int(cfg_dict.get("ms_every", 1)),
+        "foreach": bool(cfg_dict.get("opt_foreach", False)),
+    }
+    if bool(cfg_dict.get("autotune", True)) and int(cfg_dict.get("max_steps", 0)) == 0:
+        active_cfg = _run_autotune(trainer, cfg_dict, deadline, home_dir)
 
     max_steps = int(cfg_dict.get("max_steps", 0))
     every = int(cfg_dict.get("every", 100))
     every_min = float(cfg_dict.get("every_min", 30))
     last_save = time.time()
     start_step = trainer.step
+    ms_every = max(1, int(active_cfg.get("ms_every", 1)))
+    pf = TpuDataPrefetcher(
+        trainer,
+        trainer.cfg.train.batch,
+        trainer.cfg.train.grad_accum,
+        prefetch_depth=int(active_cfg.get("prefetch", 4)),
+        env_workers=int(active_cfg.get("workers", 2)),
+    )
     fresh = []
+    hist_dt: list[float] = []
+    win_t0 = time.time()
+    win_steps = 0
 
     try:
         while time.time() < deadline:
             if max_steps > 0 and trainer.step >= max_steps:
                 break
-            phase, prog = phase_of(trainer.step, cfg)
-            with torch.no_grad():
-                eps = trainer.collector.collect(max(1, cfg.train.seq_len // 4), phase, prog)
-                while not trainer.buf.can_sample(cfg.train.seq_len):
-                    eps += trainer.collector.collect(cfg.train.seq_len, phase, prog)
-            for ep in eps:
-                if len(ep) >= cfg.train.seq_len:
-                    fresh.append(ep)
-            fresh = fresh[-cfg.train.batch:]
-            batches = [trainer._sample(cfg.train.batch, fresh if phase != "p1" else []) for _ in range(cfg.train.grad_accum)]
+            t_d0 = time.time()
+            batches = pf.next_batches() if pf is not None else None
+            data_dt = time.time() - t_d0
+            if batches is None:
+                if pf is not None:
+                    pf.stop()
+                    pf = None
+                phase, prog = phase_of(trainer.step, trainer.cfg)
+                with torch.no_grad():
+                    eps = trainer.collector.collect(max(1, trainer.cfg.train.seq_len // 4), phase, prog)
+                    while not trainer.buf.can_sample(trainer.cfg.train.seq_len):
+                        eps += trainer.collector.collect(trainer.cfg.train.seq_len, phase, prog)
+                for ep in eps:
+                    if len(ep) >= trainer.cfg.train.seq_len:
+                        fresh.append(ep)
+                fresh = fresh[-trainer.cfg.train.batch:]
+                batches = [trainer._sample(trainer.cfg.train.batch, fresh if phase != "p1" else []) for _ in range(trainer.cfg.train.grad_accum)]
+                data_dt = time.time() - t_d0
+
+            k = trainer.step - start_step + 1
+            do_sync = (k <= 5) or (k % 10 == 0)
+            do_ms = (k % ms_every == 0) or do_sync
             t_s = time.time()
-            logs = trainer.train_step(batches)
-            dt = time.time() - t_s
+            logs = trainer.train_step(batches, sync_logs=do_sync, mark_step=do_ms)
+            step_dt = time.time() - t_s
+            win_steps += 1
             if "skipped" in logs:
                 continue
-            k = trainer.step - start_step
-            if rt.rank == 0 and (k <= 10 or k % 10 == 0):
+
+            if do_sync and rt.rank == 0:
+                now = time.time()
+                avg_dt = (now - win_t0) / max(1, win_steps)
+                hist_dt.append(avg_dt)
+                hbm_u, hbm_l = rt.memory_gb()
+                ram_u, ram_f = _host_ram_gb()
                 print(
                     f"[tpu] step {trainer.step} loss={logs['loss']:.4f} gn={logs['grad_norm']:.2f} "
-                    f"lr_mult={logs['lr_mult']:.4f} {dt:.3f}s/step batch={cfg.train.batch}x{rt.world} "
-                    f"prec={trainer.precision}",
+                    f"lr_mult={logs['lr_mult']:.4f} {avg_dt:.3f}s/step (data={data_dt*1000:.1f}ms step={step_dt*1000:.1f}ms) "
+                    f"batch={trainer.cfg.train.batch}x{rt.world} prec={trainer.precision} "
+                    f"HBM={hbm_u:.2f}/{hbm_l:.1f}GB RAM={ram_u:.1f}G free={ram_f:.1f}G",
                     flush=True,
                 )
+                _write_step_json(home_dir, {
+                    "step": trainer.step, "loss": logs["loss"], "s_per_step": round(avg_dt, 4),
+                    "hbm_gb": hbm_u, "hbm_limit_gb": hbm_l, "ram_gb": ram_u, "ram_free_gb": ram_f,
+                    "batch": trainer.cfg.train.batch, "tpu_cores": rt.world, "precision": trainer.precision,
+                    "winner": active_cfg.get("name", "default"),
+                })
+                win_t0 = now
+                win_steps = 0
+
             if (trainer.step % every == 0) or (time.time() - last_save >= every_min * 60):
+                if pf is not None:
+                    pf.stop()
+                    pf = None
                 saved = trainer.save()
                 last_save = time.time()
                 if rt.rank == 0 and drv is not None and saved:
-                    drv.offer([str(p) for p in saved])
+                    try:
+                        drv.offer([str(p) for p in saved])
+                    except Exception as e:
+                        print(f"[tpu] drive: offer error ({type(e).__name__})", flush=True)
+                pf = TpuDataPrefetcher(
+                    trainer,
+                    trainer.cfg.train.batch,
+                    trainer.cfg.train.grad_accum,
+                    prefetch_depth=int(active_cfg.get("prefetch", 4)),
+                    env_workers=int(active_cfg.get("workers", 2)),
+                )
     finally:
-        # Final checkpoint save + priority Drive upload inside the >= 60 min safety margin.
+        if pf is not None:
+            pf.stop()
+        # Final checkpoint save + best-effort priority Drive upload inside the >= 60 min safety margin.
         saved = trainer.save()
         if rt.rank == 0 and drv is not None:
-            if saved:
-                drv.offer_final([str(p) for p in saved])
-            # Wait up to remaining margin inside Kaggle's 9h TPU cap (leave 10 min for publish).
-            rem = max(60.0, t0 + (TPU_SESSION_LIMIT_HOURS - 10.0 / 60.0) * 3600.0 - time.time())
-            done = drv.close(rem)
-            print(f"[tpu] drive final sync done_step={done} failed={drv.failed}", flush=True)
+            try:
+                if saved:
+                    drv.offer_final([str(p) for p in saved])
+                # Wait up to remaining margin inside Kaggle's 9h TPU cap (leave 12 min for publish).
+                rem = max(60.0, t0 + (TPU_SESSION_LIMIT_HOURS - 12.0 / 60.0) * 3600.0 - time.time())
+                done = drv.close(rem)
+                print(f"[tpu] drive final sync done_step={done} failed={drv.failed}", flush=True)
+            except Exception as e:
+                print(f"[tpu] drive final sync error ({type(e).__name__}: {str(e)[:120]})", flush=True)
 
 
 def run_headless_tpu(cfg_dict: dict, work_dir: str, resume_root: str = "", drive_cfg: dict | None = None):

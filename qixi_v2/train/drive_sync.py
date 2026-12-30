@@ -119,7 +119,7 @@ class DriveSync:
         self.th.start()
 
     def rc(self, *args, timeout=600, track=False):
-        cmd = [self.exe, "--config", self.conf, "--ask-password=false", "--retries", "3", *args]
+        cmd = [self.exe, "--config", self.conf, "--ask-password=false", "--retries", "3", "--low-level-retries", "5", "--tpslimit", "1", "--tpslimit-burst", "2", *args]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
                              env={**os.environ, "GOMEMLIMIT": os.environ.get("GOMEMLIMIT", "600MiB")})
         if track:
