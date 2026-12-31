@@ -15,6 +15,7 @@ Design invariants:
 from __future__ import annotations
 
 import contextlib
+import functools
 import gc
 import json
 import math
@@ -80,9 +81,10 @@ class NativeTpuRuntime:
     xm: object = None
 
     def mark_step(self):
-        tpu_mod = getattr(torch, "tpu", None)
-        if tpu_mod is not None and hasattr(tpu_mod, "synchronize"):
-            tpu_mod.synchronize()
+        try:
+            torch.accelerator.synchronize()
+        except Exception:
+            pass
 
     def empty_cache(self):
         tpu_mod = getattr(torch, "tpu", None)
@@ -118,7 +120,6 @@ def make_colab_tpu_runtime(*, require_tpu: bool = True):
         probe = (torch.ones((2, 2), device=dev, dtype=torch.bfloat16) @ torch.ones((2, 2), device=dev, dtype=torch.bfloat16)).sum().item()
         if not math.isfinite(probe):
             raise RuntimeError(f"torch_tpu probe returned non-finite value: {probe}")
-        return NativeTpuRuntime(device=dev)
     except Exception as e:
         if has_torch_xla():
             rt = make_runtime(use_xla=True)
@@ -129,6 +130,10 @@ def make_colab_tpu_runtime(*, require_tpu: bool = True):
                 f"TPU device initialization FAILED (refusing silent CPU fallback): {type(e).__name__}: {e}"
             ) from e
         return make_runtime(use_xla=False)
+
+    from ..ops.tpu_compat import install_tpu_compat
+    install_tpu_compat()
+    return NativeTpuRuntime(device=dev)
 
 
 class HostOffloadBankAdamW:
@@ -630,6 +635,21 @@ def _parse_jst_target(hhmm: str, now_ts: float) -> float:
     return tgt.timestamp()
 
 
+def _cleanup_tpu_fallback(fn):
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        from . import tpu_cpu_fallback as fb
+        preexisting = fb._MODE is not None
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            if not preexisting and fb._MODE is not None:
+                fb.disable()
+                fb.report()
+    return wrapped
+
+
+@_cleanup_tpu_fallback
 def run_colab_tpu(
     *,
     repo_dir: str,
@@ -675,6 +695,13 @@ def run_colab_tpu(
     rt = make_colab_tpu_runtime(require_tpu=require_tpu)
     if require_tpu and rt.device.type not in ("tpu", "xla"):
         raise RuntimeError(f"Expected TPU device, got {rt.device} — refusing CPU fallback")
+
+    if rt.device.type == "tpu":
+        from ..ops.tpu_compat import install_tpu_compat
+        install_tpu_compat()
+        if os.environ.get("QIXI_TPU_FALLBACK", "1").strip() != "0":
+            from . import tpu_cpu_fallback
+            tpu_cpu_fallback.enable()
 
     ncpu = os.cpu_count() or 4
     torch.set_num_threads(max(1, ncpu - 2))

@@ -9,6 +9,7 @@ from torch import Tensor, nn
 from src.qixi.actions import REST_ID
 
 from ..ops.bitlinear import BitResidualBlock
+from ..ops.tpu_compat import logaddexp as compat_logaddexp
 from ..ops.norms import TwoHot, apply_linear, fp32_shield, layer_norm, lin
 from ..types import Imagination
 
@@ -96,7 +97,8 @@ def masked_policy(logits: Tensor, ok: Tensor, unimix: float = 0.0):
         n = ok_s.float().sum(-1, keepdim=True)
         if unimix > 0:
             uni = torch.full_like(lp, math.log(unimix)) - n.log()
-            lp = torch.logaddexp(lp + math.log(1 - unimix), uni)
+            mixed = lp + math.log(1 - unimix)
+            lp = compat_logaddexp(mixed, uni) if lp.device.type == "tpu" else torch.logaddexp(mixed, uni)
         lp = torch.where(ok_s, lp, torch.zeros_like(lp))
         p = torch.where(ok, lp.exp(), torch.zeros_like(lp))
         return lp, p, -(p * lp).sum(-1)
