@@ -10,7 +10,7 @@
 - CPU tests: 159 passed, 1 skipped in `tests/v2` (19 new curriculum/compat/invariance tests)
 - Drive `qixi_v2_runs/headless/gpu-b-final-step_00008162` complete (15 files, sizes verified)
 - Integrated curriculum and fixed TPU curriculum synchronization on `tpu-path` (9743bdd): 163 passed, 1 skipped in `tests/v2`; TPU worker enables Stage-1 physics by default; queued TPU session remains pinned to 2f11e5b
-- Colab TPU v5e-1 lossless host-offload path on  (c77c8b2): fp32 core on TPU, bf16 banks on TPU, fp32 bank masters+AdamW in host RAM (22.6 GB), streaming ep2 ckpt, Drive out 
+- Colab TPU v5e-1 native  offload on  (3702405): device='tpu', static transfers, fail-loud, Drive 
 ## Next task
 - Interactive alternative prepared, not started: `notebook90901ae792`, launcher `tpu-path` 00074d9 `kaggle/interactive_tpu.py`, training pinned to 2f11e5b from 8162; cancel queued tpu-a in UI first to avoid duplicate runs
 - At the next TPU session boundary, launch the already-integrated `tpu-path` (9743bdd or later) and resume from latest checkpoint without restart; no further curriculum merge needed
