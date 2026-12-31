@@ -1,14 +1,14 @@
-"""Background launcher for Google Colab FREE TPU v5e-1 (16 GiB HBM, 47 GiB RAM).
+"""Background launcher for Google Colab FREE TPU v5e-1 using native torch_tpu (device='tpu').
 
-Zero-compromise lossless training resuming from step 8162:
-- Core weights + core AdamW stay fp32 on TPU HBM (~1.37 GB).
-- Bank compute weights stay bf16 on TPU HBM (~3.76 GB).
-- Bank fp32 masters + fp32 AdamW m/v stay in Host RAM (~22.56 GB, zero duplication).
-- Periodic 50-min + final checkpoint backup to DISTINCT Drive folder:
-  /content/drive/MyDrive/qixi_v2_runs/colab_v5e1/step_XXXXXXXX (keeps 2 newest).
-- No secrets embedded or printed.
+- NEVER installs torch_xla (asserts torch_xla is absent and libtpu >= 0.0.50).
+- Fails loudly if native TPU device ('tpu') is unavailable (never silently falls back to CPU).
+- Reuses already-verified /content/qixi_ckpt_8162 without re-copying from Drive.
+- Wall-clock JST timing (default backup ~14:48 JST, final save+backup ~14:57 JST -> done by ~15:05 JST;
+  configurable via QIXI_BACKUP_JST, QIXI_END_JST, QIXI_HOURS, QIXI_EVERY_MIN).
+- Writes backups ONLY to MyDrive/qixi_v2_runs/colab_v5e1/step_XXXXXXXX (keeps 2 newest).
 """
 import fcntl
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -25,9 +25,10 @@ Q_REPO = "https://github.com/lion36508/Qixi-HBI"
 Q_BRANCH = "tpu-path"
 Q_STEP = 8162
 Q_BATCH = 16
-Q_GRAD_ACCUM = 6   # global batch = 96 (exact GPU step-8162 parity)
-Q_HOURS = 1.08     # ~65 min training inside Colab's 90-min runtime (leaves ~25 min for final save+Drive copy)
-Q_EVERY_MIN = 50.0 # periodic Drive backup at 50 min
+Q_GRAD_ACCUM = 6
+Q_EVERY_MIN = 50.0
+Q_BACKUP_JST = os.environ.get("QIXI_BACKUP_JST", "14:48")
+Q_END_JST = os.environ.get("QIXI_END_JST", "14:57")
 Q_KEEP_DRIVE = 2
 Q_DRIVE_MOUNT = Path("/content/drive")
 Q_DRIVE_MY = Q_DRIVE_MOUNT / "MyDrive"
@@ -49,14 +50,38 @@ def _say(*a):
     print("[colab-launch]", *a, flush=True)
 
 
-def _jst(t):
-    return datetime.fromtimestamp(t, Q_JST).strftime("%Y-%m-%d %H:%M JST")
-
-
 def _write_json(path: Path, data: dict):
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2))
     os.replace(tmp, path)
+
+
+def _ver_tuple(v: str) -> tuple[int, ...]:
+    out = []
+    for p in v.split("."):
+        num = "".join(ch for ch in p if ch.isdigit())
+        out.append(int(num) if num else 0)
+    return tuple(out)
+
+
+def _assert_tpu_env():
+    # 1. Assert torch_xla is NOT installed (never install torch_xla on torch 2.14 + torch_tpu!)
+    if importlib.util.find_spec("torch_xla") is not None:
+        raise RuntimeError(
+            "torch_xla is installed and conflicts with torch_tpu/libtpu! "
+            "Run: !pip uninstall -y torch_xla && pip install 'libtpu>=0.0.50'"
+        )
+    # 2. Assert libtpu >= 0.0.50
+    try:
+        lt_ver = importlib.metadata.version("libtpu")
+    except importlib.metadata.PackageNotFoundError as e:
+        raise RuntimeError("libtpu not installed; run: !pip install 'libtpu>=0.0.50'") from e
+    if _ver_tuple(lt_ver) < (0, 0, 50):
+        raise RuntimeError(f"libtpu {lt_ver} < 0.0.50; run: !pip install 'libtpu>=0.0.50'")
+    # 3. Assert torch_tpu is installed (do NOT initialize TPU in notebook parent process; worker owns TPU!)
+    if importlib.util.find_spec("torch_tpu") is None:
+        raise RuntimeError("torch_tpu is not installed in this runtime. Select TPU v5e-1 runtime.")
+    _say(f"TPU env verified: torch_tpu present, libtpu={lt_ver}, no torch_xla")
 
 
 def _ensure_drive():
@@ -81,40 +106,39 @@ def _find_drive_ckpt() -> tuple[Path, dict]:
     raise RuntimeError(f"Step {Q_STEP} checkpoint with drive_index.json not found under {Q_SRC_CANDIDATES}")
 
 
-def _copy_and_verify_ckpt(src: Path, idx: dict, dst: Path):
+def _verify_local_ckpt(dst: Path, idx: dict) -> bool:
+    for rel, expected_sz in idx["files"].items():
+        t = dst / rel
+        if not t.is_file() or t.stat().st_size != expected_sz:
+            return False
+    for r in (0, 1):
+        mp = dst / f"rank{r}" / f"step_{Q_STEP:08d}" / "manifest.json"
+        if not mp.is_file() or int(json.loads(mp.read_text())["step"]) != Q_STEP:
+            return False
+    return True
+
+
+def _ensure_local_ckpt(src: Path, idx: dict, dst: Path):
+    if _verify_local_ckpt(dst, idx):
+        _say(f"reusing already-verified local checkpoint at {dst} ({len(idx['files'])} files, 0 copied)")
+        return
     dst.mkdir(parents=True, exist_ok=True)
-    files = idx["files"]
     t0 = time.time()
     copied = 0
-    for rel, expected_sz in sorted(files.items()):
+    for rel, expected_sz in sorted(idx["files"].items()):
         s = src / rel
         t = dst / rel
-        if not s.is_file():
-            raise RuntimeError(f"Missing Drive checkpoint file: {s}")
-        if s.stat().st_size != expected_sz:
-            raise RuntimeError(f"Drive file size mismatch for {rel}: {s.stat().st_size} != {expected_sz}")
+        if not s.is_file() or s.stat().st_size != expected_sz:
+            raise RuntimeError(f"Drive file missing or size mismatch: {s}")
         t.parent.mkdir(parents=True, exist_ok=True)
         if not (t.is_file() and t.stat().st_size == expected_sz):
             shutil.copy2(s, t)
             copied += 1
         if t.stat().st_size != expected_sz:
-            raise RuntimeError(f"Local copy size mismatch for {rel}")
-    for r in (0, 1):
-        mp = dst / f"rank{r}" / f"step_{Q_STEP:08d}" / "manifest.json"
-        if not mp.is_file() or int(json.loads(mp.read_text())["step"]) != Q_STEP:
-            raise RuntimeError(f"Manifest check failed: {mp}")
-    _say(f"verified step {Q_STEP} local copy at {dst} ({len(files)} files, copied {copied}, {time.time()-t0:.1f}s)")
-
-
-def _ensure_torch_xla():
-    if importlib.util.find_spec("torch_xla") is not None:
-        return
-    _say("torch_xla not found; installing torch_xla[tpu] ...")
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q", "torch_xla[tpu]",
-         "-f", "https://storage.googleapis.com/libtpu-releases/index.html"],
-        check=True, timeout=600, stdin=subprocess.DEVNULL,
-    )
+            raise RuntimeError(f"Local copy size mismatch: {rel}")
+    if not _verify_local_ckpt(dst, idx):
+        raise RuntimeError(f"Local checkpoint verification failed at {dst}")
+    _say(f"verified step {Q_STEP} local copy at {dst} (copied {copied} files in {time.time()-t0:.1f}s)")
 
 
 def _clone_repo(commit: str):
@@ -130,22 +154,17 @@ def _clone_repo(commit: str):
 def _worker(commit: str, lock_fd: int):
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     _ = lock_fd
-    t0 = time.time()
     status = json.loads(Q_STATUS.read_text()) if Q_STATUS.exists() else {}
     status.update(status="preparing", pid=os.getpid())
     _write_json(Q_STATUS, status)
     rc = 1
     try:
+        _assert_tpu_env()
         src, idx = _find_drive_ckpt()
-        _say(f"using Drive checkpoint {src}")
-        _copy_and_verify_ckpt(src, idx, Q_LOCAL_CKPT)
-        _ensure_torch_xla()
+        _ensure_local_ckpt(src, idx, Q_LOCAL_CKPT)
         _clone_repo(commit)
         sys.path.insert(0, str(Q_REPO_DIR))
-        os.environ["PJRT_DEVICE"] = "TPU"
         from qixi_v2.train.tpu_offload import run_colab_tpu
-        elapsed_h = (time.time() - t0) / 3600.0
-        rem_h = max(0.25, Q_HOURS - elapsed_h)
         drive_out = Q_DRIVE_MY / Q_DRIVE_OUT_REL
         drive_out.mkdir(parents=True, exist_ok=True)
         run_colab_tpu(
@@ -157,9 +176,12 @@ def _worker(commit: str, lock_fd: int):
             batch=Q_BATCH,
             grad_accum=Q_GRAD_ACCUM,
             precision="bf16",
-            hours=rem_h,
+            hours=None,
             every_min=Q_EVERY_MIN,
+            end_jst=Q_END_JST,
+            backup_jst=Q_BACKUP_JST,
             keep_drive=Q_KEEP_DRIVE,
+            require_tpu=True,
         )
         rc = 0
     except BaseException:
@@ -173,6 +195,7 @@ def _worker(commit: str, lock_fd: int):
 
 
 def launch(source_text: str, commit: str = ""):
+    _assert_tpu_env()
     _ensure_drive()
     src, _ = _find_drive_ckpt()
     lock = open(Q_LOCK, "a+")
@@ -190,20 +213,19 @@ def launch(source_text: str, commit: str = ""):
         _write_json(Q_STATUS, {
             "status": "starting", "started": now, "commit": commit,
             "src_drive": str(src), "drive_out": str(Q_DRIVE_MY / Q_DRIVE_OUT_REL),
-            "train_end_jst": _jst(now + Q_HOURS * 3600),
-            "first_backup_jst": _jst(now + Q_EVERY_MIN * 60),
+            "backup_jst": Q_BACKUP_JST, "end_jst": Q_END_JST,
         })
-        env = dict(os.environ, PYTHONUNBUFFERED="1", PJRT_DEVICE="TPU")
+        env = dict(os.environ, PYTHONUNBUFFERED="1")
         for k in ("GITHUB_TOKEN", "GH_TOKEN"):
             env.pop(k, None)
-        with open(Q_LOG, "ab", buffering=0) as lf:
+        with open(Q_LOG, "wb", buffering=0) as lf:
             p = subprocess.Popen(
                 [sys.executable, "-u", str(script_path), "--worker", commit, str(lock.fileno())],
                 env=env, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT,
                 start_new_session=True, close_fds=True, pass_fds=(lock.fileno(),),
             )
-        _say(f"started detached TPU v5e-1 training pid={p.pid}, log={Q_LOG}")
-        _say(f"source={src} -> backups in MyDrive/{Q_DRIVE_OUT_REL} (first ~{_jst(now + Q_EVERY_MIN * 60)}, final ~{_jst(now + Q_HOURS * 3600)})")
+        _say(f"started detached native torch_tpu training pid={p.pid}, log={Q_LOG}")
+        _say(f"backups -> MyDrive/{Q_DRIVE_OUT_REL} (periodic ~{Q_BACKUP_JST} JST, final stop ~{Q_END_JST} JST)")
         return p
     finally:
         lock.close()

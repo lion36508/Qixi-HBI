@@ -1,16 +1,16 @@
 """Zero-compromise single-chip TPU (Colab TPU v5e-1, 16 GiB HBM / 47 GiB RAM) offload trainer.
 
+Supports native PyTorch TorchTPU (torch_tpu 0.2.0+, device='tpu') as primary backend,
+with torch_xla as secondary and CPU only when explicitly allowed for local unit tests.
+
 Design invariants:
 - Core weights (~85.7M params) + core AdamW optimizer state remain full fp32 on TPU HBM (~1.37 GB).
-- Bank compute weights (~1.880B params) live on TPU HBM in bf16 (~3.76 GB) for matmul compute
-  (same validated bf16 precision as the 8-core TPU path, parity loss rel diff 0.00066).
+- Bank compute weights (~1.880B params) live on TPU HBM in bf16 (~3.76 GB) for matmul compute.
 - Bank fp32 master weights + fp32 AdamW m/v live in Host RAM (~22.56 GB total, zero duplication).
-- Bank optimizer step streams one layer at a time (TPU bf16 grad -> CPU chunked fp32 AdamW ->
-  TPU bf16 weight), skipping untouched banks when possible. Peak extra RAM < 0.5 GB.
-- Streaming ep2 checkpoint load & save: reads/writes one shard file (~1.41 GB) at a time so
-  host RAM never doubles during load or save.
-- Distinct Drive backup directory (qixi_v2_runs/colab_v5e1/) with 50-min periodic + final
-  atomic Drive copy + drive_index.json, keeping the 2 newest checkpoints.
+- Static-shape TPU<->CPU layer transfers (zero dynamic-shape recompiles on torch_tpu), with
+  untouched banks skipped on CPU.
+- Streaming ep2 checkpoint load & save: reads/writes one shard file (~1.41 GB) at a time.
+- Distinct Drive backup directory (qixi_v2_runs/colab_v5e1/) keeping 2 newest checkpoints.
 """
 from __future__ import annotations
 
@@ -21,7 +21,8 @@ import math
 import os
 import shutil
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -64,6 +65,70 @@ from .tpu_ckpt import (
     resolve_ep2_dirs,
 )
 from .tpu_moe import install_tpu_moe
+
+JST = timezone(timedelta(hours=9))
+
+
+@dataclass
+class NativeTpuRuntime:
+    """Runtime adapter for native torch_tpu (PrivateUse1 -> 'tpu')."""
+    device: torch.device
+    rank: int = 0
+    world: int = 1
+    is_xla: bool = False
+    is_native_tpu: bool = True
+    xm: object = None
+
+    def mark_step(self):
+        tpu_mod = getattr(torch, "tpu", None)
+        if tpu_mod is not None and hasattr(tpu_mod, "synchronize"):
+            tpu_mod.synchronize()
+
+    def empty_cache(self):
+        tpu_mod = getattr(torch, "tpu", None)
+        if tpu_mod is not None and hasattr(tpu_mod, "empty_cache"):
+            try:
+                tpu_mod.empty_cache()
+            except Exception:
+                pass
+
+    def memory_gb(self) -> tuple[float, float]:
+        tpu_mod = getattr(torch, "tpu", None)
+        if tpu_mod is not None:
+            try:
+                if hasattr(tpu_mod, "mem_get_info"):
+                    free, total = tpu_mod.mem_get_info()
+                    return round((total - free) / 1e9, 2), round(total / 1e9, 2)
+            except Exception:
+                pass
+            try:
+                if hasattr(tpu_mod, "memory_allocated"):
+                    used = tpu_mod.memory_allocated()
+                    return round(float(used) / 1e9, 2), 16.86
+            except Exception:
+                pass
+        return 0.0, 16.86
+
+
+def make_colab_tpu_runtime(*, require_tpu: bool = True):
+    """Initialize native torch_tpu ('tpu') device; fail loudly if require_tpu and unavailable."""
+    try:
+        import torch_tpu  # noqa: F401
+        dev = torch.device("tpu")
+        probe = (torch.ones((2, 2), device=dev, dtype=torch.bfloat16) @ torch.ones((2, 2), device=dev, dtype=torch.bfloat16)).sum().item()
+        if not math.isfinite(probe):
+            raise RuntimeError(f"torch_tpu probe returned non-finite value: {probe}")
+        return NativeTpuRuntime(device=dev)
+    except Exception as e:
+        if has_torch_xla():
+            rt = make_runtime(use_xla=True)
+            if rt.is_xla:
+                return rt
+        if require_tpu:
+            raise RuntimeError(
+                f"TPU device initialization FAILED (refusing silent CPU fallback): {type(e).__name__}: {e}"
+            ) from e
+        return make_runtime(use_xla=False)
 
 
 class HostOffloadBankAdamW:
@@ -124,7 +189,9 @@ class HostOffloadBankAdamW:
         grad_scale: float = 1.0,
         active_indices: list[int] | None = None,
         chunk_banks: int = 8,
+        static_transfer: bool = True,
     ) -> int:
+        """Stream one layer's bank grads TPU->CPU (static shape), run chunked fp32 AdamW, push back."""
         gw1, gw2, ggn = bs.w1.grad, bs.w2.grad, bs.gain.grad
         if gw1 is None and gw2 is None and ggn is None:
             return 0
@@ -134,7 +201,14 @@ class HostOffloadBankAdamW:
         wd = self.weight_decay
         eps = self.eps
 
-        if active_indices is not None:
+        # Always pull full layer with static shape on TPU to prevent XLA shape recompiles!
+        if static_transfer or active_indices is None:
+            c_gw1 = gw1.detach().cpu() if gw1 is not None else torch.zeros((self.E, self.h, self.d), dtype=cdt)
+            c_gw2 = gw2.detach().cpu() if gw2 is not None else torch.zeros((self.E, self.d, self.h), dtype=cdt)
+            c_ggn = ggn.detach().cpu() if ggn is not None else torch.zeros((self.E, self.h), dtype=cdt)
+            idx = sorted(set(int(i) for i in active_indices if 0 <= int(i) < self.E)) if active_indices is not None else list(range(self.E))
+            full_pull = True
+        else:
             idx = sorted(set(int(i) for i in active_indices if 0 <= int(i) < self.E))
             if not idx:
                 bs.w1.grad = bs.w2.grad = bs.gain.grad = None
@@ -143,13 +217,12 @@ class HostOffloadBankAdamW:
             c_gw1 = gw1.detach().index_select(0, idx_dev).cpu() if gw1 is not None else torch.zeros((len(idx), self.h, self.d), dtype=cdt)
             c_gw2 = gw2.detach().index_select(0, idx_dev).cpu() if gw2 is not None else torch.zeros((len(idx), self.d, self.h), dtype=cdt)
             c_ggn = ggn.detach().index_select(0, idx_dev).cpu() if ggn is not None else torch.zeros((len(idx), self.h), dtype=cdt)
-        else:
-            idx = list(range(self.E))
-            c_gw1 = gw1.detach().cpu() if gw1 is not None else torch.zeros((self.E, self.h, self.d), dtype=cdt)
-            c_gw2 = gw2.detach().cpu() if gw2 is not None else torch.zeros((self.E, self.d, self.h), dtype=cdt)
-            c_ggn = ggn.detach().cpu() if ggn is not None else torch.zeros((self.E, self.h), dtype=cdt)
+            full_pull = False
 
         bs.w1.grad = bs.w2.grad = bs.gain.grad = None
+        if not idx:
+            del c_gw1, c_gw2, c_ggn
+            return 0
 
         nw = self.d * self.h
         master_l = self.master[layer]
@@ -160,12 +233,12 @@ class HostOffloadBankAdamW:
         updated = 0
         for c0 in range(0, len(idx), chunk_banks):
             sub = idx[c0:c0 + chunk_banks]
-            sl = slice(c0, c0 + len(sub))
+            sel = sub if full_pull else list(range(c0, c0 + len(sub)))
             g_flat = torch.cat(
                 [
-                    c_gw1[sl].reshape(len(sub), nw).float(),
-                    c_gw2[sl].reshape(len(sub), nw).float(),
-                    c_ggn[sl].reshape(len(sub), self.h).float(),
+                    c_gw1[sel].reshape(len(sub), nw).float(),
+                    c_gw2[sel].reshape(len(sub), nw).float(),
+                    c_ggn[sel].reshape(len(sub), self.h).float(),
                 ],
                 dim=1,
             )
@@ -192,18 +265,11 @@ class HostOffloadBankAdamW:
 
         del c_gw1, c_gw2, c_ggn
 
-        if active_indices is not None and len(idx) < self.E:
-            idx_cpu = torch.tensor(idx, dtype=torch.long)
-            w1_u, w2_u, gn_u = _split_bank_flat(master_l.index_select(0, idx_cpu), self.d, self.h)
-            idx_dev = idx_cpu.to(dev)
-            bs.w1.data.index_copy_(0, idx_dev, w1_u.to(device=dev, dtype=cdt))
-            bs.w2.data.index_copy_(0, idx_dev, w2_u.to(device=dev, dtype=cdt))
-            bs.gain.data.index_copy_(0, idx_dev, gn_u.to(device=dev, dtype=cdt))
-        else:
-            w1_u, w2_u, gn_u = _split_bank_flat(master_l, self.d, self.h)
-            bs.w1.data.copy_(w1_u.to(device=dev, dtype=cdt))
-            bs.w2.data.copy_(w2_u.to(device=dev, dtype=cdt))
-            bs.gain.data.copy_(gn_u.to(device=dev, dtype=cdt))
+        # Static full-layer copy back to TPU (zero dynamic-shape recompile).
+        w1_u, w2_u, gn_u = _split_bank_flat(master_l, self.d, self.h)
+        bs.w1.data.copy_(w1_u.to(device=dev, dtype=cdt))
+        bs.w2.data.copy_(w2_u.to(device=dev, dtype=cdt))
+        bs.gain.data.copy_(gn_u.to(device=dev, dtype=cdt))
         return updated
 
     def load_ep2_streaming(self, rank_dirs: list[Path]):
@@ -248,7 +314,7 @@ class TpuOffloadTrainer:
         model: QixiV2,
         out_dir: str | Path,
         *,
-        rt: TpuRuntime | None = None,
+        rt=None,
         precision: str = "bf16",
         ref_global_batch: int = REF_GLOBAL_BATCH,
         rewarmup_steps: int | None = None,
@@ -298,10 +364,18 @@ class TpuOffloadTrainer:
         self.val, self.anchors = [], []
         self.ewc = EWC(self.cfg.lifecycle.ewc_lambda, self.cfg.lifecycle.ewc_gamma)
 
+    def set_microbatch(self, batch: int, grad_accum: int):
+        self.cfg = replace(self.cfg, train=replace(self.cfg.train, batch=int(batch), grad_accum=int(grad_accum)))
+        self.m.cfg = self.cfg
+        self.collector.cfg = self.cfg
+        self.collector.B = int(batch)
+        self.collector.envs = []
+        self.global_batch = int(batch) * int(grad_accum)
+
     def _autocast(self):
         if self.precision != "bf16":
             return contextlib.nullcontext()
-        dev_type = "xla" if self.rt.is_xla else self.rt.device.type
+        dev_type = "xla" if getattr(self.rt, "is_xla", False) else self.rt.device.type
         return torch.autocast(device_type=dev_type, dtype=torch.bfloat16)
 
     def _prepare(self):
@@ -309,13 +383,9 @@ class TpuOffloadTrainer:
         self.m.learned_veto = self.veto_on and phase != "p1"
         self.m.workspace.swap_active = self.step < self.cfg.workspace.swap_frac * self.cfg.total_steps
         f = compute_lr_multiplier(
-            self.step,
-            self.cfg,
-            resume_step=self.resume_step,
-            ref_global_batch=self.ref_global_batch,
-            global_batch=self.global_batch,
-            rewarmup_steps=self.rewarmup_steps,
-            lr_scale_mode=self.lr_scale_mode,
+            self.step, self.cfg, resume_step=self.resume_step,
+            ref_global_batch=self.ref_global_batch, global_batch=self.global_batch,
+            rewarmup_steps=self.rewarmup_steps, lr_scale_mode=self.lr_scale_mode,
         )
         for g in self.opt.param_groups:
             g["lr"] = g["base_lr"] * f
@@ -354,7 +424,7 @@ class TpuOffloadTrainer:
                 for k, v in terms.items():
                     vd = v.detach().float() * inv_n
                     terms_acc[k] = vd if k not in terms_acc else (terms_acc[k] + vd)
-            if self.rt.is_xla and len(batches) > 1 and bi < len(batches) - 1:
+            if len(batches) > 1 and bi < len(batches) - 1:
                 self.rt.mark_step()
 
         core_params = [p for g in self.opt.param_groups for p in g["params"] if p.grad is not None]
@@ -400,7 +470,8 @@ class TpuOffloadTrainer:
         for l, bs in enumerate(self.m.bank_sets()):
             active = (d_cpu[l] > 0).nonzero(as_tuple=False).flatten().tolist() if self.active_only else None
             banks_updated += self.bank_opt.step_layer(
-                l, bs, lr=self.bank_opt.lr, grad_scale=coef, active_indices=active, chunk_banks=self.chunk_banks
+                l, bs, lr=self.bank_opt.lr, grad_scale=coef,
+                active_indices=active, chunk_banks=self.chunk_banks, static_transfer=True,
             )
         self.rt.mark_step()
         cpu_opt_s = time.time() - t_cpu0
@@ -549,6 +620,16 @@ def backup_to_mounted_drive(saved_dirs: list[Path], step: int, drive_root: Path,
     return final
 
 
+def _parse_jst_target(hhmm: str, now_ts: float) -> float:
+    """Parse 'HH:MM' in JST into an epoch timestamp (>= now_ts - 60)."""
+    hh, mm = map(int, hhmm.strip().split(":"))
+    now_dt = datetime.fromtimestamp(now_ts, JST)
+    tgt = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if tgt.timestamp() < now_ts - 3600:
+        tgt = tgt + timedelta(days=1)
+    return tgt.timestamp()
+
+
 def run_colab_tpu(
     *,
     repo_dir: str,
@@ -559,17 +640,42 @@ def run_colab_tpu(
     batch: int = 16,
     grad_accum: int = 6,
     precision: str = "bf16",
-    hours: float = 1.08,
+    hours: float | None = None,
     every_min: float = 50.0,
+    end_jst: str = "14:57",
+    backup_jst: str = "14:48",
     keep_drive: int = 2,
     max_steps: int = 0,
+    require_tpu: bool = True,
 ):
+    """Run lossless single-chip TPU v5e-1 training via native torch_tpu (fails loudly if non-TPU)."""
     t0 = time.time()
-    deadline = t0 + float(hours) * 3600.0
-    use_xla = has_torch_xla()
-    if use_xla:
-        os.environ.setdefault("PJRT_DEVICE", "TPU")
-    rt = make_runtime(use_xla=use_xla)
+    # Compute deadline from explicit hours or wall-clock JST target (env-configurable).
+    env_h = os.environ.get("QIXI_HOURS", "").strip()
+    env_end = os.environ.get("QIXI_END_JST", end_jst).strip()
+    env_bk = os.environ.get("QIXI_BACKUP_JST", backup_jst).strip()
+    env_every = os.environ.get("QIXI_EVERY_MIN", "").strip()
+    if env_every:
+        every_min = float(env_every)
+
+    if env_h:
+        deadline = t0 + float(env_h) * 3600.0
+    elif hours is not None:
+        deadline = t0 + float(hours) * 3600.0
+    else:
+        tgt = _parse_jst_target(env_end, t0)
+        deadline = max(t0 + 180.0, tgt)
+
+    first_backup_ts = _parse_jst_target(env_bk, t0) if env_bk else (t0 + float(every_min) * 60.0)
+    next_backup_ts = min(t0 + float(every_min) * 60.0, first_backup_ts)
+    if next_backup_ts <= t0 + 120.0:
+        next_backup_ts = t0 + float(every_min) * 60.0
+
+    # Fail loudly if TPU is not available — never silently fall back to CPU!
+    rt = make_colab_tpu_runtime(require_tpu=require_tpu)
+    if require_tpu and rt.device.type not in ("tpu", "xla"):
+        raise RuntimeError(f"Expected TPU device, got {rt.device} — refusing CPU fallback")
+
     ncpu = os.cpu_count() or 4
     torch.set_num_threads(max(1, ncpu - 2))
 
@@ -581,10 +687,13 @@ def run_colab_tpu(
     cfg = replace(cfg, train=replace(cfg.train, **train_kw), offload=replace(cfg.offload, mode="none"))
 
     ram_u, ram_f = _host_ram_gb()
+    hbm_u, hbm_l = rt.memory_gb()
+    end_str = datetime.fromtimestamp(deadline, JST).strftime("%H:%M JST")
+    bk_str = datetime.fromtimestamp(next_backup_ts, JST).strftime("%H:%M JST")
     print(
-        f"[colab-tpu] init device={rt.device} is_xla={rt.is_xla} batch={batch}x{grad_accum}={batch*grad_accum} "
-        f"prec={precision} threads={torch.get_num_threads()} hours={hours:.2f} every_min={every_min:.0f} "
-        f"RAM={ram_u:.1f}G free={ram_f:.1f}G",
+        f"[colab-tpu] init device={rt.device} batch={batch}x{grad_accum}={batch*grad_accum} "
+        f"prec={precision} threads={torch.get_num_threads()} backup_at={bk_str} stop_at={end_str} "
+        f"HBM={hbm_u:.2f}/{hbm_l:.1f}GB RAM={ram_u:.1f}G free={ram_f:.1f}G",
         flush=True,
     )
 
@@ -612,9 +721,16 @@ def run_colab_tpu(
         except Exception:
             pass
 
-    _write_status({"resumed_from": st["step"], "status": "running", "batch": f"{batch}x{grad_accum}"})
-    pf = TpuDataPrefetcher(trainer, batch, grad_accum, prefetch_depth=2, env_workers=2)
-    last_save = time.time()
+    _write_status({
+        "resumed_from": st["step"], "status": "running", "device": str(rt.device),
+        "batch": f"{batch}x{grad_accum}", "backup_at_jst": bk_str, "stop_at_jst": end_str,
+    })
+
+    # Microbatch ladder keeping global batch = 96 on HBM OOM
+    ladder = [(batch, grad_accum)] + [p for p in ((12, 8), (8, 12), (6, 16)) if p[0] < batch]
+    ladder_idx = 0
+    cur_b, cur_ga = ladder[0]
+    pf = TpuDataPrefetcher(trainer, cur_b, cur_ga, prefetch_depth=2, env_workers=2)
     start_step = trainer.step
     compile_s = None
 
@@ -630,10 +746,36 @@ def run_colab_tpu(
             k = trainer.step - start_step + 1
             do_sync = (k <= 5) or (k % 5 == 0)
             t_s = time.time()
-            logs = trainer.train_step(batches, sync_logs=do_sync)
+            try:
+                logs = trainer.train_step(batches, sync_logs=do_sync)
+            except RuntimeError as e:
+                msg = str(e).lower()
+                is_oom = ("out of memory" in msg) or ("resource_exhausted" in msg) or ("hbm" in msg)
+                if is_oom and ladder_idx + 1 < len(ladder):
+                    pf.stop()
+                    trainer._zero()
+                    if hasattr(rt, "empty_cache"):
+                        rt.empty_cache()
+                    gc.collect()
+                    ladder_idx += 1
+                    cur_b, cur_ga = ladder[ladder_idx]
+                    trainer.set_microbatch(cur_b, cur_ga)
+                    print(f"[colab-tpu] HBM OOM -> reducing microbatch to {cur_b}x{cur_ga}=96", flush=True)
+                    _write_status({"batch": f"{cur_b}x{cur_ga}"})
+                    pf = TpuDataPrefetcher(trainer, cur_b, cur_ga, prefetch_depth=2, env_workers=2)
+                    continue
+                raise
             dt = time.time() - t_s
             if k == 1:
                 compile_s = dt
+                hbm_u, hbm_l = rt.memory_gb()
+                ram_u, ram_f = _host_ram_gb()
+                print(
+                    f"[colab-tpu] FIRST STEP {trainer.step} loss={logs['loss']:.4f} gn={logs['grad_norm']:.2f} "
+                    f"{dt:.2f}s/step (cpu_opt={logs['cpu_opt_s']:.2f}s) batch={cur_b}x{cur_ga} "
+                    f"HBM={hbm_u:.2f}/{hbm_l:.1f}GB RAM={ram_u:.1f}G free={ram_f:.1f}G",
+                    flush=True,
+                )
             if "skipped" in logs:
                 print(f"[colab-tpu] step {trainer.step} SKIPPED (non-finite norm={logs.get('grad_norm')})", flush=True)
                 continue
@@ -643,7 +785,7 @@ def run_colab_tpu(
                 print(
                     f"[colab-tpu] step {trainer.step} loss={logs['loss']:.4f} gn={logs['grad_norm']:.2f} "
                     f"{dt:.2f}s/step (cpu_opt={logs['cpu_opt_s']:.2f}s banks={int(logs['banks_updated'])}/256) "
-                    f"batch={batch}x{grad_accum} HBM={hbm_u:.2f}/{hbm_l:.1f}GB RAM={ram_u:.1f}G free={ram_f:.1f}G",
+                    f"batch={cur_b}x{cur_ga} HBM={hbm_u:.2f}/{hbm_l:.1f}GB RAM={ram_u:.1f}G free={ram_f:.1f}G",
                     flush=True,
                 )
                 _write_status({
@@ -653,7 +795,7 @@ def run_colab_tpu(
                     "updated_at": time.time(),
                 })
 
-            if time.time() - last_save >= float(every_min) * 60.0:
+            if time.time() >= next_backup_ts:
                 pf.stop()
                 t_sv = time.time()
                 saved = trainer.save(keep=1)
@@ -663,8 +805,8 @@ def run_colab_tpu(
                     dst = backup_to_mounted_drive(saved, trainer.step, Path(drive_out), keep=keep_drive)
                     print(f"[colab-tpu] backed up checkpoint {trainer.step} -> {dst} in {time.time()-t_cp:.1f}s", flush=True)
                     _write_status({"last_drive_step": trainer.step, "last_drive_path": str(dst)})
-                last_save = time.time()
-                pf = TpuDataPrefetcher(trainer, batch, grad_accum, prefetch_depth=2, env_workers=2)
+                next_backup_ts = time.time() + float(every_min) * 60.0
+                pf = TpuDataPrefetcher(trainer, cur_b, cur_ga, prefetch_depth=2, env_workers=2)
     finally:
         if pf is not None:
             pf.stop()
