@@ -1,0 +1,64 @@
+# QIXI-HBI v2 reference configuration (spec §11.3)
+name: t4_2b_sparse
+seed: 1729
+expected_params: {total: 1965404687, active: 144187919, tolerance: 0.02}
+
+model:
+  d_model: 1024
+  d_latent: 512
+  d_self: 256
+  n_actions: 8
+  grid: [4, 8, 8]
+  channels: 32
+  n_regions: 8
+
+encoder: {n_materials: 2048, mat_dim: 16, vox_shape: [8, 16, 16], cell_feats: 8, conv: [64, 128], byte_dim: 256, patches_per_seg: 32, body_dim: 32, ffn: 2048}
+lattice: {micro_steps: 2, white_matter_fraction: 0.05, threshold: 1.0, surrogate_slope: 4.0, rate_decay: 0.8, spike_target: 0.10, spike_weight: 0.01}
+jepa: {ffn: 2048, enc_blocks: 2, pred_blocks: 2, ensemble: 3, ens_hidden: 512, bootstrap_keep: 0.8, ema: [0.996, 0.999], rollout: 3, w_inv: 25.0, w_var: 25.0, w_cov: 1.0, var_gamma: 1.0, min_eff_rank: 32}
+workspace: {n_modules: 8, top_k: 4, scorer_hidden: 256, noise_std: 0.5, boundary_temp: 0.5, swap_prob: 0.1, swap_frac: 0.05, balance_weight: 0.01}
+self_model: {compress: 128, hidden: 512, alpha: 0.3, min_ticks: 1, max_ticks: 6, train_ticks: 4, halt_threshold: 0.5, prior_hazard: 0.4, prior_u_gain: 0.2, halt_kl: 0.01}
+moe: {layers: 4, n_banks: 64, top_k: 2, bank_hidden: 3584, shared_hidden: 2048, heads: 16, film_scale: 0.1, route_hold_steps: 4, reroute_z: 2.0, bmm_chunk: 8, w_balance: 0.01, w_z: 0.001}
+quant: {ternary: true, act_bits: 8, eps: 1.0e-5}
+
+homeostasis:
+  v_init: [0.8, 0.8, 1.0, 0.5]
+  v_star: [0.85, 0.90, 1.00, 0.70]
+  lambda_f: 0.5
+  err_ema: 0.02
+  surprise_clip: [-5.0, 10.0]
+  trust: {prior: 2.0, decay: 0.995, gain: 0.4, loss: 2.5}
+  distress_scale: 0.5
+  distress_rise: 2.0
+  relief_scale: 0.05
+  mod_init: {ne: 0.2, ht: 0.5, cort: 0.1}
+  mod_decay: {ne: 0.8, ht: 0.98, cort: 0.99}
+  cort_on_wake: 0.5
+  clamp: {lr: [0.02, 0.5], temp: [0.5, 2.0], depth: [1, 6], gamma: [0.90, 0.99], tau_eff: [0.70, 0.85]}
+
+guilt: {threshold: 0.3, max_cf_std: 0.2, trace_decay: 0.95, cf_k: 1.0, risk_members: 3, risk_hidden: 512, harm_label: 0.2, outcome_hidden: 512}
+scars: {key_dim: 256, key_seed: 20261229, capacity: 65536, match_sim: 0.90, merge_sim: 0.95, support_rate: 0.7, consolidate_replays: 8, retire_contradictions: 5}
+veto: {tau_risk: 0.85, unc_k: 0.5, fast_gain: 0.2, last_resort: REST, enable_auroc: 0.9}
+policy: {bins: 255, bin_range: [-20.0, 20.0], ffn: 2048, gamma_train: 0.97, lam: 0.95, slow_critic: 0.98, unimix: 0.01, target_entropy: 0.5, alpha_init: 0.01, alpha_range: [0.001, 0.1], alpha_lr: 0.01, w_homeo: 1.0, w_guilt: 0.5, beta_cur: 0.1, kappa_q: 2.0, kappa_f: 4.0, cur_logit: 0.3, logit_clip: 20.0, actor_replay: 20000, z_grad_scale: 0.1, eval_argmax: false}
+fast_weights: {decay: 0.001, resid_clip: 2.0, norm_clip: 10.0, trigger_z: 2.0, warmup: 20, block_count: 3, block_window: 8, reward_err: 0.5, harm_p: 0.3, window: 16, flip_frac: 0.5, force_open_frac: 0.25}
+memory: {db_path: memory_vault/permanent_3d.sqlite3, latents: 4, attn_dim: 512, heads: 8, max_records: 32, record_bytes: 1024, key_dim: 256, refresh_every: 4, refresh_dist: 2.0, immune_max: 6.0, nce_temp: 0.07, dropout: 0.2, min_conf: 0.6, low_knowledge_u: 0.9, low_knowledge_steps: 5}
+lifecycle: {wake_hz: 5.0, idle_hz: 1.0, idle_after_s: 30, pressure_tau_s: 3600, consolidation: false, sleep_updates: 200, sleep_max_s: 600, sleep_batch: 64, mix: [16, 32, 16], pr_alpha: 0.6, pr_beta: 0.4, max_banks: 64, lr: 1.0e-5, distill_t: 2.0, w_scar: 0.5, w_distill: 1.0, fisher_samples: 64, ewc_lambda: 10.0, ewc_gamma: 0.9, accept_inv_rise: 0.05, accept_recall_drop: 0.02}
+offload: {mode: windowed, resident_per_layer: 16, hot_per_layer: 4, window_steps: 50, master_store: ram, mmap_dir: /tmp/qixi_v2_store}
+train:
+  batch: 16
+  seq_len: 16
+  grad_accum: 1
+  amp: fp16
+  init_scale: 4096
+  grad_clip: 1.0
+  checkpointing: true
+  lr: {core: 3.0e-4, banks: 6.0e-4, shield: 1.0e-4}
+  betas: [0.9, 0.95]
+  weight_decay: 0.05
+  warmup: 1000
+  phases: {p1: 20000, p2: 60000, p3: 10000}
+  loss_w: {jepa: 0.04, ens: 0.2, rew: 1.0, out: 1.0, risk: 1.0, critic: 0.5, act: 1.0, self: 0.1, nce: 0.05}
+  replay_size: 200000
+  ckpt_every: 2000
+  max_peak_gb: 13.5
+inference: {device: cuda, kernel: auto, cuda_graphs: true, watchdog_ms: 120, cpu_threads: 4, cpu_max_ticks: 3, cpu_max_depth: 3}
+bench: {episodes: 100, seeds: [101, 202, 303], power_poll_ms: 20, baseline: {layers: 11, d_model: 1024, heads: 16, ffn: 4096, context: 256}}
